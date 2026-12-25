@@ -18,40 +18,52 @@ input[type=file]{display:block;width:100%;margin:12px 0;color:var(--muted)}#fold
 .item .actions{display:flex;gap:6px;flex-shrink:0}.item .actions button{font-size:11px;padding:8px 9px}.danger{color:#ff9da9}
 .badge{font-size:10px;color:#d9c6ff;border:1px solid #65577e;padding:4px 7px;border-radius:20px;display:inline-block;margin-top:6px}.empty{text-align:center;color:var(--muted);padding:25px 8px;font-size:13px}
 #status{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#302a40;border:1px solid #66577e;border-radius:30px;padding:9px 14px;font-size:12px;display:none;max-width:90%;z-index:5}
+#progressWrap{height:7px;background:#393249;border-radius:9px;overflow:hidden;margin:12px 0;display:none}#progress{height:100%;width:0;background:linear-gradient(90deg,var(--pink),var(--violet))}
 </style>
+<!-- ZIP 解压库：首次打开需联网加载；ZIP 文件内容仍在本机浏览器处理 -->
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 </head>
 <body>
 <header><h1>Studio AI · 本地模型中心</h1><div class="muted">管理保存在当前 iPhone 浏览器中的模型文件与 LoRA。</div></header>
 <div class="tabs"><button class="active" data-kind="model">模型文件</button><button data-kind="lora">LoRA 文件</button></div>
 <section class="panel">
 <h2 id="pickTitle">导入模型文件</h2>
-<div class="note" id="pickNote">可选择单个或多个文件，也可尝试选择整个模型文件夹。会保留文件夹相对路径。</div>
+<div class="note" id="pickNote">可选择单个/多个文件、整个文件夹，或 ZIP 压缩包。</div>
 <input id="filePicker" type="file" multiple aria-label="选择模型文件">
 <input id="folderPicker" type="file" webkitdirectory directory multiple aria-label="选择模型文件夹">
+<input id="zipPicker" type="file" accept=".zip,application/zip" aria-label="选择ZIP压缩包">
 <button class="btn" id="chooseFolderBtn" type="button">📁 选择整个文件夹</button>
-<button class="btn primary" id="importBtn" type="button">导入所选内容</button>
-<div class="note">重要：iPhone Safari 的文件选择器不一定支持文件夹选择；如果点选后没有文件夹选项，请使用上方普通文件选择器多选文件。导入会复制文件到浏览器本地存储，不会上传 GitHub。5GB 模型很可能超出 Safari 可用存储空间，建议先用小文件测试。</div>
+<button class="btn" id="chooseZipBtn" type="button">🗜️ 选择 ZIP 并解压</button>
+<button class="btn primary" id="importBtn" type="button">导入所选文件/文件夹</button>
+<div id="progressWrap"><div id="progress"></div></div><div id="progressText" class="note" aria-live="polite"></div>
+<div class="note">注意：ZIP 解压由浏览器本机执行，不会上传 GitHub。首次打开需联网加载解压库。大型 ZIP（尤其数 GB）可能因 iPhone 内存或 Safari 存储限制而失败；请优先使用分卷/较小压缩包或逐个组件导入。</div>
 </section>
 <section class="panel"><h2>当前选择</h2><div id="activeInfo" class="muted">尚未选择模型</div></section>
 <section class="panel"><h2 id="listTitle">已导入模型</h2><div id="fileList" class="list"><div class="empty">正在读取本地存储…</div></div></section>
-<section class="panel"><h2>重要说明</h2><div class="note">• 文件保存在本机 Safari / 此 PWA 的 IndexedDB 中，不会自动上传到 GitHub。<br>• 清除 Safari 网站数据或系统回收存储空间，可能导致文件丢失，请保留原始模型备份。<br>• 当前版本只提供文件管理、分类和选择功能，尚未接入 Stable Diffusion / DreamLite 推理引擎。<br>• DreamLite Diffusers 文件夹不能仅靠导入就直接推理；还需要模型架构适配及 iOS 推理引擎。</div></section>
+<section class="panel"><h2>重要说明</h2><div class="note">• 文件保存在本机 Safari / 此 PWA 的 IndexedDB 中，不会自动上传到 GitHub。<br>• 清除 Safari 网站数据或系统回收存储空间，可能导致文件丢失，请保留原始模型备份。<br>• ZIP 解压后仅保存文件，不代表模型已经能推理。<br>• 当前版本尚未接入 Stable Diffusion / DreamLite 推理引擎。DreamLite Diffusers 文件夹还需要架构适配及 iOS 推理引擎。</div></section>
 <script>
 (()=> {
 'use strict';
 const DB='studio-ai-model-library-v1', STORE='assets';
-let db, kind='model';
+let db, kind='model', busy=false;
 const $=s=>document.querySelector(s);
 const fmt=n=>n<1024*1024?(n/1024).toFixed(1)+' KB':(n/1024/1024).toFixed(2)+' MB';
-const toast=t=>{const el=$('#status');el.textContent=t;el.style.display='block';clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.style.display='none',3200)};
+const toast=t=>{const el=$('#status');el.textContent=t;el.style.display='block';clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.style.display='none',3500)};
+function progress(p,t){$('#progressWrap').style.display='block';$('#progress').style.width=Math.max(0,Math.min(100,p))+'%';$('#progressText').textContent=t||''}
+function doneProgress(){setTimeout(()=>{$('#progressWrap').style.display='none';$('#progressText').textContent=''},1800)}
 function openDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open(DB,1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains(STORE))r.result.createObjectStore(STORE,{keyPath:'id'})};r.onsuccess=()=>{db=r.result;resolve()};r.onerror=()=>reject(r.error)})}
-function store(mode='readonly'){return db.transaction(STORE,mode).objectStore(STORE)}
-function getAll(){return new Promise((resolve,reject)=>{const r=store().getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
-function setKind(k){kind=k;document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.kind===k));$('#pickTitle').textContent=k==='lora'?'导入 LoRA 文件':'导入模型文件';$('#pickNote').textContent=k==='lora'?'选择 LoRA 文件，或尝试选择包含 LoRA 的文件夹。':'选择模型文件，或尝试一次选择整个模型文件夹。';$('#listTitle').textContent=k==='lora'?'已导入 LoRA':'已导入模型';$('#filePicker').value='';$('#folderPicker').value='';render()}
-async function render(){const all=await getAll(),rows=all.filter(x=>x.kind===kind),box=$('#fileList');box.innerHTML='';if(!rows.length){box.innerHTML='<div class="empty">还没有导入文件</div>'}else rows.sort((a,b)=>b.added-a.added).forEach(x=>{const row=document.createElement('div');row.className='item';const info=document.createElement('div'),name=document.createElement('b'),meta=document.createElement('small'),tag=document.createElement('span');name.textContent=x.name;meta.textContent=fmt(x.size)+(x.relativePath?' · '+x.relativePath:'')+' · '+new Date(x.added).toLocaleDateString();tag.className='badge';tag.textContent=x.kind==='lora'?'LoRA':'模型';info.append(name,meta,tag);const actions=document.createElement('div');actions.className='actions';if(x.kind==='model'){const use=document.createElement('button');use.className='btn';use.textContent=x.active?'已选择':'选择';use.onclick=()=>activate(x.id);actions.append(use)}const del=document.createElement('button');del.className='btn danger';del.textContent='删除';del.onclick=()=>remove(x);actions.append(del);row.append(info,actions);box.append(row)});const active=all.find(x=>x.active);$('#activeInfo').textContent=active?active.name+' · '+fmt(active.size):'尚未选择模型'}
+function getAll(){return new Promise((resolve,reject)=>{const r=db.transaction(STORE,'readonly').objectStore(STORE).getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
+function setKind(k){kind=k;document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.kind===k));$('#pickTitle').textContent=k==='lora'?'导入 LoRA 文件':'导入模型文件';$('#pickNote').textContent=k==='lora'?'选择 LoRA 文件、文件夹或 ZIP 压缩包。':'选择模型文件、模型文件夹或 ZIP 压缩包。';$('#listTitle').textContent=k==='lora'?'已导入 LoRA':'已导入模型';$('#filePicker').value='';$('#folderPicker').value='';$('#zipPicker').value='';render()}
+async function render(){const all=await getAll(),rows=all.filter(x=>x.kind===kind),box=$('#fileList');box.innerHTML='';if(!rows.length)box.innerHTML='<div class="empty">还没有导入文件</div>';else rows.sort((a,b)=>b.added-a.added).forEach(x=>{const row=document.createElement('div');row.className='item';const info=document.createElement('div'),name=document.createElement('b'),meta=document.createElement('small'),tag=document.createElement('span');name.textContent=x.name;meta.textContent=fmt(x.size)+(x.relativePath?' · '+x.relativePath:'')+' · '+new Date(x.added).toLocaleDateString();tag.className='badge';tag.textContent=x.kind==='lora'?'LoRA':'模型';info.append(name,meta,tag);const actions=document.createElement('div');actions.className='actions';if(x.kind==='model'){const use=document.createElement('button');use.className='btn';use.textContent=x.active?'已选择':'选择';use.onclick=()=>activate(x.id);actions.append(use)}const del=document.createElement('button');del.className='btn danger';del.textContent='删除';del.onclick=()=>remove(x);actions.append(del);row.append(info,actions);box.append(row)});const active=all.find(x=>x.active);$('#activeInfo').textContent=active?active.name+' · '+fmt(active.size):'尚未选择模型'}
 async function activate(id){const all=await getAll(),tx=db.transaction(STORE,'readwrite'),s=tx.objectStore(STORE);all.forEach(x=>{x.active=x.id===id;s.put(x)});tx.oncomplete=()=>{toast('已记录当前选择；这不代表模型已经可以推理');render()};tx.onerror=()=>toast('保存选择失败')}
-async function remove(x){if(!confirm('确定删除本地文件「'+x.name+'」？'))return;await new Promise((resolve,reject)=>{const r=store('readwrite').delete(x.id);r.onsuccess=resolve;r.onerror=()=>reject(r.error)});toast('已删除');render()}
+async function remove(x){if(!confirm('确定删除本地文件「'+x.name+'」？'))return;await new Promise((resolve,reject)=>{const r=db.transaction(STORE,'readwrite').objectStore(STORE).delete(x.id);r.onsuccess=resolve;r.onerror=()=>reject(r.error)});toast('已删除');render()}
+function saveFiles(files){return new Promise((resolve,reject)=>{const tx=db.transaction(STORE,'readwrite'),s=tx.objectStore(STORE);let count=0;for(const f of files){const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random()+'-'+count;s.put({id,name:f.name,relativePath:f.relativePath||f.webkitRelativePath||'',size:f.size,blob:f,kind,added:Date.now(),active:false});count++}tx.oncomplete=()=>resolve(count);tx.onerror=()=>reject(tx.error||new Error('IndexedDB 写入失败'))})}
+async function importNormal(){const folder=[...$('#folderPicker').files],single=[...$('#filePicker').files],files=folder.length?folder:single;if(!files.length)return toast('请先选择文件或文件夹');const total=files.reduce((n,f)=>n+f.size,0);if(total>1024*1024*1024&&!confirm('所选内容约 '+fmt(total)+'，iPhone Safari 存储空间可能不足。仍要尝试吗？'))return;busy=true;try{progress(10,'正在保存 '+files.length+' 个文件…');const n=await saveFiles(files);progress(100,'已保存 '+n+' 个文件');toast('导入成功：'+n+' 个文件');$('#filePicker').value='';$('#folderPicker').value='';await render()}catch(e){console.error(e);toast('导入失败：存储空间可能不足');}finally{busy=false;doneProgress()}}
+async function importZip(){const zipFile=$('#zipPicker').files[0];if(!zipFile)return toast('请先选择 ZIP 文件');if(!window.JSZip)return toast('ZIP 解压库加载失败，请联网刷新页面后重试');if(zipFile.size>1024*1024*1024&&!confirm('ZIP 大小为 '+fmt(zipFile.size)+'。iPhone 可能无法处理这么大的压缩包，仍要尝试吗？'))return;busy=true;try{progress(2,'正在读取 ZIP…');const zip=await JSZip.loadAsync(zipFile);const entries=Object.values(zip.files).filter(x=>!x.dir);if(!entries.length)throw new Error('压缩包内没有文件');let saved=0;for(let i=0;i<entries.length;i++){const entry=entries[i];progress(5+Math.round((i/entries.length)*90),'正在解压 '+(i+1)+' / '+entries.length+'：'+entry.name);const blob=await entry.async('blob');const parts=entry.name.split('/');const fileName=parts.pop()||entry.name;const file={name:fileName,relativePath:entry.name,size:blob.size,blob};await saveFiles([file]);saved++}progress(100,'解压完成');toast('ZIP 解压并导入完成：'+saved+' 个文件');$('#zipPicker').value='';await render()}catch(e){console.error(e);toast('ZIP 解压/导入失败：压缩包可能过大、损坏或空间不足');}finally{busy=false;doneProgress()}}
 $('#chooseFolderBtn').onclick=()=>$('#folderPicker').click();
-$('#importBtn').onclick=async()=>{const folderFiles=[...$('#folderPicker').files],singleFiles=[...$('#filePicker').files],files=folderFiles.length?folderFiles:singleFiles;if(!files.length)return toast('请先选择文件或文件夹');const total=files.reduce((n,f)=>n+f.size,0);if(total>1024*1024*1024&&!confirm('所选内容约 '+fmt(total)+'。iPhone Safari 本地存储空间可能不足，导入很可能失败。仍要尝试吗？'))return;const tx=db.transaction(STORE,'readwrite'),s=tx.objectStore(STORE);let count=0;for(const f of files){const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random();s.put({id,name:f.name,relativePath:f.webkitRelativePath||'',size:f.size,blob:f,kind,added:Date.now(),active:false});count++}tx.oncomplete=()=>{toast('已导入 '+count+' 个文件');$('#filePicker').value='';$('#folderPicker').value='';render()};tx.onerror=()=>toast('导入失败：可能是存储空间不足或文件过大')};
+$('#chooseZipBtn').onclick=()=>$('#zipPicker').click();
+$('#importBtn').onclick=()=>{if(!busy)importNormal()};
+$('#zipPicker').addEventListener('change',()=>{if($('#zipPicker').files.length)importZip()});
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>setKind(b.dataset.kind));
 openDB().then(render).catch(e=>{console.error(e);$('#fileList').innerHTML='<div class="empty">本地数据库无法打开。请在 HTTPS 的 GitHub Pages 地址中使用 Safari。</div>';toast('本地存储初始化失败')});
 })();
