@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>Studio AI · 本地模型中心</title>
+<style>
+:root{color-scheme:dark;--bg:#100f18;--panel:#1b1827;--line:#393249;--text:#f5f1fb;--muted:#aaa2b8;--pink:#ff83bd;--violet:#a78bfa}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:env(safe-area-inset-top) 14px calc(24px + env(safe-area-inset-bottom))}
+header{padding:18px 2px 14px;border-bottom:1px solid var(--line)}h1{font-size:21px;margin:0 0 6px}.muted,.note{color:var(--muted);font-size:12px;line-height:1.65}
+.tabs{display:flex;gap:8px;margin:16px 0}.tabs button,.btn{border:1px solid var(--line);background:#29243a;color:var(--text);padding:11px 14px;border-radius:11px;font-weight:600}.tabs button.active,.btn.primary{background:linear-gradient(110deg,var(--pink),var(--violet));color:#211827;border:0}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px;margin:12px 0}.panel h2{font-size:16px;margin:0 0 8px}
+input[type=file]{display:block;width:100%;margin:12px 0;color:var(--muted)}.btn{display:inline-block;margin:5px 5px 5px 0;cursor:pointer}.list{margin-top:12px}.item{padding:13px 0;border-top:1px solid var(--line);display:flex;gap:10px;align-items:center;justify-content:space-between}.item b{display:block;font-size:13px;overflow-wrap:anywhere}.item small{display:block;color:var(--muted);font-size:11px;margin-top:5px}.item .actions{display:flex;gap:6px;flex-shrink:0}.item .actions button{font-size:11px;padding:8px 9px}.danger{color:#ff9da9}.badge{font-size:10px;color:#d9c6ff;border:1px solid #65577e;padding:4px 7px;border-radius:20px;display:inline-block;margin-top:6px}.empty{text-align:center;color:var(--muted);padding:25px 8px;font-size:13px}
+#status{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#302a40;border:1px solid #66577e;border-radius:30px;padding:9px 14px;font-size:12px;display:none;max-width:90%;z-index:5}
+</style>
+</head>
+<body>
+<header><h1>Studio AI · 本地模型中心</h1><div class="muted">管理保存在当前 iPhone 浏览器中的模型文件与 LoRA。</div></header>
+<div class="tabs"><button class="active" data-kind="model">模型文件</button><button data-kind="lora">LoRA 文件</button></div>
+<section class="panel">
+<h2 id="pickTitle">导入模型文件</h2>
+<div class="note" id="pickNote">支持常见文件格式：.safetensors、.ckpt、.onnx、.gguf、.mlmodel、.mlpackage（选择文件后会复制到浏览器本地存储）。</div>
+<input id="filePicker" type="file" multiple>
+<button class="btn primary" id="importBtn">导入所选文件</button>
+<div class="note">提示：导入只代表保存文件，不代表模型已能运行。大型模型可能超出 iPhone Safari 的存储或内存限制；建议先用小文件测试。</div>
+</section>
+<section class="panel">
+<h2>当前选择</h2><div id="activeInfo" class="muted">尚未选择模型</div>
+</section>
+<section class="panel">
+<h2 id="listTitle">已导入模型</h2><div id="fileList" class="list"><div class="empty">正在读取本地存储…</div></div>
+</section>
+<section class="panel">
+<h2>重要说明</h2>
+<div class="note">• 文件保存在本机 Safari / 此 PWA 的 IndexedDB 中，不会自动上传到 GitHub。<br>• 清除 Safari 网站数据、删除网站数据或系统回收存储空间，可能导致文件丢失。请保留原始模型备份。<br>• 当前版本提供文件管理、分类和选择功能，尚未接入 Stable Diffusion / DreamLite 推理引擎。<br>• DreamLite 的 Diffusers 文件夹不能仅靠导入就直接推理；需要先确认模型架构，并转换为适配 iOS 的运行格式。</div>
+</section>
+<script>
+(()=> {
+'use strict';
+const DB='studio-ai-model-library-v1', STORE='assets';
+let db, kind='model';
+const $=s=>document.querySelector(s);
+const fmt=n=>n<1024*1024?(n/1024).toFixed(1)+' KB':(n/1024/1024).toFixed(2)+' MB';
+const toast=t=>{const el=$('#status');el.textContent=t;el.style.display='block';clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.style.display='none',2600)};
+function openDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open(DB,1);r.onupgradeneeded=()=>{if(!r.result.objectStoreNames.contains(STORE))r.result.createObjectStore(STORE,{keyPath:'id'})};r.onsuccess=()=>{db=r.result;resolve()};r.onerror=()=>reject(r.error)})}
+function store(mode='readonly'){return db.transaction(STORE,mode).objectStore(STORE)}
+function getAll(){return new Promise((resolve,reject)=>{const r=store().getAll();r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
+function classify(name){return /\.(safetensors|ckpt|pt|pth|bin|onnx|gguf|mlmodel|mlpackage|tflite)$/i.test(name)?'model':'other'}
+function setKind(k){kind=k;document.querySelectorAll('.tabs button').forEach(b=>b.classList.toggle('active',b.dataset.kind===k));$('#pickTitle').textContent=k==='lora'?'导入 LoRA 文件':'导入模型文件';$('#pickNote').textContent=k==='lora'?'选择 LoRA 权重文件，常见格式为 .safetensors 或 .ckpt。':'选择模型权重或模型组件文件。';$('#listTitle').textContent=k==='lora'?'已导入 LoRA':'已导入模型';$('#filePicker').value='';render()}
+async function render(){const rows=(await getAll()).filter(x=>x.kind===kind);const box=$('#fileList');box.innerHTML='';if(!rows.length){box.innerHTML='<div class="empty">还没有导入文件</div>'}else rows.sort((a,b)=>b.added-a.added).forEach(x=>{const row=document.createElement('div');row.className='item';const info=document.createElement('div');const name=document.createElement('b');name.textContent=x.name;const meta=document.createElement('small');meta.textContent=fmt(x.size)+' · '+new Date(x.added).toLocaleDateString();const tag=document.createElement('span');tag.className='badge';tag.textContent=x.kind==='lora'?'LoRA':'模型';info.append(name,meta,tag);const actions=document.createElement('div');actions.className='actions';if(x.kind==='model'){const use=document.createElement('button');use.className='btn';use.textContent=x.active?'已选择':'选择';use.onclick=()=>activate(x.id);actions.append(use)}const del=document.createElement('button');del.className='btn danger';del.textContent='删除';del.onclick=()=>remove(x);actions.append(del);row.append(info,actions);box.append(row)});const active=(await getAll()).find(x=>x.active);$('#activeInfo').textContent=active?active.name+' · '+fmt(active.size):'尚未选择模型'}
+async function activate(id){const all=await getAll();const tx=db.transaction(STORE,'readwrite'),s=tx.objectStore(STORE);all.forEach(x=>{x.active=x.id===id;s.put(x)});tx.oncomplete=()=>{toast('已设置为当前选择（仅记录选择，不代表可推理）');render()};tx.onerror=()=>toast('保存选择失败')}
+async function remove(x){if(!confirm('确定删除本地文件「'+x.name+'」？'))return;await new Promise((resolve,reject)=>{const r=store('readwrite').delete(x.id);r.onsuccess=resolve;r.onerror=()=>reject(r.error)});toast('已删除');render()}
+$('#importBtn').onclick=async()=>{const files=[...$('#filePicker').files];if(!files.length)return toast('请先选择文件');const tx=db.transaction(STORE,'readwrite'),s=tx.objectStore(STORE);let count=0;for(const f of files){const id=crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random();s.put({id,name:f.name,size:f.size,blob:f,kind,added:Date.now(),active:false});count++}tx.oncomplete=()=>{toast('已导入 '+count+' 个文件');$('#filePicker').value='';render()};tx.onerror=()=>toast('导入失败，可能是存储空间不足')};
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>setKind(b.dataset.kind));
+openDB().then(render).catch(e=>{console.error(e);$('#fileList').innerHTML='<div class="empty">本地数据库无法打开。请确认在 HTTPS 的 GitHub Pages 地址中使用 Safari。</div>';toast('本地存储初始化失败')});
+})();
+</script>
+<div id="status" role="status"></div>
+</body></html>
