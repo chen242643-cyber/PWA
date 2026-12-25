@@ -3,27 +3,48 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GPU 检测</title>
+<title>GPU 深度检测</title>
 </head>
 <body>
-<h2>iPhone 本地 AI 引擎检测</h2>
-<p id="result">正在检测……</p>
+<h2>iPhone AI GPU 深度检测</h2>
+<pre id="result">正在检测 GPU...</pre>
 
 <script>
-const result = document.getElementById("result");
+async function test() {
+  const out = document.getElementById("result");
 
-if (!navigator.gpu) {
-  result.innerHTML =
-    "❌ 当前浏览器没有提供 WebGPU，暂时无法运行 Diffusers.js。";
-} else {
-  navigator.gpu.requestAdapter().then(adapter => {
-    result.innerHTML = adapter
-      ? "✅ 检测到 WebGPU，正在检查设备兼容性。"
-      : "❌ 没有可用的 GPU 适配器。";
-  }).catch(error => {
-    result.innerHTML = "检测失败：" + error.message;
-  });
+  try {
+    if (!navigator.gpu) {
+      throw new Error("WebGPU 不可用");
+    }
+
+    const adapter = await navigator.gpu.requestAdapter();
+
+    if (!adapter) {
+      throw new Error("没有可用的 GPU 适配器");
+    }
+
+    const device = await adapter.requestDevice();
+
+    out.textContent =
+      "✅ GPU 设备创建成功！\n\n" +
+      "最大缓冲区：" +
+      device.limits.maxBufferSize +
+      "\n\n" +
+      "最大计算工作组：" +
+      device.limits.maxComputeWorkgroupSizeX +
+      "\n\n" +
+      "支持的功能：" +
+      [...adapter.features].join(", ");
+
+    device.destroy();
+
+  } catch (e) {
+    out.textContent = "❌ 检测失败：\n" + e.message;
+  }
 }
+
+test();
 </script>
 </body>
 </html>
