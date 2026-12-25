@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite GPU 测试</title>
+
+<style>
+body {
+  background: #100f18;
+  color: white;
+  font-family: Arial, sans-serif;
+  padding: 24px;
+}
+h2 { color: #ff83bd; }
+button {
+  background: #a78bfa;
+  color: white;
+  border: 0;
+  padding: 14px 24px;
+  border-radius: 10px;
+  font-size: 16px;
+}
+#result {
+  margin-top: 20px;
+  padding: 16px;
+  background: #242132;
+  border-radius: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+</style>
+</head>
+
+<body>
+
+<h2>DreamLite GPU 测试</h2>
+
+<p>检测 iPhone Safari 是否能够执行真正的 GPU 计算。</p>
+
+<button onclick="runTest()">开始 GPU 测试</button>
+
+<div id="result">等待测试...</div>
+
+<script>
+async function runTest() {
+  const output = document.getElementById("result");
+
+  output.textContent = "正在检测...\n";
+
+  try {
+    if (!navigator.gpu) {
+      throw new Error("当前浏览器没有启用 WebGPU");
+    }
+
+    output.textContent += "WebGPU API：存在\n";
+
+    const adapter = await navigator.gpu.requestAdapter();
+
+    if (!adapter) {
+      throw new Error("无法获取 GPU Adapter");
+    }
+
+    output.textContent += "GPU Adapter：成功\n";
+
+    const device = await adapter.requestDevice();
+
+    output.textContent += "GPU Device：成功\n";
+
+    device.lost.then(info => {
+      output.textContent += "\nGPU 设备丢失：" + info.message;
+    });
+
+    const shader = device.createShaderModule({
+      code: `
+        @group(0) @binding(0)
+        var<storage, read_write> data: array<u32>;
+
+        @compute @workgroup_size(1)
+        fn main() {
+          data[0] = 123456;
+        }
+      `
+    });
+
+    const buffer = device.createBuffer({
+      size: 4,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_SRC
+    });
+
+    const resultBuffer = device.createBuffer({
+      size: 4,
+      usage:
+        GPUBufferUsage.MAP_READ |
+        GPUBufferUsage.COPY_DST
+    });
+
+    const pipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: {
+        module: shader,
+        entryPoint: "main"
+      }
+    });
+
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{
+        binding: 0,
+        resource: { buffer }
+      }]
+    });
+
+    const encoder = device.createCommandEncoder();
+
+    const pass = encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+      buffer, 0, resultBuffer, 0, 4
+    );
+
+    device.queue.submit([encoder.finish()]);
+
+    await resultBuffer.mapAsync(GPUMapMode.READ);
+
+    const value = new Uint32Array(
+      resultBuffer.getMappedRange()
+    )[0];
+
+    resultBuffer.unmap();
+
+    if (value !== 123456) {
+      throw new Error("GPU 计算结果不正确：" + value);
+    }
+
+    output.textContent +=
+      "\n测试结果：成功！\n" +
+      "GPU 计算结果：" + value +
+      "\n你的浏览器已经成功执行 WebGPU 计算。";
+
+    buffer.destroy();
+    resultBuffer.destroy();
+    device.destroy();
+
+  } catch (error) {
+    output.textContent +=
+      "\n测试失败：\n" +
+      error.name + "\n" +
+      error.message;
+  }
+}
+</script>
+
+</body>
+</html>
