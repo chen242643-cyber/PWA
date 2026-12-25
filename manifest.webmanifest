@@ -1,0 +1,17 @@
+{
+  "name": "Studio AI Ultimate",
+  "short_name": "Studio AI",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0d0c14",
+  "theme_color": "#11101b",
+  "description": "本地与云端 AI 创作工作台",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
