@@ -2,37 +2,92 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport"
-content="width=device-width,initial-scale=1">
-<title>扩散模型兼容性检测</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Diffusers.js 诊断</title>
+<style>
+body {
+  background:#15121f;
+  color:white;
+  font:16px Arial;
+  padding:24px;
+}
+pre {
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  background:#292438;
+  padding:18px;
+  border-radius:12px;
+}
+</style>
 </head>
 <body>
-<h2>Diffusers.js 模型检测</h2>
-<pre id="result">正在检测……</pre>
 
-<script type="module">
+<h2>Studio AI 引擎诊断</h2>
+<pre id="result">页面已打开，准备检测……</pre>
+
+<script>
 const out = document.getElementById("result");
 
-try {
-  const { DiffusionPipeline } =
-    await import(
-      "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@0.0.1-preview.2"
-    );
-
-  const model = "carlofkl/DreamLite-mobile";
-
-  out.textContent = "引擎加载成功，正在检查模型兼容性……";
-
-  const support =
-    await DiffusionPipeline.checkAvailability(model);
-
-  out.textContent = support.ok
-    ? "✅ 模型兼容性检查通过！\n可以继续尝试加载模型。"
-    : "❌ 暂不支持：\n" + support.reason;
-
-} catch (e) {
-  out.textContent = "检测失败：\n" + e.message;
+function log(message) {
+  out.textContent += "\n" + message;
 }
+
+window.onerror = function(message) {
+  log("页面错误：" + message);
+};
+
+window.addEventListener("unhandledrejection", e => {
+  log("异步错误：" + e.reason);
+});
+
+async function test() {
+  try {
+    log("1. 检查 WebGPU");
+
+    if (!navigator.gpu) {
+      throw new Error("浏览器没有 WebGPU");
+    }
+
+    const adapter = await navigator.gpu.requestAdapter();
+
+    if (!adapter) {
+      throw new Error("GPU 适配器不可用");
+    }
+
+    log("2. GPU 检测成功");
+
+    log("3. 正在连接 Diffusers.js CDN");
+
+    const url =
+      "https://cdn.jsdelivr.net/npm/@huggingface/diffusers@0.0.1-preview.2";
+
+    const lib = await import(url);
+
+    log("4. 引擎模块加载成功");
+
+    if (!lib.DiffusionPipeline) {
+      throw new Error("找不到 DiffusionPipeline");
+    }
+
+    log("5. 正在检查 DreamLite");
+
+    const result =
+      await lib.DiffusionPipeline.checkAvailability(
+        "carlofkl/DreamLite-mobile"
+      );
+
+    log(result.ok
+      ? "✅ 模型兼容性检查通过"
+      : "❌ 模型暂不兼容：" + result.reason);
+
+  } catch (error) {
+    log("❌ 检测失败：");
+    log(error.name + ": " + error.message);
+  }
+}
+
+test();
 </script>
+
 </body>
 </html>
