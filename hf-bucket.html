@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<title>DreamLite 私密 Bucket 连接</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:20px 14px 40px;background:#0f172a;color:#e5e7eb;font:16px -apple-system,BlinkMacSystemFont,sans-serif}
+main{max-width:760px;margin:auto}.card{background:#111827;border:1px solid #334155;border-radius:16px;padding:16px;margin:14px 0}
+h1{font-size:21px}p,.hint{color:#aebbd0;font-size:13px;line-height:1.6}
+label{display:block;margin:12px 0 6px;font-size:14px}
+input{width:100%;padding:13px;border:1px solid #475569;border-radius:10px;background:#0b1220;color:white;font-size:15px}
+button{padding:12px 16px;border:0;border-radius:10px;background:#2563eb;color:white;font-weight:600;font-size:15px;margin:10px 8px 0 0}
+button.secondary{background:#334155}button:disabled{opacity:.5}
+#status{white-space:pre-wrap;color:#93c5fd;font-size:13px;line-height:1.6}
+.item{padding:10px 0;border-bottom:1px solid #263449;overflow-wrap:anywhere}.size{color:#94a3b8;font-size:12px}
+code{overflow-wrap:anywhere;color:#bfdbfe}
+</style>
+</head>
+<body><main>
+<h1>DreamLite 私密 Bucket 连接</h1>
+<p>连接 Hugging Face 私密存储并查看文件清单。Token 仅保留在当前页面内存中，不写入 GitHub，也不保存到浏览器存储。</p>
+<div class="card">
+<label>Hugging Face Read Token</label>
+<input id="token" type="password" autocomplete="off" placeholder="hf_...">
+<div><button id="connect">连接并读取文件清单</button><button class="secondary" id="clear">清除</button></div>
+<div id="status">尚未连接。</div>
+</div>
+<div class="card">
+<strong>Bucket</strong><p><code>miliwanzi0615/DreamLite-mobile-bucket</code></p>
+<div id="files" class="hint">连接成功后显示文件。</div>
+</div>
+<div class="card">
+<strong>说明</strong>
+<p>此页面先验证私密 Bucket 授权和文件清单读取，不代表扩散模型已经加载。Bucket 是对象存储；后续还要核对文件结构、权重格式及 Diffusers.js 兼容性。不要把 Token 发给任何人。</p>
+</div>
+</main>
+<script type="module">
+import { listFiles } from "https://esm.sh/@huggingface/hub";
+const bucket = "buckets/miliwanzi0615/DreamLite-mobile-bucket";
+const $ = id => document.getElementById(id);
+let activeToken = "";
+function say(t){$("status").textContent=t}
+function fmt(n){if(n==null)return "";const u=["B","KB","MB","GB"];let i=0;while(n>=1024&&i<u.length-1){n/=1024;i++}return n.toFixed(i?1:0)+" "+u[i]}
+$("connect").addEventListener("click", async()=>{
+ const token=$("token").value.trim();
+ if(!token){say("请先输入 Read Token。");return}
+ $("connect").disabled=true;$("files").textContent="正在读取 Bucket 文件清单…";say("正在验证授权…");
+ try{
+   const rows=[];
+   for await (const f of listFiles({repo:bucket,recursive:true,accessToken:token})){
+     rows.push({path:f.path,size:f.size});
+   }
+   activeToken=token;
+   rows.sort((a,b)=>a.path.localeCompare(b.path));
+   $("files").innerHTML="";
+   if(!rows.length){$("files").textContent="已连接，但没有列出文件。请检查 Bucket 内容和 Token 权限。"}
+   for(const f of rows){
+     const div=document.createElement("div");div.className="item";
+     const name=document.createElement("div");name.textContent=f.path;
+     const size=document.createElement("div");size.className="size";size.textContent=fmt(f.size);
+     div.append(name,size);$("files").append(div);
+   }
+   const total=rows.reduce((s,f)=>s+(f.size||0),0);
+   say("授权成功。共读取 "+rows.length+" 个文件，合计约 "+fmt(total)+
+     "。Token 仅保存在当前页面内存中。");
+ }catch(e){
+   activeToken="";$("files").textContent="读取失败。请确认 Token 对该私密 Bucket 有 Read 权限，并检查网络。";
+   say("连接失败："+(e?.message||String(e))+"\n请不要把 Token 发给我。");
+ }finally{$("connect").disabled=false}
+});
+$("clear").addEventListener("click",()=>{$("token").value="";activeToken="";$("files").textContent="已清除。";say("Token 已从当前页面内存中清除。")});
+</script>
+</body></html>
