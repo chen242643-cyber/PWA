@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPU 检测</title>
+</head>
+<body>
+<h2>iPhone 本地 AI 引擎检测</h2>
+<p id="result">正在检测……</p>
+
+<script>
+const result = document.getElementById("result");
+
+if (!navigator.gpu) {
+  result.innerHTML =
+    "❌ 当前浏览器没有提供 WebGPU，暂时无法运行 Diffusers.js。";
+} else {
+  navigator.gpu.requestAdapter().then(adapter => {
+    result.innerHTML = adapter
+      ? "✅ 检测到 WebGPU，正在检查设备兼容性。"
+      : "❌ 没有可用的 GPU 适配器。";
+  }).catch(error => {
+    result.innerHTML = "检测失败：" + error.message;
+  });
+}
+</script>
+</body>
+</html>
