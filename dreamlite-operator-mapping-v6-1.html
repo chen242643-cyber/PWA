@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.1 算子结构映射</title>
+<style>
+body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px 3px;font-weight:bold}
+input{display:block;margin:12px 0;max-width:100%}
+pre,textarea{width:100%;box-sizing:border-box;background:#10111b;color:#eee;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+textarea{height:180px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.1 · 算子结构映射</h2>
+<p class="small">读取V6.0真实Tensor绑定清单，分析卷积、Attention、Linear和Norm结构及维度关系。不执行完整UNet推理。</p>
+
+<div class="card">
+<h3>① 选择V6.0绑定清单</h3>
+<input id="file" type="file" accept=".json">
+<button id="run">开始算子结构检查</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="card">
+<h3>② 检查结果</h3>
+<pre id="stats">等待分析</pre>
+</div>
+
+<div class="card">
+<h3>③ 详细报告</h3>
+<textarea id="report" readonly></textarea>
+<button id="copy">复制报告</button>
+<button id="download" disabled>下载V6.1检查清单</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+let result=null;
+
+function parentName(n){
+ return n.replace(/\.(weight|bias|scale|shift|gamma|beta)$/i,"");
+}
+
+function shapeText(s){
+ return Array.isArray(s)?"["+s.join("×")+"]":"未知";
+}
+
+function checkTensor(t){
+ const s=t.shape||[];
+ const role=t.role||"OTHER";
+ const name=t.name||"";
+ const r={name,role,shape:s,valid:true,notes:[]};
+
+ if(!s.length||s.some(x=>!Number.isSafeInteger(x)||x<=0)){
+  r.valid=false;
+  r.notes.push("Shape无效");
+  return r;
+ }
+
+ if(role==="CONVOLUTION"){
+  if(s.length!==4){
+   r.valid=false;
+   r.notes.push("卷积权重不是四维");
+  }else{
+   r.notes.push("四维卷积候选，格式按[out,in,height,width]检查");
+  }
+ }
+
+ if(role==="LINEAR"){
+  if(s.length!==2){
+   r.valid=false;
+   r.notes.push("Linear权重不是二维");
+  }else{
+   r.notes.push("二维Linear权重候选");
+  }
+ }
+
+ if(role==="NORMALIZATION"){
+  if(s.length!==1){
+   r.notes.push("需要核对归一化参数布局");
+  }else{
+   r.notes.push("一维归一化参数");
+  }
+ }
+
+ if(role.startsWith("ATTENTION")){
+  if(s.length!==2){
+   r.notes.push("Attention投影维度不是二维，需人工核对");
+  }else{
+   r.notes.push("二维Attention投影候选");
+  }
+ }
+
+ return r;
+}
+
+function projectionKind(name){
+ const n=name.toLowerCase();
+ if(/attn.*(to_q|q_proj)|to_q|q_proj/.test(n))return "Q";
+ if(/attn.*(to_k|k_proj)|to_k|k_proj/.test(n))return "K";
+ if(/attn.*(to_v|v_proj)|to_v|v_proj/.test(n))return "V";
+ if(/attn.*(to_out|out_proj|o_proj)|to_out|out_proj|o_proj/.test(n))return "OUT";
+ return null;
+}
+
+function attentionGroups(tensors){
+ const groups={};
+ for(const t of tensors){
+  const kind=projectionKind(t.name);
+  if(!kind)continue;
+
+  let base=parentName(t.name);
+  base=base.replace(/(\.to_q|\.q_proj|\.to_k|\.k_proj|\.to_v|\.v_proj|\.to_out\.0|\.to_out|\.out_proj|\.o_proj)$/i,"");
+
+  if(!groups[base])groups[base]={Q:[],K:[],V:[],OUT:[]};
+  groups[base][kind].push(t);
+ }
+ return groups;
+}
+
+function analyzeAttention(tensors){
+ const groups=attentionGroups(tensors);
+ let complete=0,incomplete=0,dimensionWarnings=0;
+ const details=[];
+
+ for(const [name,g] of Object.entries(groups)){
+  const hasQ=g.Q.length>0,hasK=g.K.length>0;
+  const hasV=g.V.length>0,hasO=g.OUT.length>0;
+  const full=hasQ&&hasK&&hasV&&hasO;
+
+  if(full)complete++;else incomplete++;
+
+  const all=[...g.Q,...g.K,...g.V,...g.OUT];
+  const shapes=all.map(x=>x.shape||[]);
+  let warning=false;
+
+  // 常见二维Linear投影：[输出维度,输入维度]
+  const q=g.Q[0]?.shape;
+  const k=g.K[0]?.shape;
+  const v=g.V[0]?.shape;
+  const o=g.OUT[0]?.shape;
+
+  if(q&&k&&v&&q.length===2&&k.length===2&&v.length===2){
+   if(q[1]!==k[1]||q[1]!==v[1])warning=true;
+  }
+
+  if(o&&o.length===2&&q&&q.length===2){
+   // OUT输入维度不一定等于Q输出维度，尤其存在分组注意力时仅记录供核对
+   if(o[1]!==q[0])warning=true;
+  }
+
+  if(warning)dimensionWarnings++;
+
+  details.push({
+   module:name,
+   Q:g.Q.map(x=>({name:x.name,shape:x.shape})),
+   K:g.K.map(x=>({name:x.name,shape:x.shape})),
+   V:g.V.map(x=>({name:x.name,shape:x.shape})),
+   OUT:g.OUT.map(x=>({name:x.name,shape:x.shape})),
+   complete_qkvo:full,
+   dimension_warning:warning
+  });
+ }
+
+ return {groups,complete,incomplete,dimensionWarnings,details};
+}
+
+$("run").onclick=async()=>{
+ const file=$("file").files[0];
+ if(!file){$("status").textContent="请先选择V6.0 JSON文件";return;}
+
+ $("run").disabled=true;
+ $("status").textContent="正在分析算子结构……";
+
+ try{
+  const data=JSON.parse(await file.text());
+
+  if(data.version!=="6.0"||
+     data.format!=="DreamLite-UNet-Layer-Binding"){
+   throw Error("请选择DreamLite V6.0网络层绑定JSON清单");
+  }
+
+  const tensors=data.tensors||[];
+  if(!tensors.length)throw Error("清单中没有Tensor数据");
+
+  const conv=[];
+  const linear=[];
+  const norm=[];
+  const attention=[];
+  const bias=[];
+  const other=[];
+  const checked=[];
+
+  for(const t of tensors){
+   const r=checkTensor(t);
+   checked.push(r);
+
+   switch(t.role){
+    case "CONVOLUTION":conv.push(t);break;
+    case "LINEAR":linear.push(t);break;
+    case "NORMALIZATION":norm.push(t);break;
+    case "ATTENTION_QUERY":
+    case "ATTENTION_KEY":
+    case "ATTENTION_VALUE":
+    case "ATTENTION_OUTPUT":
+    case "ATTENTION_OTHER":attention.push(t);break;
+    case "BIAS":bias.push(t);break;
+    default:other.push(t);
+   }
+  }
+
+  const convBad=conv.filter(t=>(t.shape||[]).length!==4);
+  const linearBad=linear.filter(t=>(t.shape||[]).length!==2);
+  const normVector=norm.filter(t=>(t.shape||[]).length===1);
+  const attn2D=attention.filter(t=>(t.shape||[]).length===2);
+  const attnOther=attention.length-attn2D.length;
+
+  const att=analyzeAttention(tensors);
+
+  // 检查同一模块的Weight/Bias输出维度
+  const modules={};
+  for(const t of tensors){
+   const key=parentName(t.name);
+   if(!modules[key])modules[key]={};
+   if(/\.weight$/i.test(t.name))modules[key].weight=t;
+   if(/\.bias$/i.test(t.name))modules[key].bias=t;
+  }
+
+  let pairChecked=0,pairMatch=0,pairMismatch=0;
+  const pairErrors=[];
+
+  for(const [name,m] of Object.entries(modules)){
+   if(!m.weight||!m.bias)continue;
+   pairChecked++;
+
+   const ws=m.weight.shape||[];
+   const bs=m.bias.shape||[];
+   const outputDim=ws.length?ws[0]:null;
+
+   if(bs.length===1&&bs[0]===outputDim){
+    pairMatch++;
+   }else{
+    pairMismatch++;
+    pairErrors.push(name+"：Weight "+shapeText(ws)+" / Bias "+shapeText(bs));
+   }
+  }
+
+  const invalid=checked.filter(x=>!x.valid);
+  const passed=invalid.length===0&&convBad.length===0&&
+    linearBad.length===0&&pairMismatch===0;
+
+  result={
+   format:"DreamLite-Operator-Mapping",
+   version:"6.1",
+   source:file.name,
+   summary:{
+    tensor_count:tensors.length,
+    convolution_count:conv.length,
+    linear_count:linear.length,
+    normalization_count:norm.length,
+    attention_tensor_count:attention.length,
+    attention_2d_count:attn2D.length,
+    attention_non_2d_count:attnOther,
+    bias_count:bias.length,
+    other_count:other.length,
+    invalid_shape_count:invalid.length,
+    conv_shape_errors:convBad.length,
+    linear_shape_errors:linearBad.length,
+    weight_bias_pairs_checked:pairChecked,
+    weight_bias_pairs_matched:pairMatch,
+    weight_bias_pairs_mismatched:pairMismatch,
+    attention_groups:Object.keys(att.groups).length,
+    attention_complete_qkvo:att.complete,
+    attention_incomplete:att.incomplete,
+    attention_dimension_warnings:att.dimensionWarnings,
+    passed
+   },
+   attention_groups:att.details,
+   weight_bias_errors:pairErrors,
+   invalid_tensors:invalid,
+   tensor_checks:checked
+  };
+
+  const lines=[
+   "DreamLite V6.1 算子结构映射报告",
+   "",
+   "结果："+(passed?"基础结构检查通过":"发现需要核对的项目"),
+   "Tensor总数："+tensors.length,
+   "",
+   "算子分类：",
+   "Conv2D："+conv.length,
+   "Linear："+linear.length,
+   "Normalization："+norm.length,
+   "Attention Tensor："+attention.length,
+   "Attention二维投影："+attn2D.length,
+   "Attention非二维："+attnOther,
+   "Bias："+bias.length,
+   "其他："+other.length,
+   "",
+   "结构检查：",
+   "异常Shape："+invalid.length,
+   "卷积维度异常："+convBad.length,
+   "Linear维度异常："+linearBad.length,
+   "",
+   "Weight/Bias检查：",
+   "配对检查："+pairChecked,
+   "维度匹配："+pairMatch,
+   "维度不匹配："+pairMismatch,
+   "",
+   "Attention分组：",
+   "投影组："+Object.keys(att.groups).length,
+   "完整Q/K/V/OUT组："+att.complete,
+   "不完整组："+att.incomplete,
+   "维度关系警告："+att.dimensionWarnings,
+   "",
+   "说明：",
+   "这是基于真实Tensor名称、Shape和Weight/Bias关系的结构初筛。",
+   "Attention维度警告不一定代表错误，分组注意力和特殊投影结构需要结合真实架构确认。",
+   "本报告不代表算子已经执行，也不代表完整UNet推理成功。"
+  ];
+
+  if(pairErrors.length){
+   lines.push("Weight/Bias维度异常样本：");
+   lines.push(...pairErrors.slice(0,20));
+  }
+
+  if(invalid.length){
+   lines.push("异常Tensor样本：");
+   lines.push(...invalid.slice(0,20).map(x=>x.name+"："+x.notes.join(",")));
+  }
+
+  const report=lines.join("\n");
+  $("stats").textContent=report;
+  $("report").value=report;
+  $("status").textContent=passed?
+   "V6.1基础算子结构检查通过！":
+   "检查完成，请查看异常和维度警告。";
+  $("download").disabled=false;
+
+ }catch(e){
+  $("status").textContent="失败："+e.message;
+  $("stats").textContent=e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告文字复制";
+ }
+};
+
+$("download").onclick=()=>{
+ if(!result)return;
+ const blob=new Blob([JSON.stringify(result,null,2)],{type:"application/json"});
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download="dreamlite-v6.1-operator-mapping.json";
+ a.click();
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+};
+</script>
+</body>
+</html>
