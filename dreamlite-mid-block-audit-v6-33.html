@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.33 Mid Block Audit</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font:15px -apple-system,BlinkMacSystemFont,Arial;line-height:1.6}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#211e2d;padding:16px;border-radius:12px;margin:14px 0}
+button,input{display:block;width:100%;padding:13px;margin:12px 0;border-radius:9px}
+button{background:#ff83bd;color:#241321;border:0;font-weight:bold}
+input{background:#171521;color:white;border:1px solid #555}
+textarea{width:100%;height:500px;background:#171521;color:#eee;border:1px solid #555;padding:12px;font-size:12px}
+#status{color:#71e0ad;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.33 · Mid Block 真实权重审计</h2>
+
+<div class="box">
+<p>选择 DreamLite UNet Safetensors 文件：</p>
+<input id="weights" type="file" accept=".safetensors">
+<button id="run">开始 V6.33 Mid Block 审计</button>
+<p id="status">等待模型文件</p>
+</div>
+
+<div class="box">
+<h3>审计报告</h3>
+<textarea id="report" readonly>等待扫描</textarea>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function fmt(n){
+ return (n/1024/1024).toFixed(2)+" MiB";
+}
+
+async function audit(){
+ const file=$("weights").files[0];
+ if(!file){
+  $("status").textContent="请先选择 Safetensors 文件";
+  return;
+ }
+
+ $("run").disabled=true;
+
+ const lines=[];
+ try{
+  $("status").textContent="读取 Safetensors Header...";
+
+  const first=await file.slice(0,8).arrayBuffer();
+  const headerSize=Number(new DataView(first).getBigUint64(0,true));
+
+  if(!Number.isSafeInteger(headerSize)||
+     headerSize<=0||
+     headerSize>file.size-8||
+     headerSize>100*1024*1024){
+   throw Error("Safetensors Header 长度异常");
+  }
+
+  const start=8+headerSize;
+  const header=JSON.parse(
+   new TextDecoder().decode(
+    await file.slice(8,start).arrayBuffer()
+   )
+  );
+
+  const tensors=Object.entries(header)
+   .filter(([k,v])=>v&&Array.isArray(v.shape)&&Array.isArray(v.data_offsets));
+
+  const mid=tensors.filter(([name])=>
+   name.startsWith("mid_block.")
+  );
+
+  if(mid.length===0){
+   throw Error("没有找到 mid_block.* 权重");
+  }
+
+  let invalid=0;
+  let overlap=0;
+  let badBytes=0;
+  let totalParams=0;
+  let totalBytes=0;
+
+  const ranges=[];
+
+  for(const [name,t] of mid){
+   const count=product(t.shape);
+   const [a,b]=t.data_offsets;
+   const expected=count*(
+    t.dtype==="BF16"||t.dtype==="F16"?2:
+    t.dtype==="F32"?4:
+    t.dtype==="F64"?8:0
+   );
+
+   totalParams+=count;
+   totalBytes+=b-a;
+
+   if(!Number.isSafeInteger(a)||
+      !Number.isSafeInteger(b)||
+      a<0||b<a||start+b>file.size){
+    invalid++;
+   }
+
+   if(expected===0||b-a!==expected){
+    badBytes++;
+   }
+
+   ranges.push({a,b,name});
+  }
+
+  ranges.sort((x,y)=>x.a-y.a);
+
+  for(let i=1;i<ranges.length;i++){
+   if(ranges[i].a<ranges[i-1].b)overlap++;
+  }
+
+  const groups={};
+  for(const [name,t] of mid){
+   const parts=name.split(".");
+   const group=parts.length>2?parts[1]:"other";
+   if(!groups[group])groups[group]={
+    count:0,params:0,bytes:0
+   };
+   groups[group].count++;
+   groups[group].params+=product(t.shape);
+   groups[group].bytes+=t.data_offsets[1]-t.data_offsets[0];
+  }
+
+  lines.push(
+   "DreamLite V6.33 Mid Block 真实权重审计报告",
+   "",
+   "文件："+file.name,
+   "文件大小："+file.size+" bytes",
+   "Header："+headerSize+" bytes",
+   "模型：DreamLiteUNetModel",
+   "源码 Commit：e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8",
+   "",
+   "【Mid Block 权重统计】",
+   "Tensor 数量："+mid.length,
+   "参数总数："+totalParams.toLocaleString(),
+   "权重数据："+fmt(totalBytes),
+   "偏移异常："+invalid,
+   "字节长度异常："+badBytes,
+   "数据重叠："+overlap,
+   "",
+   "【子模块统计】"
+  );
+
+  for(const [name,g] of Object.entries(groups)){
+   lines.push(
+    name+
+    "：Tensor "+g.count+
+    "；参数 "+g.params.toLocaleString()+
+    "；数据 "+fmt(g.bytes)
+   );
+  }
+
+  lines.push(
+   "",
+   "【真实 Tensor 名称与 Shape】"
+  );
+
+  for(const [name,t] of mid){
+   lines.push(
+    name+" | "+t.dtype+
+    " | "+JSON.stringify(t.shape)+
+    " | "+(t.data_offsets[1]-t.data_offsets[0])+" bytes"
+   );
+  }
+
+  const resnets=mid.filter(([n])=>
+   /^mid_block\.resnets\.\d+\./.test(n)
+  );
+
+  const attentions=mid.filter(([n])=>
+   n.startsWith("mid_block.attentions.")
+  );
+
+  const transformer=mid.filter(([n])=>
+   /^mid_block\.attentions\.\d+\.transformer_blocks\.\d+\./.test(n)
+  );
+
+  const layers=new Set();
+
+  for(const [name] of transformer){
+   const m=name.match(/transformer_blocks\.(\d+)\./);
+   if(m)layers.add(Number(m[1]));
+  }
+
+  lines.push(
+   "",
+   "【结构识别】",
+   "Mid ResNet Tensor："+resnets.length,
+   "Mid Attention Tensor："+attentions.length,
+   "Transformer Tensor："+transformer.length,
+   "Transformer Block 编号："+[...layers].sort((a,b)=>a-b).join(", "),
+   "Transformer Block 数量："+layers.size,
+   "",
+   "【结构目标】",
+   "Mid ResNet：2 个",
+   "Mid Transformer2D：1 个",
+   "Transformer Block：4 层",
+   "通道：896",
+   "Attention Heads：14",
+   "KV Heads：1",
+   "Head Dim：64",
+   "Cross Attention Dim：2304",
+   "",
+   "【审计结论】"
+  );
+
+  const good=invalid===0&&badBytes===0&&overlap===0;
+
+  lines.push(
+   good?
+   "Safetensors Mid Block 数据区检查通过":
+   "Safetensors Mid Block 数据区存在异常",
+   "",
+   "注意：本页只检查真实权重结构、名称、Shape、偏移和字节长度。",
+   "尚未执行 Mid Block GPU 计算。",
+   "尚未证明完整 Transformer 执行顺序。",
+   "下一步需要依据真实权重 Shape 和固定源码制作 GPU 测试。"
+  );
+
+  $("report").value=lines.join("\n");
+  $("status").textContent=good?
+   "V6.33 权重审计完成":
+   "发现权重数据异常";
+
+ }catch(e){
+  lines.push("V6.33 审计失败","",e.stack||e.message);
+  $("report").value=lines.join("\n");
+  $("status").textContent="失败："+e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",audit);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText($("report").value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  $("report").select();
+  document.execCommand("copy");
+  $("status").textContent="请长按报告复制";
+ }
+});
+</script>
+</body>
+</html>
