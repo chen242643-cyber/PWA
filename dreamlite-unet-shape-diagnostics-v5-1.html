@@ -3,203 +3,242 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DreamLite V5.2 文字诊断</title>
+<title>DreamLite V5.3 精确结构提取器</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
 .container{max-width:900px;margin:auto}
-h1{font-size:22px;color:#ff83bd}
-h2{font-size:17px;color:#a78bfa}
+h1{color:#ff83bd;font-size:23px}
+h2{color:#a78bfa;font-size:17px}
 .card{background:#1b1c2a;border:1px solid #34354a;border-radius:13px;padding:14px;margin:14px 0}
-button{background:#a78bfa;color:#111;border:0;padding:13px 16px;border-radius:9px;font-weight:bold;margin:6px 4px 6px 0}
+button{background:#a78bfa;color:#111;border:0;border-radius:9px;padding:13px 16px;font-weight:bold;margin:6px 5px 6px 0}
 button:disabled{opacity:.4}
 input{max-width:100%;margin:12px 0}
-pre,textarea{width:100%;white-space:pre-wrap;word-break:break-word;background:#10111b;color:#eee;padding:12px;border:1px solid #34354a;border-radius:8px;font-size:12px;line-height:1.6}
-textarea{height:260px}
+textarea,pre{width:100%;background:#10111b;color:#eee;border:1px solid #34354a;border-radius:8px;padding:12px;font-size:12px;line-height:1.6;white-space:pre-wrap;word-break:break-word}
+textarea{height:320px}
 .small{font-size:12px;color:#aaa;line-height:1.7}
 .status{color:#ff83bd;font-weight:bold}
 .good{color:#65e6a5}
-.bad{color:#ff7777}
 </style>
 </head>
 <body>
 <div class="container">
-<h1>DreamLite · V5.2 文字诊断版</h1>
+
+<h1>DreamLite · V5.3 精确结构提取器</h1>
+
 <p class="small">
-读取 Safetensors 文件头和 Tensor 元数据。
+Safetensors 真实文件头分析工具。
+提取 Attention 投影、OUT 投影及特殊卷积权重。
 不上传模型、不需要 API、不执行模型推理。
-新增：一键复制诊断结果，可以直接粘贴到 ChatGPT。
 </p>
 
 <div class="card">
 <h2>① 选择 UNet 权重</h2>
 <input type="file" id="file" accept=".safetensors">
 <br>
-<button id="start">开始结构诊断</button>
+<button id="start">开始精确提取</button>
 <p id="status" class="status">等待选择模型文件……</p>
 </div>
 
 <div class="card">
-<h2>② 复制诊断结果</h2>
-<button id="copy" disabled>复制全部诊断结果</button>
-<button id="copyShort" disabled>复制简要结果</button>
-<p class="small">复制后回到 ChatGPT，长按输入框并选择粘贴。</p>
-<textarea id="output" readonly placeholder="诊断完成后，报告文字会显示在这里……"></textarea>
+<h2>② 复制诊断报告</h2>
+<button id="copy">复制完整报告</button>
+<button id="copyShort">复制简要统计</button>
+<p class="small">复制后回到 ChatGPT，长按输入框粘贴。</p>
+<textarea id="output" readonly placeholder="等待提取……"></textarea>
 </div>
 
 <div class="card">
-<h2>③ 模型基本信息</h2>
-<pre id="info">等待诊断……</pre>
+<h2>③ 提取统计</h2>
+<pre id="stats">等待诊断……</pre>
 </div>
 
 <div class="card">
-<h2>④ Attention 诊断</h2>
-<pre id="attention">等待诊断……</pre>
+<h2>④ Q/K/V 投影明细</h2>
+<pre id="qkv">等待诊断……</pre>
 </div>
 
 <div class="card">
-<h2>⑤ 卷积诊断</h2>
+<h2>⑤ OUT 投影明细</h2>
+<pre id="out">等待诊断……</pre>
+</div>
+
+<div class="card">
+<h2>⑥ 特殊卷积明细</h2>
 <pre id="conv">等待诊断……</pre>
 </div>
 
-<div class="card">
-<h2>⑥ 结构统计</h2>
-<pre id="stats">等待诊断……</pre>
-</div>
 </div>
 
 <script>
 const $=id=>document.getElementById(id);
-let fullText="",shortText="";
 
-function shape(s){return "["+s.join(", ")+"]"}
+let fullReport="";
+let shortReport="";
 
-function classify(name){
+function shapeText(s){
+ return "["+s.join(", ")+"]";
+}
+
+function projectionType(name){
  const n=name.toLowerCase();
- if(/(^|[._])to_q([._]|$)|query|q_proj|q_linear|wq([._]|$)|q_weight/.test(n))return "Q";
- if(/(^|[._])to_k([._]|$)|key|k_proj|k_linear|wk([._]|$)|k_weight/.test(n))return "K";
- if(/(^|[._])to_v([._]|$)|value|v_proj|v_linear|wv([._]|$)|v_weight/.test(n))return "V";
- if(/to_out|out_proj|o_proj|wo([._]|$)|proj_out/.test(n))return "OUT";
- if(/attention|attn|transformer|qkv|query|key|value/.test(n))return "OTHER";
+
+ if(/(^|[._])to_q([._]|$)|q_proj|q_linear|query|wq([._]|$)|q_weight/.test(n))
+  return "Q";
+
+ if(/(^|[._])to_k([._]|$)|k_proj|k_linear|key|wk([._]|$)|k_weight/.test(n))
+  return "K";
+
+ if(/(^|[._])to_v([._]|$)|v_proj|v_linear|value|wv([._]|$)|v_weight/.test(n))
+  return "V";
+
+ if(/to_out|out_proj|o_proj|wo([._]|$)|proj_out/.test(n))
+  return "OUT";
+
  return null;
 }
 
-function baseName(name){
- return name
- .replace(/\.(weight|bias|kernel)$/i,"")
- .replace(/to_q|q_proj|q_linear|query|wq|to_k|k_proj|k_linear|key|wk|to_v|v_proj|v_linear|value|wv|to_out|out_proj|o_proj|wo/gi,"PROJECTION");
+function isWeight(name){
+ return /\.(weight|kernel)$/i.test(name);
 }
 
-async function parseFile(file){
- const first=await file.slice(0,8).arrayBuffer();
- if(first.byteLength!==8)throw Error("无法读取文件头");
- const len=Number(new DataView(first).getBigUint64(0,true));
- if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)throw Error("Header 长度异常");
+function isAttentionName(name){
+ return /attention|attn|transformer|to_q|to_k|to_v|to_out|q_proj|k_proj|v_proj|out_proj|o_proj/i.test(name);
+}
 
- const buffer=await file.slice(8,8+len).arrayBuffer();
- const header=JSON.parse(new TextDecoder().decode(buffer));
- const sizes={F64:8,F32:4,F16:2,BF16:2,I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1,F8_E4M3:1,F8_E5M2:1};
+function isConvRelated(name){
+ return /conv|downsample|upsample|shortcut|resnet|residual|sep_conv/i.test(name);
+}
+
+async function parseSafetensors(file){
+
+ const first=await file.slice(0,8).arrayBuffer();
+
+ if(first.byteLength!==8){
+  throw new Error("文件头读取失败");
+ }
+
+ const headerLength=Number(
+  new DataView(first).getBigUint64(0,true)
+ );
+
+ if(!Number.isSafeInteger(headerLength)||
+    headerLength<=0||
+    headerLength>file.size-8){
+  throw new Error("Header 长度异常");
+ }
+
+ const buffer=await file.slice(8,8+headerLength).arrayBuffer();
+
+ const header=JSON.parse(
+  new TextDecoder().decode(buffer)
+ );
+
+ const sizes={
+  F64:8,F32:4,F16:2,BF16:2,
+  I64:8,I32:4,I16:2,I8:1,
+  U8:1,BOOL:1,F8_E4M3:1,F8_E5M2:1
+ };
+
  const tensors=[];
 
  for(const [name,v] of Object.entries(header)){
+
   if(name==="__metadata__"||!v||!Array.isArray(v.shape))continue;
+
   let elements=1;
+
   for(const d of v.shape){
-   if(!Number.isSafeInteger(d)||d<0)throw Error("非法 Shape："+name);
+   if(!Number.isSafeInteger(d)||d<0){
+    throw new Error("非法 Tensor Shape："+name);
+   }
    elements*=d;
   }
+
   const dtype=v.dtype||"UNKNOWN";
-  const expected=sizes[dtype]?elements*sizes[dtype]:null;
-  const off=v.data_offsets;
-  const valid=Array.isArray(off)&&off.length===2&&
-   Number.isSafeInteger(off[0])&&Number.isSafeInteger(off[1])&&
-   off[0]>=0&&off[1]>=off[0]&&off[1]<=file.size-8-len;
-  const actual=valid?off[1]-off[0]:null;
+  const offsets=v.data_offsets;
+
+  let offsetValid=false;
+  let actualBytes=null;
+
+  if(Array.isArray(offsets)&&offsets.length===2){
+   offsetValid=
+    Number.isSafeInteger(offsets[0])&&
+    Number.isSafeInteger(offsets[1])&&
+    offsets[0]>=0&&
+    offsets[1]>=offsets[0]&&
+    offsets[1]<=file.size-8-headerLength;
+
+   if(offsetValid){
+    actualBytes=offsets[1]-offsets[0];
+   }
+  }
+
+  const expectedBytes=sizes[dtype]?
+   elements*sizes[dtype]:null;
+
   tensors.push({
-   name,shape:v.shape,dtype,elements,expected,actual,
-   offsetValid:valid,
-   byteValid:expected===null?null:actual===expected
+   name,
+   shape:v.shape,
+   dtype,
+   elements,
+   expectedBytes,
+   actualBytes,
+   offsetValid,
+   byteValid:expectedBytes===null?
+    null:actualBytes===expectedBytes
   });
  }
- return {len,tensors};
+
+ return {headerLength,tensors};
 }
 
-function attentionReport(ts){
- const selected=ts.filter(t=>classify(t.name));
+function tensorLine(t){
+ return [
+  "名称："+t.name,
+  "Shape："+shapeText(t.shape),
+  "Dtype："+t.dtype,
+  "参数："+t.elements.toLocaleString(),
+  "预期字节："+t.expectedBytes,
+  "实际字节："+t.actualBytes
+ ].join("\n");
+}
+
+function makeProjectionGroups(tensors){
+
  const groups={};
 
- for(const t of selected){
-  const type=classify(t.name);
-  if(!["Q","K","V","OUT"].includes(type))continue;
-  if(!/\.(weight|kernel)$/i.test(t.name))continue;
-  const base=baseName(t.name);
+ const projections=tensors.filter(t=>
+  isWeight(t.name)&&projectionType(t.name)
+ );
+
+ for(const t of projections){
+
+  const type=projectionType(t.name);
+
+  let base=t.name
+   .replace(/\.(weight|kernel)$/i,"")
+   .replace(/\.(bias)$/i,"");
+
+  base=base.replace(
+   /to_q|to_k|to_v|to_out|q_proj|k_proj|v_proj|out_proj|o_proj|q_linear|k_linear|v_linear|query|key|value|wq|wk|wv|wo/gi,
+   "{PROJ}"
+  );
+
   if(!groups[base])groups[base]={};
-  groups[base][type]=t;
- }
 
- let complete=0,incomplete=0,mismatch=0;
- let lines=[];
-
- for(const [base,g] of Object.entries(groups)){
-  const has=["Q","K","V"].every(k=>g[k]);
-  if(has)complete++;else incomplete++;
-  const shapes=["Q","K","V"].filter(k=>g[k]).map(k=>JSON.stringify(g[k].shape));
-  const diff=new Set(shapes).size>1;
-  if(diff)mismatch++;
-
-  lines.push("\n分组："+base);
-  for(const k of ["Q","K","V","OUT"]){
-   if(g[k])lines.push(k+"："+g[k].name+"\nShape："+shape(g[k].shape));
+  if(!groups[base][type]){
+   groups[base][type]=[];
   }
-  lines.push("Q/K/V维度不同："+(diff?"是":"否"));
+
+  groups[base][type].push(t);
  }
- return {
-  total:selected.length,
-  q:selected.filter(t=>classify(t.name)==="Q").length,
-  k:selected.filter(t=>classify(t.name)==="K").length,
-  v:selected.filter(t=>classify(t.name)==="V").length,
-  out:selected.filter(t=>classify(t.name)==="OUT").length,
-  other:selected.filter(t=>classify(t.name)==="OTHER").length,
-  groups:Object.keys(groups).length,complete,incomplete,mismatch,
-  text:`Attention Tensor：${selected.length}
-Q：${selected.filter(t=>classify(t.name)==="Q").length}
-K：${selected.filter(t=>classify(t.name)==="K").length}
-V：${selected.filter(t=>classify(t.name)==="V").length}
-OUT：${selected.filter(t=>classify(t.name)==="OUT").length}
-其他：${selected.filter(t=>classify(t.name)==="OTHER").length}
-投影组：${Object.keys(groups).length}
-完整 Q/K/V 组：${complete}
-不完整组：${incomplete}
-Q/K/V Shape 不同组：${mismatch}
 
-详细分组：
-${lines.join("\n")}`
- };
+ return {groups,projections};
 }
 
-function convReport(ts){
- const list=ts.filter(t=>
- /conv|downsample|upsample|shortcut|resnet|residual/i.test(t.name)&&
- /\.(weight|kernel)$/i.test(t.name)
- );
- const lines=list.map(t=>
- `${t.name}\nShape：${shape(t.shape)}\nDtype：${t.dtype}`
- );
- return {
- total:list.length,
- four:list.filter(t=>t.shape.length===4).length,
- three:list.filter(t=>t.shape.length===3).length,
- text:`卷积相关权重：${list.length}
-四维权重：${list.filter(t=>t.shape.length===4).length}
-三维权重：${list.filter(t=>t.shape.length===3).length}
-其他维度：${list.filter(t=>t.shape.length!==3&&t.shape.length!==4).length}
+async function copyReport(text){
 
-详细列表：
-${lines.join("\n\n")}`
- };
-}
-
-async function copyText(text){
  const area=$("output");
  area.value=text;
  area.focus();
@@ -207,118 +246,199 @@ async function copyText(text){
  area.setSelectionRange(0,area.value.length);
 
  try{
+
   if(navigator.clipboard&&window.isSecureContext){
    await navigator.clipboard.writeText(text);
-   $("status").innerHTML='<span class="good">复制成功！请回到 ChatGPT 粘贴。</span>';
+   $("status").innerHTML=
+    '<span class="good">复制成功！回到 ChatGPT 粘贴即可。</span>';
    return;
   }
-  const ok=document.execCommand("copy");
-  if(ok){
-   $("status").innerHTML='<span class="good">复制成功！请回到 ChatGPT 粘贴。</span>';
+
+  if(document.execCommand("copy")){
+   $("status").innerHTML=
+    '<span class="good">复制成功！回到 ChatGPT 粘贴即可。</span>';
   }else{
-   $("status").textContent="自动复制不可用，文字已选中，请长按选择复制。";
+   $("status").textContent=
+    "文字已经选中，请长按选择复制。";
   }
+
  }catch(e){
-  $("status").textContent="自动复制不可用，文字已选中，请长按选择复制。";
+
+  $("status").textContent=
+   "自动复制不可用，文字已经选中，请长按复制。";
+
  }
 }
 
 $("start").onclick=async()=>{
+
  const file=$("file").files[0];
- if(!file){$("status").textContent="请先选择模型文件";return}
+
+ if(!file){
+  $("status").textContent="请先选择 Safetensors 文件";
+  return;
+ }
+
  $("start").disabled=true;
- $("copy").disabled=true;
- $("copyShort").disabled=true;
- $("status").textContent="正在读取模型文件头……";
+ $("status").textContent="正在读取真实 Tensor 元数据……";
 
  try{
-  const parsed=await parseFile(file);
+
+  const parsed=await parseSafetensors(file);
   const ts=parsed.tensors;
-  const att=attentionReport(ts);
-  const conv=convReport(ts);
-  const total=ts.reduce((s,t)=>s+t.elements,0);
-  const invalid=ts.filter(t=>!t.offsetValid).length;
-  const byteBad=ts.filter(t=>t.byteValid===false).length;
-  const dtype={};
-  ts.forEach(t=>dtype[t.dtype]=(dtype[t.dtype]||0)+1);
 
-  const info=`文件：${file.name}
+  const {groups,projections}=makeProjectionGroups(ts);
+
+  const q=projections.filter(t=>projectionType(t.name)==="Q");
+  const k=projections.filter(t=>projectionType(t.name)==="K");
+  const v=projections.filter(t=>projectionType(t.name)==="V");
+  const out=projections.filter(t=>projectionType(t.name)==="OUT");
+
+  const attentionOthers=ts.filter(t=>
+   isAttentionName(t.name)&&
+   !projectionType(t.name)
+  );
+
+  const convAll=ts.filter(t=>
+   isWeight(t.name)&&isConvRelated(t.name)
+  );
+
+  const convFour=convAll.filter(t=>t.shape.length===4);
+  const convOther=convAll.filter(t=>t.shape.length!==4);
+
+  const completeGroups=Object.entries(groups).filter(([base,g])=>
+   g.Q&&g.K&&g.V
+  );
+
+  const incompleteGroups=Object.entries(groups).filter(([base,g])=>
+   !(g.Q&&g.K&&g.V)
+  );
+
+  const invalid=ts.filter(t=>!t.offsetValid);
+  const byteBad=ts.filter(t=>t.byteValid===false);
+
+  const totalParams=ts.reduce((s,t)=>s+t.elements,0);
+
+  const dtypeCount={};
+
+  ts.forEach(t=>{
+   dtypeCount[t.dtype]=(dtypeCount[t.dtype]||0)+1;
+  });
+
+  const stats=`文件名称：${file.name}
 文件大小：${(file.size/1024/1024).toFixed(2)} MB
-Header：${(parsed.len/1024).toFixed(2)} KB
-Tensor 数量：${ts.length}
-参数总量：${total.toLocaleString()}
-数据类型：${JSON.stringify(dtype)}
-偏移异常：${invalid}
-字节长度异常：${byteBad}`;
+Header：${(parsed.headerLength/1024).toFixed(2)} KB
 
-  const stats=`Tensor 总数：${ts.length}
-参数总量：${total.toLocaleString()}
-偏移异常：${invalid}
-字节长度异常：${byteBad}
-Attention Tensor：${att.total}
-Attention 投影组：${att.groups}
-完整 Q/K/V 组：${att.complete}
-不完整组：${att.incomplete}
-Q/K/V Shape 不同组：${att.mismatch}
-卷积相关权重：${conv.total}
-四维卷积候选：${conv.four}
-三维卷积候选：${conv.three}
+Tensor 总数：${ts.length}
+参数总量：${totalParams.toLocaleString()}
+数据类型：${JSON.stringify(dtypeCount)}
 
-注意：Shape 不同不一定代表模型错误。
-本工具只进行文件头、Shape、偏移和名称诊断，
-不能代替真实模型算子推理验证。`;
+偏移异常：${invalid.length}
+字节长度异常：${byteBad.length}
 
-  $("info").textContent=info;
-  $("attention").textContent=att.text;
-  $("conv").textContent=conv.text;
+Q 投影：${q.length}
+K 投影：${k.length}
+V 投影：${v.length}
+OUT 投影：${out.length}
+其他 Attention：${attentionOthers.length}
+
+投影分组：${Object.keys(groups).length}
+包含 Q/K/V 的组：${completeGroups.length}
+不完整组：${incompleteGroups.length}
+
+卷积相关权重：${convAll.length}
+四维权重：${convFour.length}
+非四维权重：${convOther.length}`;
+
+  const qkvText=
+`========== Q 投影：${q.length} ==========\n\n`+
+q.map(tensorLine).join("\n\n")+
+`\n\n========== K 投影：${k.length} ==========\n\n`+
+k.map(tensorLine).join("\n\n")+
+`\n\n========== V 投影：${v.length} ==========\n\n`+
+v.map(tensorLine).join("\n\n")+
+`\n\n========== Q/K/V 分组检查 ==========\n\n`+
+completeGroups.map(([base,g])=>{
+ return `分组：${base}\n`+
+  ["Q","K","V"].map(type=>
+   type+"：\n"+g[type].map(tensorLine).join("\n")
+  ).join("\n");
+ }).join("\n\n")+
+`\n\n========== 不完整分组 ==========\n\n`+
+incompleteGroups.map(([base,g])=>{
+ return `分组：${base}\n`+
+  Object.entries(g).map(([type,list])=>
+   type+"：\n"+list.map(tensorLine).join("\n")
+  ).join("\n");
+ }).join("\n\n");
+
+  const outText=
+`========== OUT 投影：${out.length} ==========\n\n`+
+out.map(tensorLine).join("\n\n");
+
+  const convText=
+`========== 四维卷积权重：${convFour.length} ==========\n\n`+
+convFour.map(tensorLine).join("\n\n")+
+`\n\n========== 非四维卷积权重：${convOther.length} ==========\n\n`+
+convOther.map(tensorLine).join("\n\n");
+
   $("stats").textContent=stats;
+  $("qkv").textContent=qkvText;
+  $("out").textContent=outText;
+  $("conv").textContent=convText;
 
-  shortText=`DreamLite V5.2 诊断结果
-${info}
+  shortReport=
+`DreamLite V5.3 精确提取统计
 
 ${stats}
 
-${att.text.split("详细分组：")[0]}
+注意：名称和 Shape 提取不代表算子兼容性已经验证。`;
 
-${conv.text.split("详细列表：")[0]}`;
+  fullReport=
+`DreamLite V5.3 精确结构报告
 
-  fullText=`DreamLite V5.2 完整诊断报告
-
-========== 模型信息 ==========
-${info}
-
-========== 结构统计 ==========
+========== 基本统计 ==========
 ${stats}
 
-========== Attention 诊断 ==========
-${att.text}
+========== Q/K/V 明细 ==========
+${qkvText}
 
-========== 卷积诊断 ==========
-${conv.text}
+========== OUT 明细 ==========
+${outText}
 
-========== 全部 Tensor 明细 ==========
-${ts.map(t=>`${t.name}
-Shape：${shape(t.shape)}
-Dtype：${t.dtype}
-参数：${t.elements}
-预期字节：${t.expected}
-实际字节：${t.actual}
-偏移有效：${t.offsetValid}
-字节匹配：${t.byteValid}`).join("\n\n")}`;
+========== 卷积明细 ==========
+${convText}
 
-  $("output").value=shortText;
-  $("copy").disabled=false;
-  $("copyShort").disabled=false;
-  $("status").innerHTML='<span class="good">诊断完成！现在可以复制报告。</span>';
+========== 诊断说明 ==========
+本工具读取 Safetensors Header 和 Tensor 元数据。
+只提取名称、Shape、dtype 和文件偏移信息。
+不执行真实 UNet 运算，不能单独证明模型结构兼容。`;
+
+  $("output").value=shortReport;
+
+  $("status").innerHTML=
+   '<span class="good">V5.3 提取完成！可以复制报告。</span>';
+
  }catch(e){
-  $("status").innerHTML='<span class="bad">诊断失败：'+e.message+'</span>';
+
+  $("status").textContent="提取失败："+e.message;
+  console.error(e);
+
  }finally{
+
   $("start").disabled=false;
+
  }
 };
 
-$("copy").onclick=()=>copyText(fullText);
-$("copyShort").onclick=()=>copyText(shortText);
+$("copy").onclick=()=>{
+ if(fullReport)copyReport(fullReport);
+};
+
+$("copyShort").onclick=()=>{
+ if(shortReport)copyReport(shortReport);
+};
+
 </script>
 </body>
 </html>
