@@ -1,0 +1,508 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite UNet Weight Loader</title>
+<style>
+:root {
+  --bg:#100f18;
+  --card:#1c1a28;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#65e6a6;
+  --red:#ff7373;
+  --text:#f5f1fa;
+  --muted:#aaa3b8;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:18px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+.container{max-width:900px;margin:auto}
+h1{font-size:24px;color:var(--pink)}
+h2{font-size:17px;margin-top:0}
+p{color:var(--muted);line-height:1.6}
+.card{
+  background:var(--card);
+  border:1px solid #343044;
+  border-radius:15px;
+  padding:16px;
+  margin:14px 0;
+}
+button{
+  border:0;
+  border-radius:10px;
+  padding:12px 16px;
+  background:var(--pink);
+  color:#241522;
+  font-weight:700;
+  font-size:14px;
+  margin:5px 4px 5px 0;
+}
+button.secondary{
+  background:var(--violet);
+  color:#171326;
+}
+input[type=file]{
+  width:100%;
+  padding:14px;
+  background:#292637;
+  color:white;
+  border-radius:10px;
+}
+input[type=search]{
+  width:100%;
+  padding:12px;
+  background:#292637;
+  color:white;
+  border:1px solid #514a65;
+  border-radius:9px;
+  margin:8px 0;
+}
+.stats{
+  display:grid;
+  grid-template-columns:repeat(2,1fr);
+  gap:10px;
+}
+.stat{
+  background:#292637;
+  border-radius:10px;
+  padding:13px;
+}
+.stat strong{
+  display:block;
+  color:var(--green);
+  font-size:20px;
+  margin-top:6px;
+  overflow-wrap:anywhere;
+}
+.label{font-size:12px;color:var(--muted)}
+#status{
+  white-space:pre-wrap;
+  line-height:1.7;
+  overflow-wrap:anywhere;
+}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:12px;
+  min-width:650px;
+}
+th,td{
+  padding:9px;
+  border-bottom:1px solid #393447;
+  text-align:left;
+  overflow-wrap:anywhere;
+}
+th{color:var(--pink)}
+.table-wrap{overflow-x:auto}
+.badge{
+  display:inline-block;
+  background:#393149;
+  padding:4px 7px;
+  border-radius:6px;
+  margin:2px;
+  font-size:11px;
+}
+.small{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>DreamLite · UNet 权重解析器</h1>
+<p>本地 Safetensors 文件检查工具 · 不上传文件 · 不需要 API</p>
+
+<div class="card">
+<h2>① 选择模型权重</h2>
+<input id="fileInput" type="file" accept=".safetensors">
+<p class="small">支持大型 safetensors 文件。这里只读取文件头，不会把全部模型权重载入内存。</p>
+</div>
+
+<div class="card">
+<h2>② 解析状态</h2>
+<div id="status">等待选择模型文件……</div>
+</div>
+
+<div class="card">
+<h2>③ 模型统计</h2>
+<div class="stats">
+  <div class="stat">
+    <span class="label">文件大小</span>
+    <strong id="fileSize">--</strong>
+  </div>
+  <div class="stat">
+    <span class="label">张量数量</span>
+    <strong id="tensorCount">--</strong>
+  </div>
+  <div class="stat">
+    <span class="label">参数总量</span>
+    <strong id="paramCount">--</strong>
+  </div>
+  <div class="stat">
+    <span class="label">Header 大小</span>
+    <strong id="headerSize">--</strong>
+  </div>
+</div>
+</div>
+
+<div class="card">
+<h2>④ 权重分类</h2>
+<div id="categories">等待解析……</div>
+</div>
+
+<div class="card">
+<h2>⑤ 张量列表</h2>
+<input id="searchInput" type="search" placeholder="搜索权重名称、类型或分类……">
+<div class="small" id="tableInfo">暂无数据</div>
+<div class="table-wrap">
+<table>
+<thead>
+<tr>
+<th>名称</th>
+<th>类型</th>
+<th>形状</th>
+<th>参数量</th>
+<th>分类</th>
+</tr>
+</thead>
+<tbody id="tensorTable"></tbody>
+</table>
+</div>
+<button class="secondary" id="exportBtn" disabled>导出 JSON 报告</button>
+</div>
+
+<div class="card">
+<h2>⑥ 下一步</h2>
+<p id="nextStep">等待读取模型权重。</p>
+</div>
+
+</div>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+let tensorRecords = [];
+let reportData = null;
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes)) return "--";
+  const units = ["B","KB","MB","GB","TB"];
+  let n = bytes;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return n.toFixed(2) + " " + units[i];
+}
+
+function formatNumber(value) {
+  return Number(value).toLocaleString("en-US");
+}
+
+function classify(name) {
+  const n = name.toLowerCase();
+
+  if (/attn|attention|transformer|to_q|to_k|to_v|to_out/.test(n))
+    return "Attention";
+
+  if (/down_blocks|down_block|encoder|conv_in/.test(n))
+    return "Encoder / Down";
+
+  if (/mid_block|middle_block/.test(n))
+    return "Middle";
+
+  if (/up_blocks|up_block|decoder|conv_out/.test(n))
+    return "Decoder / Up";
+
+  if (/norm|groupnorm|layernorm/.test(n))
+    return "Normalization";
+
+  if (/bias/.test(n))
+    return "Bias";
+
+  if (/conv/.test(n))
+    return "Convolution";
+
+  return "Other";
+}
+
+function shapeParameters(shape) {
+  if (!Array.isArray(shape)) return 0n;
+
+  return shape.reduce((total, dim) => {
+    const n = BigInt(dim);
+    return total * n;
+  }, 1n);
+}
+
+function safeBigIntString(value) {
+  return value.toString();
+}
+
+function updateStatus(message, type = "") {
+  $("status").className = type;
+  $("status").textContent = message;
+}
+
+async function readSafetensors(file) {
+  tensorRecords = [];
+  reportData = null;
+  $("tensorTable").innerHTML = "";
+  $("categories").textContent = "正在解析……";
+  $("exportBtn").disabled = true;
+  $("nextStep").textContent = "正在检查文件头……";
+
+  if (!file) return;
+
+  $("fileSize").textContent = formatBytes(file.size);
+
+  try {
+    if (file.size < 8) {
+      throw new Error("文件太小，不是有效的 Safetensors 文件。");
+    }
+
+    updateStatus("正在读取 Safetensors 文件头……");
+
+    const firstEight = await file.slice(0, 8).arrayBuffer();
+    const view = new DataView(firstEight);
+    const headerLength = Number(view.getBigUint64(0, true));
+
+    const maxHeaderSize = 64 * 1024 * 1024;
+
+    if (!Number.isSafeInteger(headerLength) ||
+        headerLength <= 0 ||
+        headerLength > maxHeaderSize) {
+      throw new Error("Header 长度无效或超过 64 MiB 安全限制。");
+    }
+
+    if (8 + headerLength > file.size) {
+      throw new Error("Header 长度超过文件实际大小。");
+    }
+
+    updateStatus("Header 大小：" + formatBytes(headerLength) +
+      "\n正在读取 JSON Header……");
+
+    const headerBuffer = await file.slice(
+      8, 8 + headerLength
+    ).arrayBuffer();
+
+    const decoder = new TextDecoder("utf-8", {fatal:true});
+    const headerText = decoder.decode(headerBuffer);
+    const header = JSON.parse(headerText);
+
+    if (!header || typeof header !== "object" || Array.isArray(header)) {
+      throw new Error("Safetensors Header 格式错误。");
+    }
+
+    const dataSize = file.size - 8 - headerLength;
+    const metadata = header.__metadata__ || {};
+
+    let totalParameters = 0n;
+    let tensorCount = 0;
+    let invalidCount = 0;
+    const dtypeCounts = {};
+    const categoryCounts = {};
+    const categoryParameters = {};
+
+    const records = [];
+
+    for (const [name, item] of Object.entries(header)) {
+      if (name === "__metadata__") continue;
+
+      if (!item || typeof item !== "object" ||
+          !Array.isArray(item.shape) ||
+          !Array.isArray(item.data_offsets)) {
+        invalidCount++;
+        continue;
+      }
+
+      const dtype = String(item.dtype || "UNKNOWN");
+      const shape = item.shape;
+      const offsets = item.data_offsets;
+
+      if (offsets.length !== 2 ||
+          !offsets.every(Number.isSafeInteger) ||
+          offsets[0] < 0 ||
+          offsets[1] < offsets[0] ||
+          offsets[1] > dataSize) {
+        invalidCount++;
+        continue;
+      }
+
+      if (!shape.every(d =>
+        Number.isSafeInteger(d) && d >= 0)) {
+        invalidCount++;
+        continue;
+      }
+
+      const params = shapeParameters(shape);
+      const category = classify(name);
+      const bytes = offsets[1] - offsets[0];
+
+      totalParameters += params;
+      tensorCount++;
+
+      dtypeCounts[dtype] = (dtypeCounts[dtype] || 0) + 1;
+      categoryCounts[category] =
+        (categoryCounts[category] || 0) + 1;
+
+      categoryParameters[category] =
+        (categoryParameters[category] || 0n) + params;
+
+      records.push({
+        name,
+        dtype,
+        shape,
+        parameters: safeBigIntString(params),
+        category,
+        bytes,
+        offsets
+      });
+    }
+
+    tensorRecords = records;
+
+    $("headerSize").textContent = formatBytes(headerLength);
+    $("tensorCount").textContent = formatNumber(tensorCount);
+    $("paramCount").textContent = formatNumber(totalParameters);
+
+    const categories = Object.keys(categoryCounts);
+
+    $("categories").innerHTML = categories.length
+      ? categories.map(category => {
+          return `
+            <div class="stat" style="margin:8px 0">
+              <span class="label">${category}</span>
+              <strong>${formatNumber(categoryCounts[category])} 个张量</strong>
+              <span class="small">参数量：${formatNumber(categoryParameters[category])}</span>
+            </div>`;
+        }).join("")
+      : "没有识别到有效张量。";
+
+    const report = {
+      fileName: file.name,
+      fileSize: file.size,
+      headerSize: headerLength,
+      dataSize,
+      tensorCount,
+      invalidCount,
+      totalParameters: totalParameters.toString(),
+      dtypeCounts,
+      categoryCounts,
+      categoryParameters: Object.fromEntries(
+        Object.entries(categoryParameters).map(
+          ([key, value]) => [key, value.toString()]
+        )
+      ),
+      metadata,
+      tensors: records
+    };
+
+    reportData = report;
+
+    $("exportBtn").disabled = false;
+    renderTable();
+
+    updateStatus(
+      "✅ Safetensors Header 解析成功！\n" +
+      "文件：" + file.name + "\n" +
+      "有效张量：" + tensorCount + "\n" +
+      "无效条目：" + invalidCount + "\n" +
+      "参数总量：" + formatNumber(totalParameters) + "\n" +
+      "权重数据区：" + formatBytes(dataSize) + "\n" +
+      "注意：本次只解析文件头，没有加载实际权重数据。",
+      "good"
+    );
+
+    $("nextStep").textContent =
+      "权重文件结构已读取。下一阶段需要根据实际 UNet 配置建立权重映射，再将对应张量数据上传到 WebGPU。";
+
+  } catch (error) {
+    updateStatus("❌ 解析失败：\n" + error.message, "bad");
+    $("categories").textContent = "解析失败";
+    $("nextStep").textContent =
+      "请确认文件是有效的 .safetensors 文件，并且没有损坏。";
+  }
+}
+
+function renderTable() {
+  const query = $("searchInput").value.trim().toLowerCase();
+
+  const filtered = tensorRecords.filter(item => {
+    const text = [
+      item.name,
+      item.dtype,
+      item.shape.join("x"),
+      item.category
+    ].join(" ").toLowerCase();
+
+    return text.includes(query);
+  });
+
+  const limit = 500;
+
+  $("tableInfo").textContent =
+    "匹配 " + filtered.length + " 个张量，当前显示 " +
+    Math.min(filtered.length, limit) + " 个。";
+
+  $("tensorTable").innerHTML = filtered
+    .slice(0, limit)
+    .map(item => `
+      <tr>
+        <td>${escapeHTML(item.name)}</td>
+        <td><span class="badge">${escapeHTML(item.dtype)}</span></td>
+        <td>${escapeHTML(item.shape.join(" × "))}</td>
+        <td>${formatNumber(BigInt(item.parameters))}</td>
+        <td>${escapeHTML(item.category)}</td>
+      </tr>
+    `).join("");
+}
+
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    "&":"&amp;",
+    "<":"&lt;",
+    ">":"&gt;",
+    '"':"&quot;",
+    "'":"&#39;"
+  })[char]);
+}
+
+$("fileInput").addEventListener("change", event => {
+  const file = event.target.files[0];
+  readSafetensors(file);
+});
+
+$("searchInput").addEventListener("input", renderTable);
+
+$("exportBtn").addEventListener("click", () => {
+  if (!reportData) return;
+
+  const blob = new Blob(
+    [JSON.stringify(reportData, null, 2)],
+    {type:"application/json"}
+  );
+
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+
+  a.href = url;
+  a.download = "dreamlite-unet-weight-report.json";
+  a.click();
+
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+</script>
+</body>
+</html>
