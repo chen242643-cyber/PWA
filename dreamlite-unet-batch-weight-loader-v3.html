@@ -39,7 +39,6 @@ small,.muted,.note{color:var(--muted)}
 .stat strong{font-size:18px;overflow-wrap:anywhere}
 .green{color:var(--green)}
 .red{color:var(--red)}
-.violet{color:var(--violet)}
 button,.filelabel{
  border:0;border-radius:10px;padding:12px 15px;
  background:linear-gradient(135deg,var(--pink),var(--violet));
@@ -106,8 +105,7 @@ select{
   等待选择模型文件……
  </div>
  <p class="note">
-  本工具只读取必要的文件头和当前 Tensor 数据块，
-  不会一次性把整个模型复制到内存。
+  分块读取文件，不会一次性把整个模型复制到内存。
  </p>
 </section>
 
@@ -127,11 +125,11 @@ select{
 
 <section class="panel">
  <h2>③ GPU 批量设置</h2>
- <label class="note">每个数据块的最大读取大小</label>
+ <label class="note">每个数据块最大读取大小</label>
  <select id="chunkSize">
   <option value="2">2 MB（低内存模式）</option>
   <option value="4">4 MB</option>
-  <option value="8" selected>8 MB（推荐）</option>
+  <option value="8" selected>8 MB</option>
   <option value="16">16 MB</option>
  </select>
  <button id="start" disabled>开始全部 Tensor GPU 验证</button>
@@ -178,11 +176,10 @@ select{
 <section class="panel">
  <h2>⑧ 测试说明</h2>
  <div class="note">
-  每个 Tensor 会按数据块读取，上传到 GPU Buffer，
-  再复制到可回读 Buffer，并逐字节比较。
-  每个数据块验证后释放 GPU Buffer。
-  通过表示该 Tensor 的原始数据上传与回读一致。
-  这还不代表完整 UNet 已经执行推理或能够生成图像。
+  每个 Tensor 按数据块读取，上传到 GPU Buffer，
+  再复制到可回读 Buffer，逐字节比较。
+  这只验证原始权重数据上传和回读是否一致，
+  不代表完整 UNet 已经完成推理。
  </div>
 </section>
 
@@ -208,6 +205,13 @@ let failed = 0;
 let completed = 0;
 let headerInfo = null;
 let lastError = "";
+
+function setStatus(id,msg,color){
+ const el = $(id);
+ if(!el) return;
+ el.textContent = msg;
+ if(color) el.style.color = color;
+}
 
 function fmt(n){
  return Number(n).toLocaleString("en-US");
@@ -251,7 +255,14 @@ function classify(name){
 
 async function parseFile(f){
  const first = await f.slice(0,8).arrayBuffer();
- const headerLength = Number(new DataView(first).getBigUint64(0,true));
+
+ if(first.byteLength !== 8){
+  throw new Error("文件不足 8 字节，不是有效 Safetensors 文件");
+ }
+
+ const headerLength = Number(
+  new DataView(first).getBigUint64(0,true)
+ );
 
  if(!Number.isSafeInteger(headerLength) ||
     headerLength < 2 ||
@@ -341,10 +352,8 @@ async function parseFile(f){
   });
  }
 
- const sorted = list
-  .filter(t=>t.valid)
-  .slice()
-  .sort((a,b)=>a.start-b.start);
+ const sorted = list.filter(t=>t.valid)
+  .slice().sort((a,b)=>a.start-b.start);
 
  let lastEnd = 0;
 
@@ -465,7 +474,7 @@ function releaseGPU(){
 
 async function initGPU(){
  if(!navigator.gpu){
-  throw new Error("当前浏览器没有提供 WebGPU。请使用支持 WebGPU 的 Safari。");
+  throw new Error("当前浏览器没有提供 WebGPU。");
  }
 
  const adapter = await navigator.gpu.requestAdapter();
@@ -501,9 +510,7 @@ async function verifyChunk(sourceBytes){
 
  if(realLength === 0) return true;
 
- // WebGPU writeBuffer 和 copyBufferToBuffer 需要 4 字节对齐
  const paddedLength = Math.ceil(realLength/4)*4;
-
  const uploadData = new Uint8Array(paddedLength);
  uploadData.set(new Uint8Array(sourceBytes));
 
@@ -564,7 +571,6 @@ async function verifyTensor(t,chunkBytes){
 
   let length = Math.min(chunkBytes,t.bytes-offset);
 
-  // 非最后一个块使用 4 字节倍数长度
   if(offset+length < t.bytes){
    length = Math.floor(length/4)*4;
   }
@@ -600,11 +606,10 @@ async function verifyTensor(t,chunkBytes){
    "\n数据类型："+t.dtype+
    "\n当前块："+chunkNumber+
    "\n已验证："+formatBytes(offset)+" / "+formatBytes(t.bytes)+
-   "\n当前块：GPU 上传及回读一致",
+   "\nGPU 上传与回读一致",
    "#62e6a7"
   );
 
-  // 让浏览器有机会更新界面
   await new Promise(resolve=>setTimeout(resolve,0));
  }
 
@@ -639,22 +644,18 @@ async function runBatch(){
   setStatus("gpuStatus","正在初始化 WebGPU……");
   await initGPU();
 
-  const chunkMB = Number($("chunkSize").value);
-  const chunkBytes = chunkMB*1024*1024;
+  const chunkBytes = Number($("chunkSize").value)*1024*1024;
 
   setStatus(
    "gpuStatus",
-   "GPU 设备创建成功\n分块大小："+chunkMB+" MB\n开始批量验证……",
+   "GPU 设备创建成功\n开始分批验证……",
    "#62e6a7"
   );
 
   for(const t of tensors){
    if(stopRequested) break;
 
-   if(!t.valid){
-    t.result = "异常";
-    continue;
-   }
+   if(!t.valid) continue;
 
    setStatus(
     "gpuStatus",
@@ -706,11 +707,9 @@ async function runBatch(){
    setStatus(
     "gpuStatus",
     "🎉 批量验证完成！"+
-    "\nTensor 总数："+tensors.length+
     "\n有效 Tensor："+tensors.filter(t=>t.valid).length+
     "\nGPU 成功："+passed+
-    "\nGPU 失败："+failed+
-    "\nGPU 设备已完成本轮验证。",
+    "\nGPU 失败："+failed,
     failed===0?"#62e6a7":"#ff7185"
    );
   }
@@ -723,10 +722,10 @@ async function runBatch(){
   releaseGPU();
 
   running = false;
-  $("start").disabled = false;
+  $("start").disabled = !file || !tensors.some(t=>t.valid);
   $("stop").disabled = true;
   $("reset").disabled = false;
-  $("export").disabled = false;
+  $("export").disabled = !tensors.length;
 
   updateStats();
  }
@@ -757,9 +756,8 @@ $("modelFile").addEventListener("change",async e=>{
   $("total").textContent = fmt(tensors.length);
   $("params").textContent = fmt(result.params);
   $("size").textContent = formatBytes(f.size);
-
-  const types = [...new Set(tensors.map(t=>t.dtype))];
-  $("dtype").textContent = types.join(", ");
+  $("dtype").textContent =
+   [...new Set(tensors.map(t=>t.dtype))].join(", ");
 
   $("valid").textContent = fmt(result.valid);
   $("invalid").textContent = fmt(result.invalid);
@@ -785,8 +783,11 @@ $("modelFile").addEventListener("change",async e=>{
   setStatus("gpuStatus","模型已解析，等待开始 GPU 批量验证。");
 
  }catch(err){
-  setStatus("fileStatus","解析失败："+String(err.message || err),"#ff7185");
-  $("total").textContent = "--";
+  setStatus(
+   "fileStatus",
+   "解析失败："+String(err.message || err),
+   "#ff7185"
+  );
  }
 });
 
@@ -795,7 +796,7 @@ $("start").addEventListener("click",runBatch);
 $("stop").addEventListener("click",()=>{
  if(running){
   stopRequested = true;
-  setStatus("gpuStatus","正在停止……等待当前 GPU 数据块完成。");
+  setStatus("gpuStatus","正在停止，请等待当前数据块完成。");
  }
 });
 
@@ -838,8 +839,7 @@ $("export").addEventListener("click",()=>{
   gpuFailed:failed,
   completed,
   stopped:stopRequested,
-  verification:
-   "GPU Buffer upload and readback byte comparison",
+  verification:"GPU Buffer upload and readback byte comparison",
   tensors:tensors.map(t=>({
    name:t.name,
    shape:t.shape,
