@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.13 Attention连接检查</title>
+<style>
+body{background:#10111b;color:#eee;font:15px Arial;padding:16px}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#202033;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;font-weight:bold}
+input{display:block;margin:14px 0;max-width:100%}
+pre,textarea{width:100%;box-sizing:border-box;background:#10111b;color:#eee;border:1px solid #555;padding:12px;white-space:pre-wrap;word-break:break-word;font-size:12px}
+textarea{height:300px}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.13 · Attention 0</h2>
+
+<div class="box">
+<p>选择 UNet config.json</p>
+<input id="config" type="file" accept=".json">
+
+<p>选择原始 UNet Safetensors</p>
+<input id="weights" type="file" accept=".safetensors">
+
+<button id="run">开始真实结构检查</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="box">
+<h3>检查报告</h3>
+<textarea id="report" readonly>等待检查</textarea>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+
+const PREFIX="down_blocks.0.attentions.0.";
+const TRANS=PREFIX+"transformer_blocks.0.";
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ if(first.byteLength!==8)throw Error("文件头读取失败");
+
+ const len=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)
+  throw Error("Safetensors Header长度异常");
+
+ const header=JSON.parse(new TextDecoder().decode(
+  await file.slice(8,8+len).arrayBuffer()
+ ));
+
+ return {header,start:8+len,headerSize:len};
+}
+
+function count(shape){
+ return shape.reduce((a,b)=>a*b,1);
+}
+
+function expectedBytes(dtype,n){
+ if(dtype==="BF16"||dtype==="F16")return n*2;
+ if(dtype==="F32")return n*4;
+ if(dtype==="F64")return n*8;
+ if(dtype==="I64")return n*8;
+ if(dtype==="I32")return n*4;
+ if(dtype==="I16")return n*2;
+ if(dtype==="I8"||dtype==="U8"||dtype==="BOOL")return n;
+ return -1;
+}
+
+function find(header,name){
+ return header[name]||null;
+}
+
+function shapeText(t){
+ return t?JSON.stringify(t.shape):"缺失";
+}
+
+function valid(header,name,fileSize,start){
+ const t=header[name];
+ if(!t)return false;
+
+ const n=count(t.shape);
+ const [a,b]=t.data_offsets;
+ const bytes=expectedBytes(t.dtype,n);
+
+ return bytes>0&&
+ b-a===bytes&&
+ a>=0&&b<=fileSize-start;
+}
+
+function group(prefix,header){
+ return Object.keys(header)
+  .filter(k=>k.startsWith(prefix))
+  .filter(k=>k!=="__metadata__");
+}
+
+function checkPair(header,base){
+ const w=header[base+".weight"];
+ const b=header[base+".bias"];
+
+ if(!w||!b)return "权重或Bias缺失";
+
+ if(w.shape.length===2&&b.shape.length===1&&
+    w.shape[0]===b.shape[0])return "匹配";
+
+ if(w.shape.length===1&&b.shape.length===1&&
+    w.shape[0]===b.shape[0])return "匹配";
+
+ return "需要核对";
+}
+
+$("run").onclick=async()=>{
+ const cf=$("config").files[0];
+ const wf=$("weights").files[0];
+
+ if(!cf||!wf){
+  $("status").textContent="请先选择两个文件";
+  return;
+ }
+
+ $("run").disabled=true;
+
+ try{
+  $("status").textContent="读取真实模型配置……";
+
+  const cfg=JSON.parse(await cf.text());
+
+  if(cfg._class_name!=="DreamLiteUNetModel")
+   throw Error("不是DreamLiteUNetModel配置");
+
+  const parsed=await readHeader(wf);
+  const H=parsed.header;
+  const start=parsed.start;
+
+  $("status").textContent="扫描Attention 0真实Tensor……";
+
+  const keys=group(PREFIX,H);
+
+  if(!keys.length)
+   throw Error("找不到down_blocks.0.attentions.0");
+
+  const required=[
+   TRANS+"attn2.to_q.weight",
+   TRANS+"attn2.to_k.weight",
+   TRANS+"attn2.to_v.weight",
+   TRANS+"attn2.norm_q.weight",
+   TRANS+"attn2.norm_k.weight",
+   TRANS+"attn2.to_out.0.weight"
+  ];
+
+  const missing=required.filter(k=>!H[k]);
+
+  let invalid=0;
+  let totalBytes=0;
+  const rows=[];
+
+  for(const name of keys){
+   const t=H[name];
+   const n=count(t.shape);
+   const [a,b]=t.data_offsets;
+   const ok=valid(H,name,wf.size,start);
+
+   if(!ok)invalid++;
+   totalBytes+=b-a;
+
+   rows.push({
+    name,
+    shape:t.shape,
+    dtype:t.dtype,
+    bytes:b-a,
+    valid:ok
+   });
+  }
+
+  const modules=[
+   {
+    name:"外层Norm",
+    prefix:PREFIX,
+    test:n=>/\.norm\.(weight|bias)$/.test(n)
+   },
+   {
+    name:"外层proj_in",
+    prefix:PREFIX+"proj_in.",
+    test:n=>n.startsWith(PREFIX+"proj_in.")
+   },
+   {
+    name:"Q/K/V投影",
+    prefix:TRANS+"attn2.",
+    test:n=>/attn2\.to_[qkv]\.weight$/.test(n)
+   },
+   {
+    name:"Q/K RMSNorm",
+    prefix:TRANS+"attn2.",
+    test:n=>/attn2\.norm_[qk]\.weight$/.test(n)
+   },
+   {
+    name:"Attention OUT",
+    prefix:TRANS+"attn2.",
+    test:n=>n.includes("attn2.to_out.0.")
+   },
+   {
+    name:"FFN",
+    prefix:TRANS+"ff.",
+    test:n=>n.includes(".ff.")
+   },
+   {
+    name:"外层proj_out",
+    prefix:PREFIX+"proj_out.",
+    test:n=>n.startsWith(PREFIX+"proj_out.")
+   }
+  ];
+
+  const lines=[
+   "DreamLite V6.13 Attention结构检查报告",
+   "",
+   "结果："+(invalid===0&&missing.length===0?
+    "真实权重结构检查通过":"发现需要核对的项目"),
+   "",
+   "模型："+cfg._class_name,
+   "阶段：down_blocks.0.attentions.0",
+   "该阶段Tensor："+keys.length,
+   "总权重数据："+(totalBytes/1048576).toFixed(2)+" MiB",
+   "无效Tensor："+invalid,
+   "",
+   "【模块结构统计】"
+  ];
+
+  for(const m of modules){
+   const list=keys.filter(m.test);
+   lines.push(m.name+"："+list.length);
+  }
+
+  lines.push(
+   "",
+   "【关键权重检查】",
+   "Q："+shapeText(H[required[0]]),
+   "K："+shapeText(H[required[1]]),
+   "V："+shapeText(H[required[2]]),
+   "Q RMSNorm："+shapeText(H[required[3]]),
+   "K RMSNorm："+shapeText(H[required[4]]),
+   "OUT："+shapeText(H[required[5]]),
+   "",
+   "【权重完整性】",
+   "缺失关键权重："+missing.length,
+   ...missing.map(x=>"缺失："+x),
+   "",
+   "QK Norm配置："+cfg.qk_norm,
+   "Cross Attention维度："+cfg.cross_attention_dim,
+   "Attention Head配置："+JSON.stringify(cfg.attention_head_dim),
+   "KV Heads："+cfg.num_kv_heads,
+   "Transformer层配置："+JSON.stringify(cfg.transformer_layers_per_block),
+   "",
+   "【真实Tensor清单】"
+  );
+
+  for(const r of rows){
+   lines.push(
+    r.name+
+    " | "+r.dtype+
+    " | "+JSON.stringify(r.shape)+
+    " | "+r.bytes+" bytes"+
+    " | "+(r.valid?"有效":"异常")
+   );
+  }
+
+  lines.push(
+   "",
+   "【下一步计算准备】",
+   "外层Norm、proj_in、Attention、FFN、proj_out需要按真实名称核对。",
+   "本阶段只检查真实权重结构、Shape和字节范围。",
+   "尚未执行完整Attention Block GPU计算。",
+   "合成数据与真实隐藏状态的区别将在后续计算阶段标明。"
+  );
+
+  $("report").value=lines.join("\n");
+  $("status").textContent="V6.13检查完成";
+
+ }catch(e){
+  $("status").textContent="检查失败："+e.message;
+  $("report").value=e.stack||e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();
+ t.select();
+
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告复制";
+ }
+};
+</script>
+</body>
+</html>
