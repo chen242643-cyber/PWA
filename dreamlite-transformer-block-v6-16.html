@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.16 Transformer Block</title>
+<style>
+body{margin:0;padding:16px;background:#100f18;color:#eee;font:15px Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#211e2d;padding:16px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;color:white;border:0;padding:13px;border-radius:8px}
+input{display:block;margin:12px 0;max-width:100%}
+textarea{width:100%;height:380px;box-sizing:border-box;background:#171521;color:#eee;border:1px solid #555;padding:12px;font-size:12px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.16 · Transformer Block</h2>
+<div class="box">
+<p>① 选择 UNet config.json</p>
+<input id="config" type="file" accept=".json">
+<p>② 选择原始 UNet Safetensors</p>
+<input id="weights" type="file" accept=".safetensors">
+<button id="run">开始 V6.16 结构连接检查</button>
+<p id="status">等待选择文件</p>
+</div>
+<div class="box">
+<h3>检查报告</h3>
+<textarea id="report" readonly>等待检查</textarea>
+<button id="copy">复制报告</button>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const PREFIX="down_blocks.0.attentions.0.";
+const TRANS=PREFIX+"transformer_blocks.0.";
+
+function count(s){return s.reduce((a,b)=>a*b,1)}
+
+function bytes(dtype,n){
+ if(["BF16","F16"].includes(dtype))return n*2;
+ if(dtype==="F32"||dtype==="I32")return n*4;
+ if(dtype==="F64"||dtype==="I64")return n*8;
+ if(dtype==="I16")return n*2;
+ if(["I8","U8","BOOL"].includes(dtype))return n;
+ return -1;
+}
+
+async function readHeader(file){
+ const a=await file.slice(0,8).arrayBuffer();
+ if(a.byteLength!==8)throw Error("Safetensors文件头读取失败");
+ const len=Number(new DataView(a).getBigUint64(0,true));
+ if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)
+  throw Error("Header长度异常");
+ const h=JSON.parse(new TextDecoder().decode(
+  await file.slice(8,8+len).arrayBuffer()
+ ));
+ return {h,start:8+len};
+}
+
+function valid(t,file,start){
+ if(!t)return false;
+ const n=count(t.shape);
+ const [a,b]=t.data_offsets;
+ return bytes(t.dtype,n)>0&&b-a===bytes(t.dtype,n)
+  &&a>=0&&b<=file.size-start;
+}
+
+function findKeys(h,p){
+ return Object.keys(h).filter(k=>k.startsWith(p)&&k!=="__metadata__");
+}
+
+function classify(k){
+ if(k.includes("proj_in"))return "外层 proj_in";
+ if(k.includes("proj_out"))return "外层 proj_out";
+ if(k.includes("norm_q")||k.includes("norm_k"))return "Q/K RMSNorm";
+ if(k.includes("attn2.to_q")||k.includes("attn2.to_k")||
+    k.includes("attn2.to_v"))return "Attention QKV";
+ if(k.includes("attn2.to_out"))return "Attention OUT";
+ if(k.includes(".ff."))return "FFN";
+ if(k.includes("norm"))return "Norm";
+ if(k.includes("attn1"))return "Attention 1";
+ if(k.includes("attn2"))return "Attention 2";
+ if(k.includes("residual"))return "Residual";
+ return "其他";
+}
+
+function pairCheck(h,base){
+ const w=h[base+".weight"],b=h[base+".bias"];
+ if(!w&&!b)return "未找到";
+ if(!w||!b)return "只有Weight或Bias";
+ if(w.shape.length===2&&b.shape.length===1&&w.shape[0]===b.shape[0])
+  return "匹配";
+ if(w.shape.length===1&&b.shape.length===1&&w.shape[0]===b.shape[0])
+  return "匹配";
+ return "维度需核对";
+}
+
+function describe(h,k){
+ const t=h[k];
+ return k+" | "+t.dtype+" | "+JSON.stringify(t.shape);
+}
+
+async function run(){
+ $("run").disabled=true;
+ try{
+  const cf=$("config").files[0],wf=$("weights").files[0];
+  if(!cf||!wf)throw Error("请先选择两个文件");
+
+  $("status").textContent="读取模型配置……";
+  const cfg=JSON.parse(await cf.text());
+  if(cfg._class_name!=="DreamLiteUNetModel")
+   throw Error("模型配置不是DreamLiteUNetModel");
+
+  const {h,start}=await readHeader(wf);
+  const keys=findKeys(h,PREFIX);
+  if(!keys.length)throw Error("找不到Attention 0权重");
+
+  let invalid=0,total=0,params=0;
+  const groups={};
+  const lines=[];
+
+  for(const k of keys){
+   const t=h[k],ok=valid(t,wf,start);
+   if(!ok)invalid++;
+   total+=t.data_offsets[1]-t.data_offsets[0];
+   params+=count(t.shape);
+   const c=classify(k);
+   groups[c]=(groups[c]||0)+1;
+  }
+
+  const important=[
+   PREFIX+"norm.weight",
+   PREFIX+"norm.bias",
+   PREFIX+"proj_in.weight",
+   PREFIX+"proj_in.bias",
+   PREFIX+"proj_out.weight",
+   PREFIX+"proj_out.bias",
+   TRANS+"attn2.to_q.weight",
+   TRANS+"attn2.to_k.weight",
+   TRANS+"attn2.to_v.weight",
+   TRANS+"attn2.to_out.0.weight",
+   TRANS+"ff.net.0.proj.weight",
+   TRANS+"ff.net.2.weight"
+  ];
+
+  lines.push(
+   "DreamLite V6.16 Transformer Block结构连接报告","",
+   "模型："+cfg._class_name,
+   "检查阶段："+PREFIX,
+   "Tensor总数："+keys.length,
+   "参数总数："+params.toLocaleString(),
+   "权重数据："+(total/1048576).toFixed(2)+" MiB",
+   "无效Tensor："+invalid,
+   "","【模块数量统计】"
+  );
+
+  for(const [k,v] of Object.entries(groups))
+   lines.push(k+"："+v);
+
+  lines.push("","【外层模块检查】");
+
+  const outer=[
+   ["Norm",PREFIX+"norm"],
+   ["proj_in",PREFIX+"proj_in"],
+   ["proj_out",PREFIX+"proj_out"]
+  ];
+
+  for(const [name,base] of outer){
+   lines.push(name+" Weight/Bias："+pairCheck(h,base));
+   for(const suffix of [".weight",".bias"]){
+    const k=base+suffix;
+    if(h[k])lines.push(describe(h,k));
+   }
+  }
+
+  lines.push("","【Attention 与 FFN 关键权重】");
+
+  for(const k of important){
+   if(h[k])lines.push(describe(h,k));
+   else lines.push("缺失："+k);
+  }
+
+  lines.push("","【维度连接检查】");
+
+  const pi=h[PREFIX+"proj_in.weight"];
+  const po=h[PREFIX+"proj_out.weight"];
+  const q=h[TRANS+"attn2.to_q.weight"];
+  const ff1=h[TRANS+"ff.net.0.proj.weight"];
+  const ff2=h[TRANS+"ff.net.2.weight"];
+
+  if(pi&&q){
+   lines.push("proj_in输出维度："+pi.shape[0]);
+   lines.push("Q输入维度："+q.shape[1]);
+   lines.push("proj_in → Attention："+(
+    pi.shape[0]===q.shape[1]?"维度匹配":"需要核对"
+   ));
+  }else lines.push("proj_in → Attention：缺少权重，无法确认");
+
+  if(q&&ff1&&ff2){
+   lines.push("Attention输出维度："+q.shape[0]);
+   lines.push("FFN输入维度："+ff1.shape[1]);
+   lines.push("FFN输出维度："+ff2.shape[0]);
+   lines.push("Attention → FFN："+(
+    q.shape[0]===ff1.shape[1]?"维度匹配":"需要核对"
+   ));
+  }else lines.push("Attention → FFN：缺少权重，无法确认");
+
+  if(ff2&&po){
+   lines.push("FFN输出维度："+ff2.shape[0]);
+   lines.push("proj_out输入维度："+po.shape[1]);
+   lines.push("FFN → proj_out："+(
+    ff2.shape[0]===po.shape[1]?"维度匹配":"需要核对"
+   ));
+  }else lines.push("FFN → proj_out：缺少权重，无法确认");
+
+  lines.push("","【真实Tensor完整清单】");
+
+  for(const k of keys){
+   const t=h[k];
+   lines.push(
+    classify(k)+" | "+k+
+    " | "+t.dtype+
+    " | "+JSON.stringify(t.shape)+
+    " | "+(valid(t,wf,start)?"有效":"异常")
+   );
+  }
+
+  lines.push("","【检查结论】");
+  lines.push("无效Tensor："+invalid);
+  lines.push("配置Norm类型："+cfg.norm_eps);
+  lines.push("Attention Head："+JSON.stringify(cfg.attention_head_dim));
+  lines.push("KV Heads："+cfg.num_kv_heads);
+  lines.push("Transformer层："+JSON.stringify(cfg.transformer_layers_per_block));
+  lines.push("");
+  lines.push(invalid===0?"Safetensors数据范围检查通过":"发现无效Tensor");
+  lines.push("本版检查真实模块结构和维度关系。");
+  lines.push("尚未执行完整Transformer Block GPU计算。");
+  lines.push("残差连接及Norm计算语义仍需后续结合真实架构确认。");
+
+  $("report").value=lines.join("\n");
+  $("status").textContent="V6.16检查完成";
+ }catch(e){
+  $("report").value="V6.16失败：\n"+(e.stack||e.message);
+  $("status").textContent="检查失败："+e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").onclick=run;
+$("copy").onclick=async()=>{
+ const t=$("report");t.focus();t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告复制";
+ }
+};
+</script>
+</body>
+</html>
