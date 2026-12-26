@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WGSL Timestep Embedding Test</title>
+<style>
+body{background:#100f18;color:#fff;font-family:Arial;padding:20px}
+button{background:#a78bfa;color:#100f18;border:0;padding:14px 22px;border-radius:10px;font-size:16px}
+pre{background:#201d2b;padding:15px;border-radius:10px;white-space:pre-wrap;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>WGSL Timestep Embedding 测试</h2>
+<p>测试扩散模型正弦时间步嵌入计算，并与 CPU 结果比较。</p>
+<button onclick="runTest()">开始检测</button>
+<pre id="output">等待检测……</pre>
+
+<script>
+const output=document.getElementById("output");
+function log(s){output.textContent+="\n"+s;}
+
+async function runTest(){
+  output.textContent="开始检测……";
+
+  let device;
+  let buffers=[];
+
+  try{
+    if(!navigator.gpu) throw new Error("当前浏览器不支持 WebGPU");
+
+    const adapter=await navigator.gpu.requestAdapter({
+      powerPreference:"high-performance"
+    });
+    if(!adapter) throw new Error("GPU Adapter 创建失败");
+
+    device=await adapter.requestDevice();
+    log("✅ GPU 设备创建成功");
+
+    const ROWS=4;
+    const DIM=16;
+    const HALF=DIM/2;
+
+    const shader=`
+      struct Params {
+        rows:u32,
+        dim:u32,
+        halfDim:u32,
+        padding:u32
+      };
+
+      @group(0) @binding(0)
+      var<storage,read> timesteps:array<f32>;
+
+      @group(0) @binding(1)
+      var<storage,read_write> result:array<f32>;
+
+      @group(0) @binding(2)
+      var<uniform> params:Params;
+
+      @compute @workgroup_size(64)
+      fn main(@builtin(global_invocation_id) id:vec3<u32>){
+        let index=id.x;
+        let total=params.rows*params.dim;
+
+        if(index>=total){return;}
+
+        let row=index/params.dim;
+        let col=index%params.dim;
+        let halfDim=params.halfDim;
+
+        let exponent=
+          f32(col%halfDim)/f32(halfDim);
+
+        let frequency=exp(-log(10000.0)*exponent);
+        let angle=timesteps[row]*frequency;
+
+        if(col<halfDim){
+          result[index]=cos(angle);
+        }else{
+          result[index]=sin(angle);
+        }
+      }
+    `;
+
+    const module=device.createShaderModule({code:shader});
+    const info=await module.getCompilationInfo();
+    const errors=info.messages.filter(m=>m.type==="error");
+
+    if(errors.length){
+      throw new Error(errors.map(e=>e.message).join("\n"));
+    }
+    log("✅ WGSL Timestep Embedding 着色器编译通过");
+
+    const pipeline=device.createComputePipeline({
+      layout:"auto",
+      compute:{module,entryPoint:"main"}
+    });
+    log("✅ GPU 计算管线创建成功");
+
+    const timeValues=new Float32Array([0,1,10,100]);
+
+    const inputBuffer=device.createBuffer({
+      size:timeValues.byteLength,
+      usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+    });
+    buffers.push(inputBuffer);
+
+    const outputBuffer=device.createBuffer({
+      size:ROWS*DIM*4,
+      usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+    });
+    buffers.push(outputBuffer);
+
+    const readBuffer=device.createBuffer({
+      size:ROWS*DIM*4,
+      usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST
+    });
+    buffers.push(readBuffer);
+
+    const paramsBuffer=device.createBuffer({
+      size:16,
+      usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+    });
+    buffers.push(paramsBuffer);
+
+    device.queue.writeBuffer(inputBuffer,0,timeValues);
+
+    const params=new Uint32Array([ROWS,DIM,HALF,0]);
+    device.queue.writeBuffer(paramsBuffer,0,params);
+
+    const bindGroup=device.createBindGroup({
+      layout:pipeline.getBindGroupLayout(0),
+      entries:[
+        {binding:0,resource:{buffer:inputBuffer}},
+        {binding:1,resource:{buffer:outputBuffer}},
+        {binding:2,resource:{buffer:paramsBuffer}}
+      ]
+    });
+
+    const encoder=device.createCommandEncoder();
+    const pass=encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0,bindGroup);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+      outputBuffer,0,readBuffer,0,ROWS*DIM*4
+    );
+
+    device.queue.submit([encoder.finish()]);
+    await readBuffer.mapAsync(GPUMapMode.READ);
+
+    const gpuResult=new Float32Array(
+      readBuffer.getMappedRange().slice(0)
+    );
+    readBuffer.unmap();
+
+    log("✅ GPU Timestep Embedding 计算完成");
+
+    function cpuEmbedding(t,dim){
+      const half=dim/2;
+      const result=[];
+
+      for(let i=0;i<dim;i++){
+        const exponent=(i%half)/half;
+        const frequency=Math.exp(-Math.log(10000)*exponent);
+        const angle=t*frequency;
+
+        result.push(i<half?Math.cos(angle):Math.sin(angle));
+      }
+      return result;
+    }
+
+    let maxError=0;
+
+    for(let row=0;row<ROWS;row++){
+      const expected=cpuEmbedding(timeValues[row],DIM);
+
+      for(let col=0;col<DIM;col++){
+        const index=row*DIM+col;
+        const error=Math.abs(gpuResult[index]-expected[col]);
+        maxError=Math.max(maxError,error);
+      }
+    }
+
+    log("GPU 与 CPU 结果对比完成");
+    log("Rows："+ROWS);
+    log("Embedding Dimension："+DIM);
+    log("最大误差："+maxError.toFixed(8));
+
+    if(maxError<0.0001){
+      log("🎉 Timestep Embedding 算子测试通过！");
+    }else{
+      log("❌ 结果误差超出阈值");
+    }
+
+  }catch(error){
+    log("❌ 测试失败："+error.message);
+  }finally{
+    for(const buffer of buffers){
+      try{buffer.destroy();}catch(e){}
+    }
+    if(device) device.destroy();
+  }
+}
+</script>
+</body>
+</html>
