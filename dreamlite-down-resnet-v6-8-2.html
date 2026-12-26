@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.8.2</title>
+<style>
+body{background:#10111b;color:#eee;font:15px Arial;padding:16px}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#202033;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;font-weight:bold}
+input{display:block;margin:14px 0;max-width:100%}
+pre{white-space:pre-wrap;word-break:break-word;font-size:12px}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.8.2 · ResNet GPU</h2>
+<div class="box">
+<p>选择原始 Safetensors 文件</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始 GPU 测试</button>
+<p id="status">等待选择文件</p>
+</div>
+<div class="box">
+<h3>测试报告</h3>
+<pre id="out">尚未开始</pre>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+
+const DW="down_blocks.0.resnets.0.conv1.depthwise.weight";
+const PW="down_blocks.0.resnets.0.conv1.pointwise.weight";
+
+function bf16(u){
+ const b=new ArrayBuffer(4);
+ const v=new DataView(b);
+ v.setUint32(0,u<<16,true);
+ return v.getFloat32(0,true);
+}
+
+async function tensor(file,t,base){
+ const [a,b]=t.data_offsets;
+ if(t.dtype!=="BF16")throw Error("权重不是BF16");
+ const count=t.shape.reduce((x,y)=>x*y,1);
+ if(b-a!==count*2)throw Error("权重长度异常");
+ const buf=await file.slice(base+a,base+b).arrayBuffer();
+ const dv=new DataView(buf);
+ const out=new Float32Array(count);
+ for(let i=0;i<count;i++)out[i]=bf16(dv.getUint16(i*2,true));
+ return out;
+}
+
+function gpuBuffer(device,data){
+ const b=device.createBuffer({
+  size:Math.max(4,Math.ceil(data.byteLength/4)*4),
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+  mappedAtCreation:true
+ });
+ new Uint8Array(b.getMappedRange()).set(
+  new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
+ );
+ b.unmap();
+ return b;
+}
+
+function makeShader(device,code,buffers){
+ const module=device.createShaderModule({code});
+ const pipeline=device.createComputePipeline({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+ const group=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:buffers.map((b,i)=>({
+   binding:i,
+   resource:{buffer:b}
+  }))
+ });
+ return {pipeline,group};
+}
+
+async function test(){
+ const f=$("file").files[0];
+ if(!f)throw Error("请先选择模型文件");
+ if(!navigator.gpu)throw Error("当前浏览器没有可用WebGPU");
+
+ $("status").textContent="读取权重Header……";
+
+ const first=await f.slice(0,8).arrayBuffer();
+ const len=Number(new DataView(first).getBigUint64(0,true));
+ if(!Number.isSafeInteger(len)||len<=0||len>f.size-8)
+  throw Error("Header长度异常");
+
+ const header=JSON.parse(new TextDecoder().decode(
+  await f.slice(8,8+len).arrayBuffer()
+ ));
+
+ if(!header[DW])throw Error("找不到："+DW);
+ if(!header[PW])throw Error("找不到："+PW);
+
+ const dw=header[DW],pw=header[PW];
+
+ if(JSON.stringify(dw.shape)!=="[256,1,3,3]")
+  throw Error("Depthwise Shape不匹配："+dw.shape);
+
+ if(JSON.stringify(pw.shape)!=="[512,256,1,1]")
+  throw Error("Pointwise Shape不匹配："+pw.shape);
+
+ const base=8+len;
+
+ $("status").textContent="读取真实BF16权重……";
+
+ const [wd,wp]=await Promise.all([
+  tensor(f,dw,base),
+  tensor(f,pw,base)
+ ]);
+
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("GPU Adapter创建失败");
+
+ const device=await adapter.requestDevice();
+
+ const H=8,W=8,C=256,O=512,N=H*W;
+
+ const input=new Float32Array(N*C);
+ for(let i=0;i<input.length;i++)
+  input[i]=Math.sin(i*0.017)*0.25;
+
+ // CPU Depthwise参考计算
+ const midCPU=new Float32Array(N*C);
+
+ for(let y=0;y<H;y++)
+ for(let x=0;x<W;x++)
+ for(let c=0;c<C;c++){
+  let sum=0;
+  for(let ky=0;ky<3;ky++)
+  for(let kx=0;kx<3;kx++){
+   const iy=y+ky-1,ix=x+kx-1;
+   if(iy>=0&&iy<H&&ix>=0&&ix<W){
+    const index=(iy*W+ix)*C+c;
+    sum+=input[index]*wd[c*9+ky*3+kx];
+   }
+  }
+  midCPU[(y*W+x)*C+c]=sum;
+ }
+
+ // CPU Pointwise参考计算
+ const outCPU=new Float32Array(N*O);
+
+ for(let n=0;n<N;n++)
+ for(let o=0;o<O;o++){
+  let sum=0;
+  for(let c=0;c<C;c++)
+   sum+=midCPU[n*C+c]*wp[o*C+c];
+  outCPU[n*O+o]=sum;
+ }
+
+ const inB=gpuBuffer(device,input);
+ const dwB=gpuBuffer(device,wd);
+ const pwB=gpuBuffer(device,wp);
+
+ const midB=device.createBuffer({
+  size:midCPU.byteLength,
+  usage:GPUBufferUsage.STORAGE
+ });
+
+ const outB=device.createBuffer({
+  size:outCPU.byteLength,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ function uniform(values){
+  const b=device.createBuffer({
+   size:16,
+   usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+  });
+  device.queue.writeBuffer(b,0,new Uint32Array(values));
+  return b;
+ }
+
+ const p1=uniform([H,W,C]);
+ const p2=uniform([N,C,O]);
+
+ const code1=`
+ struct P{h:u32,w:u32,c:u32};
+ @group(0) @binding(0) var<storage,read> X:array<f32>;
+ @group(0) @binding(1) var<storage,read> K:array<f32>;
+ @group(0) @binding(2) var<storage,read_write> Y:array<f32>;
+ @group(0) @binding(3) var<uniform> p:P;
+
+ @compute @workgroup_size(64)
+ fn main(@builtin(global_invocation_id) id:vec3<u32>){
+  let i=id.x;
+  if(i>=p.h*p.w*p.c){return;}
+  let c=i%p.c;
+  let pix=i/p.c;
+  let x=pix%p.w;
+  let y=pix/p.w;
+  var s=0.0;
+
+  for(var ky=0u;ky<3u;ky++){
+   for(var kx=0u;kx<3u;kx++){
+    let ix=i32(x)+i32(kx)-1;
+    let iy=i32(y)+i32(ky)-1;
+    if(ix>=0&&iy>=0&&ix<i32(p.w)&&iy<i32(p.h)){
+     let index=(u32(iy)*p.w+u32(ix))*p.c+c;
+     s+=X[index]*K[c*9u+ky*3u+kx];
+    }
+   }
+  }
+  Y[i]=s;
+ }`;
+
+ const code2=`
+ struct P{n:u32,c:u32,o:u32};
+ @group(0) @binding(0) var<storage,read> X:array<f32>;
+ @group(0) @binding(1) var<storage,read> K:array<f32>;
+ @group(0) @binding(2) var<storage,read_write> Y:array<f32>;
+ @group(0) @binding(3) var<uniform> p:P;
+
+ @compute @workgroup_size(64)
+ fn main(@builtin(global_invocation_id) id:vec3<u32>){
+  let i=id.x;
+  if(i>=p.n*p.o){return;}
+  let n=i/p.o;
+  let o=i%p.o;
+  var s=0.0;
+  for(var c=0u;c<p.c;c++){
+   s+=X[n*p.c+c]*K[o*p.c+c];
+  }
+  Y[i]=s;
+ }`;
+
+ const s1=makeShader(device,code1,[inB,dwB,midB,p1]);
+ const s2=makeShader(device,code2,[midB,pwB,outB,p2]);
+
+ $("status").textContent="GPU执行Depthwise + Pointwise……";
+
+ const encoder=device.createCommandEncoder();
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(s1.pipeline);
+ pass.setBindGroup(0,s1.group);
+ pass.dispatchWorkgroups(Math.ceil(N*C/64));
+
+ pass.setPipeline(s2.pipeline);
+ pass.setBindGroup(0,s2.group);
+ pass.dispatchWorkgroups(Math.ceil(N*O/64));
+
+ pass.end();
+
+ const read=device.createBuffer({
+  size:outCPU.byteLength,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+
+ encoder.copyBufferToBuffer(outB,0,read,0,outCPU.byteLength);
+ device.queue.submit([encoder.finish()]);
+
+ await read.mapAsync(GPUMapMode.READ);
+ const got=new Float32Array(read.getMappedRange().slice(0));
+ read.unmap();
+
+ let max=0,bad=0;
+ for(let i=0;i<got.length;i++){
+  const e=Math.abs(got[i]-outCPU[i]);
+  if(e>max)max=e;
+  if(e>1e-3)bad++;
+ }
+
+ $("out").textContent=[
+  "DreamLite V6.8.2 ResNet GPU报告",
+  "结果："+(bad===0?"GPU分离卷积计算通过":"误差超限"),
+  "Depthwise："+DW,
+  "Depthwise Shape："+dw.shape,
+  "Pointwise："+PW,
+  "Pointwise Shape："+pw.shape,
+  "数据类型：BF16 转 FP32",
+  "输入尺寸：8×8×256",
+  "Depthwise输出：8×8×256",
+  "Pointwise输出：8×8×512",
+  "输出元素："+got.length,
+  "最大误差："+max.toExponential(6),
+  "误差超限元素："+bad,
+  "GPU Depthwise："+(bad===0?"通过":"失败"),
+  "GPU Pointwise："+(bad===0?"通过":"失败"),
+  "说明：使用真实权重，输入为合成数据。尚未验证Norm、SiLU、时间嵌入、conv2及完整UNet。"
+ ].join("\\n");
+
+ $("status").textContent="测试完成";
+ device.destroy();
+}
+
+$("run").onclick=async()=>{
+ $("run").disabled=true;
+ try{await test()}
+ catch(e){
+  $("status").textContent="测试失败："+e.message;
+  $("out").textContent=e.stack||e.message;
+ }
+ finally{$("run").disabled=false}
+};
+</script>
+</body>
+</html>
