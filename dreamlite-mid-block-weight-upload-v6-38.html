@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.38 Mid Block GPU Weight Upload</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;background:#10121a;color:#e8eaf2;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#a78bfa}
+.card{
+ background:#1b1e2b;border:1px solid #34384c;
+ border-radius:14px;padding:15px;margin:12px 0
+}
+button{
+ width:100%;padding:14px;border:0;border-radius:10px;
+ background:#8b5cf6;color:white;font-size:15px;font-weight:600
+}
+button:disabled{opacity:.5}
+input{
+ width:100%;padding:12px;background:#282c3d;
+ color:white;border-radius:8px
+}
+.small{font-size:12px;color:#aeb4c8;line-height:1.7}
+#log{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ font-size:12px;line-height:1.65;color:#cbd5e1
+}
+progress{width:100%;height:18px}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.38</h2>
+
+<div class="small">
+完整 Mid Block · 122 Tensor · BF16真实权重
+GPU同时驻留 · GPU回读验证
+</div>
+
+<div class="card">
+<b>选择模型文件</b>
+<p class="small">diffusion_pytorch_model.safetensors</p>
+<input id="file" type="file" accept=".safetensors">
+<br><br>
+<button id="run">开始 V6.38 GPU 权重测试</button>
+</div>
+
+<div class="card">
+<b>测试进度</b>
+<progress id="progress" value="0" max="100"></progress>
+<div id="percent" class="small">0%</div>
+</div>
+
+<div class="card">
+<b>测试报告</b>
+<div id="log">等待模型文件……</div>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const log=$("log");
+
+let fileBuffer=null;
+let device=null;
+let gpuBuffers=[];
+let busy=false;
+
+function say(s){
+ log.textContent+=s+"\n";
+ log.scrollTop=log.scrollHeight;
+}
+
+function stop(s){
+ throw new Error(s);
+}
+
+function progress(v){
+ $("progress").value=v;
+ $("percent").textContent=v.toFixed(1)+"%";
+}
+
+function align4(n){
+ return Math.ceil(n/4)*4;
+}
+
+function formatBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1048576)return (n/1024).toFixed(2)+" KiB";
+ return (n/1048576).toFixed(2)+" MiB";
+}
+
+function equalBytes(a,b){
+ if(a.length!==b.length)return false;
+ for(let i=0;i<a.length;i++){
+  if(a[i]!==b[i])return false;
+ }
+ return true;
+}
+
+async function run(){
+
+ log.textContent="";
+ progress(0);
+
+ const file=$("file").files[0];
+
+ if(!file){
+  stop("请先选择模型文件");
+ }
+
+ if(!navigator.gpu){
+  stop("当前浏览器不支持 WebGPU");
+ }
+
+ say("读取模型文件："+file.name);
+ say("文件大小："+file.size+" bytes");
+
+ fileBuffer=await file.arrayBuffer();
+
+ const view=new DataView(fileBuffer);
+
+ const headerLength=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerLength)||
+    headerLength<=0||
+    headerLength>20*1024*1024){
+  stop("Safetensors Header长度异常");
+ }
+
+ const dataOffset=8+headerLength;
+
+ const header=JSON.parse(
+  new TextDecoder().decode(
+   new Uint8Array(fileBuffer,8,headerLength)
+  )
+ );
+
+ const allNames=Object.keys(header).filter(
+  name=>name!=="__metadata__"
+ );
+
+ say("Header解析成功");
+ say("模型Tensor总数："+allNames.length);
+ say("数据区起始位置："+dataOffset);
+
+ const prefix="mid_block.";
+
+ const names=allNames.filter(
+  name=>name.startsWith(prefix)
+ );
+
+ if(names.length===0){
+  stop("没有找到 mid_block. 权重");
+ }
+
+ say("");
+ say("========== Mid Block 权重统计 ==========");
+ say("找到Tensor："+names.length);
+
+ const adapter=await navigator.gpu.requestAdapter();
+
+ if(!adapter){
+  stop("无法取得 GPU Adapter");
+ }
+
+ device=await adapter.requestDevice();
+
+ const limits=device.limits;
+
+ say("");
+ say("GPU Adapter：WebGPU");
+ say("最大Storage Buffer："+formatBytes(
+  limits.maxStorageBufferBindingSize
+ ));
+ say("最大Buffer："+formatBytes(
+  limits.maxBufferSize
+ ));
+
+ const records=[];
+ let totalBytes=0;
+ let bf16Count=0;
+ let otherCount=0;
+
+ for(const name of names){
+
+  const t=header[name];
+
+  if(!Array.isArray(t.shape)||
+     !Array.isArray(t.data_offsets)||
+     t.data_offsets.length!==2){
+   stop("Tensor元数据异常："+name);
+  }
+
+  const start=dataOffset+Number(t.data_offsets[0]);
+  const end=dataOffset+Number(t.data_offsets[1]);
+  const length=end-start;
+
+  if(!Number.isSafeInteger(start)||
+     !Number.isSafeInteger(end)||
+     length<=0||
+     start<0||
+     end>fileBuffer.byteLength){
+   stop("Tensor数据范围异常："+name);
+  }
+
+  const gpuSize=align4(length);
+
+  if(gpuSize>limits.maxStorageBufferBindingSize){
+   stop("单个Tensor超过Storage Buffer限制："+name);
+  }
+
+  if(gpuSize>limits.maxBufferSize){
+   stop("单个Tensor超过GPU Buffer限制："+name);
+  }
+
+  if(t.dtype==="BF16")bf16Count++;
+  else otherCount++;
+
+  records.push({
+   name,
+   dtype:t.dtype,
+   shape:t.shape,
+   start,
+   length,
+   gpuSize
+  });
+
+  totalBytes+=length;
+ }
+
+ say("真实BF16 Tensor："+bf16Count);
+ say("其他类型 Tensor："+otherCount);
+ say("总权重大小："+formatBytes(totalBytes));
+
+ say("");
+ say("========== 开始 GPU 上传 ==========");
+
+ let uploaded=0;
+ let failed=0;
+
+ for(let i=0;i<records.length;i++){
+
+  const r=records[i];
+
+  const source=new Uint8Array(
+   fileBuffer,
+   r.start,
+   r.length
+  );
+
+  const padded=new Uint8Array(r.gpuSize);
+  padded.set(source);
+
+  let gpuBuffer=null;
+
+  try{
+
+   gpuBuffer=device.createBuffer({
+    size:r.gpuSize,
+    usage:
+     GPUBufferUsage.STORAGE|
+     GPUBufferUsage.COPY_SRC|
+     GPUBufferUsage.COPY_DST
+   });
+
+   device.queue.writeBuffer(
+    gpuBuffer,
+    0,
+    padded
+   );
+
+   gpuBuffers.push({
+    name:r.name,
+    buffer:gpuBuffer,
+    size:r.gpuSize,
+    originalLength:r.length,
+    record:r
+   });
+
+   uploaded++;
+
+  }catch(e){
+
+   failed++;
+
+   if(gpuBuffer){
+    try{gpuBuffer.destroy()}catch(_){}
+   }
+
+   say("上传失败："+r.name+" "+e.message);
+   throw e;
+  }
+
+  if(i%8===0||i===records.length-1){
+   progress((i+1)/records.length*45);
+   say("GPU上传进度："+(i+1)+"/"+records.length);
+  }
+ }
+
+ await device.queue.onSubmittedWorkDone();
+
+ say("");
+ say("GPU上传完成："+uploaded+"/"+records.length);
+ say("上传失败："+failed);
+
+ if(uploaded!==records.length){
+  stop("GPU权重上传数量不一致");
+ }
+
+ say("");
+ say("========== GPU回读核对 ==========");
+
+ let verified=0;
+ let mismatch=0;
+ let verifiedBytes=0;
+
+ for(let i=0;i<gpuBuffers.length;i++){
+
+  const item=gpuBuffers[i];
+
+  const readBuffer=device.createBuffer({
+   size:item.size,
+   usage:
+    GPUBufferUsage.COPY_DST|
+    GPUBufferUsage.MAP_READ
+  });
+
+  try{
+
+   const encoder=device.createCommandEncoder();
+
+   encoder.copyBufferToBuffer(
+    item.buffer,
+    0,
+    readBuffer,
+    0,
+    item.size
+   );
+
+   device.queue.submit([encoder.finish()]);
+
+   await readBuffer.mapAsync(GPUMapMode.READ);
+
+   const mapped=new Uint8Array(
+    readBuffer.getMappedRange()
+   );
+
+   const original=new Uint8Array(
+    fileBuffer,
+    item.record.start,
+    item.originalLength
+   );
+
+   const actual=mapped.subarray(
+    0,
+    item.originalLength
+   );
+
+   const ok=equalBytes(original,actual);
+
+   if(ok){
+    verified++;
+    verifiedBytes+=item.originalLength;
+   }else{
+    mismatch++;
+    say("回读数据不一致："+item.name);
+   }
+
+   readBuffer.unmap();
+
+  }finally{
+
+   try{readBuffer.destroy()}catch(_){}
+  }
+
+  if(i%4===0||i===gpuBuffers.length-1){
+   progress(
+    45+(i+1)/gpuBuffers.length*55
+   );
+
+   say("GPU回读进度："+(i+1)+"/"+gpuBuffers.length);
+  }
+ }
+
+ await device.queue.onSubmittedWorkDone();
+
+ say("");
+ say("========== V6.38 最终报告 ==========");
+
+ say("模型：DreamLiteUNetModel");
+ say("模块：Mid Block");
+ say("Tensor总数："+names.length);
+ say("BF16 Tensor："+bf16Count);
+ say("其他Tensor："+otherCount);
+
+ say("GPU上传成功："+uploaded);
+ say("GPU上传失败："+failed);
+
+ say("GPU回读成功："+verified);
+ say("GPU回读失败："+mismatch);
+
+ say("核对数据量："+formatBytes(verifiedBytes));
+
+ say("GPU Buffer保留数量："+gpuBuffers.length);
+ say("GPU权重驻留总量："+formatBytes(
+  gpuBuffers.reduce((sum,x)=>sum+x.size,0)
+ ));
+
+ say("================================");
+
+ if(uploaded===names.length&&
+    verified===names.length&&
+    mismatch===0&&
+    failed===0){
+
+  say("结果：完整 Mid Block 权重 GPU 上传及回读验证通过。");
+
+ }else{
+
+  say("结果：未全部通过，需要检查失败项目。");
+ }
+
+ say("");
+ say("注意：");
+ say("1. 本测试使用真实模型权重。");
+ say("2. 所有Mid Block权重同时保留在GPU Buffer中。");
+ say("3. 每个Tensor均进行GPU回读字节核对。");
+ say("4. 本测试不执行ResNet或Transformer推理。");
+ say("5. GPU Buffer将在测试结束后释放。");
+
+ progress(100);
+
+ for(const item of gpuBuffers){
+  try{item.buffer.destroy()}catch(_){}
+ }
+
+ gpuBuffers=[];
+
+ device.destroy();
+ device=null;
+}
+
+$("run").addEventListener("click",async()=>{
+
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+
+ try{
+
+  await run();
+
+ }catch(e){
+
+  say("");
+  say("❌ 测试中止："+(e?.message||String(e)));
+
+  console.error(e);
+
+  for(const item of gpuBuffers){
+   try{item.buffer.destroy()}catch(_){}
+  }
+
+  gpuBuffers=[];
+
+  if(device){
+   try{device.destroy()}catch(_){}
+   device=null;
+  }
+
+ }finally{
+
+  busy=false;
+  $("run").disabled=false;
+ }
+});
+
+</script>
+</body>
+</html>
