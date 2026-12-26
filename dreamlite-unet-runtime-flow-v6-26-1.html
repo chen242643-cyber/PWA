@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.26.1 Runtime Flow</title>
+<style>
+:root{--bg:#100f18;--card:#1b1926;--line:#393447;--pink:#ff83bd;--green:#71e0ad}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:#f5f1fa;font:15px -apple-system,BlinkMacSystemFont,sans-serif;line-height:1.6}
+main{max-width:900px;margin:auto}
+h1{font-size:23px}
+h2{font-size:17px;color:var(--pink)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:16px;margin:14px 0}
+button,input{display:block;width:100%;padding:13px;margin:10px 0;border-radius:10px;border:1px solid var(--line);background:#292536;color:white;font-size:15px}
+button{background:var(--pink);color:#241321;font-weight:bold;border:0}
+button:disabled{opacity:.5}
+pre{white-space:pre-wrap;word-break:break-word;background:#0b0a10;padding:13px;border-radius:10px;font-size:12px;max-height:70vh;overflow:auto}
+.small{font-size:12px;color:#aaa5b8}
+.status{font-weight:bold;color:var(--green)}
+</style>
+</head>
+<body>
+<main>
+<h1>DreamLite V6.26.1</h1>
+<p>WebGPU Runtime Tensor Flow 验证修正版</p>
+
+<div class="card">
+<h2>一、选择真实模型文件</h2>
+<label>UNet config.json</label>
+<input id="configFile" type="file" accept=".json,application/json">
+<label>UNet diffusion_pytorch_model.safetensors</label>
+<input id="weightFile" type="file" accept=".safetensors">
+<button id="runBtn">开始 V6.26.1 GPU 测试</button>
+<p class="small">读取真实配置和权重 Header。GPU 使用小型探针张量执行通道拼接，不加载完整模型激活。</p>
+</div>
+
+<div class="card">
+<h2>二、测试报告</h2>
+<div id="status" class="status">等待文件</div>
+<pre id="log">请选择 config.json 和 safetensors 文件。</pre>
+</div>
+
+<div class="card">
+<h2>三、验证范围</h2>
+<p>1. 真实 Safetensors Header 和 Tensor Shape。</p>
+<p>2. WebGPU 设备与计算管线。</p>
+<p>3. 9 组 Skip 保存和反向弹出顺序。</p>
+<p>4. GPU 实际执行 NHWC 通道拼接。</p>
+<p>5. GPU 输出回读与数值核对。</p>
+<p class="small">不代表完整 ResNet、Attention 或 UNet 前向推理已经完成。</p>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+const statusBox=$("status");
+const runBtn=$("runBtn");
+let report=[];
+let failures=0;
+
+function log(s){
+ report.push(s);
+ logBox.textContent=report.join("\n");
+ logBox.scrollTop=logBox.scrollHeight;
+}
+function pass(s){log("[通过] "+s)}
+function info(s){log("[信息] "+s)}
+function fail(s){failures++;log("[失败] "+s)}
+function check(ok,yes,no){if(ok)pass(yes);else fail(no);return !!ok}
+
+function readU64(v,o){
+ return v.getUint32(o,true)+v.getUint32(o+4,true)*4294967296;
+}
+
+async function parseSafetensors(file){
+ const first=new Uint8Array(await file.slice(0,8).arrayBuffer());
+ const headerLength=readU64(new DataView(first.buffer),0);
+ if(!Number.isSafeInteger(headerLength)||headerLength<=0||headerLength>20*1024*1024)throw Error("Safetensors Header 长度异常");
+
+ const header=JSON.parse(await file.slice(8,8+headerLength).text());
+ const dataBytes=file.size-8-headerLength;
+ const tensors=[];
+ const ranges=[];
+ let parameters=0,invalid=0;
+
+ for(const [name,item] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+  if(!item||!Array.isArray(item.shape)||!Array.isArray(item.data_offsets)){invalid++;continue}
+  const [a,b]=item.data_offsets;
+  if(!Number.isSafeInteger(a)||!Number.isSafeInteger(b)||a<0||b<a||b>dataBytes){invalid++;continue}
+  let count=1;
+  for(const n of item.shape){
+   if(!Number.isSafeInteger(n)||n<0){count=NaN;break}
+   count*=n;
+  }
+  const bytes={F64:8,F32:4,F16:2,BF16:2,I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1}[item.dtype];
+  if(!Number.isSafeInteger(count)||!bytes||count*bytes!==b-a){invalid++;continue}
+  parameters+=count;
+  tensors.push({name,shape:item.shape,dtype:item.dtype});
+  ranges.push([a,b]);
+ }
+ ranges.sort((x,y)=>x[0]-y[0]);
+ let overlaps=0;
+ for(let i=1;i<ranges.length;i++)if(ranges[i][0]<ranges[i-1][1])overlaps++;
+ return {tensors,parameters,invalid,overlaps,dataBytes,headerLength};
+}
+
+function getShape(m,name){
+ const t=m.tensors.find(x=>x.name===name);
+ return t?t.shape:null;
+}
+function shapeText(s){return s?"["+s.join(",")+"]":"不存在"}
+
+function auditModel(cfg,m){
+ log("\n【一、真实模型配置】");
+ check(cfg._class_name==="DreamLiteUNetModel","模型类型 DreamLiteUNetModel","模型类型错误");
+ check(JSON.stringify(cfg.block_out_channels)==="[256,512,896]","通道配置 [256,512,896]","通道配置错误");
+ check(cfg.layers_per_block===2,"layers_per_block = 2","layers_per_block 错误");
+ check(JSON.stringify(cfg.transformer_layers_per_block)==="[1,2,4]","Transformer 层数 [1,2,4]","Transformer 层数错误");
+ check(cfg.use_sep_conv===true,"use_sep_conv = true","use_sep_conv 错误");
+ check(cfg.cross_attention_dim===2304,"cross_attention_dim = 2304","cross_attention_dim 错误");
+
+ log("\n【二、Safetensors 完整性】");
+ log("Tensor："+m.tensors.length);
+ log("参数："+m.parameters.toLocaleString());
+ log("数据区："+(m.dataBytes/1048576).toFixed(2)+" MiB");
+ log("Header："+m.headerLength+" bytes");
+
+ check(m.tensors.length===1075,"Tensor数量1075","Tensor数量错误");
+ check(m.invalid===0,"所有Tensor有效","无效Tensor："+m.invalid);
+ check(m.overlaps===0,"数据区无重叠","发现数据重叠");
+ check(m.parameters===389968388,"参数389,968,388","参数数量错误");
+ check(JSON.stringify(getShape(m,"conv_in.weight"))==="[256,4,3,3]","conv_in.weight [256,4,3,3]","conv_in.weight异常");
+ check(JSON.stringify(getShape(m,"conv_out.weight"))==="[4,256,3,3]","conv_out.weight [4,256,3,3]","conv_out.weight异常");
+}
+
+const saved=[
+ {name:"Conv In",c:256,h:128,w:128},
+ {name:"down_blocks.0 ResNet 0",c:256,h:128,w:128},
+ {name:"down_blocks.0 ResNet 1",c:256,h:128,w:128},
+ {name:"down_blocks.0 Downsampler",c:256,h:64,w:64},
+ {name:"down_blocks.1 ResNet 0",c:512,h:64,w:64},
+ {name:"down_blocks.1 ResNet 1",c:512,h:64,w:64},
+ {name:"down_blocks.1 Downsampler",c:512,h:32,w:32},
+ {name:"down_blocks.2 ResNet 0",c:896,h:32,w:32},
+ {name:"down_blocks.2 ResNet 1",c:896,h:32,w:32}
+];
+
+const stages=[
+ {name:"up_blocks.0",main:[896,896,896],skip:[896,896,512],concat:[1792,1792,1408],output:[896,896,896],h:32},
+ {name:"up_blocks.1",main:[896,512,512],skip:[512,512,256],concat:[1408,1024,768],output:[512,512,512],h:64},
+ {name:"up_blocks.2",main:[512,256,256],skip:[256,256,256],concat:[768,512,512],output:[256,256,256],h:128}
+];
+
+function probe(c,value){
+ const a=new Float32Array(4*c);
+ a.fill(value);
+ return a;
+}
+
+async function gpuConcat(device,main,skip,mainC,skipC){
+ const spatial=4,outC=mainC+skipC,total=spatial*outC;
+ const usage=GPUBufferUsage;
+ const mb=device.createBuffer({size:main.byteLength,usage:usage.STORAGE|usage.COPY_DST});
+ const sb=device.createBuffer({size:skip.byteLength,usage:usage.STORAGE|usage.COPY_DST});
+ const ob=device.createBuffer({size:total*4,usage:usage.STORAGE|usage.COPY_SRC});
+ const rb=device.createBuffer({size:total*4,usage:usage.COPY_DST|usage.MAP_READ});
+ const pb=device.createBuffer({size:16,usage:usage.UNIFORM|usage.COPY_DST});
+
+ device.queue.writeBuffer(mb,0,main);
+ device.queue.writeBuffer(sb,0,skip);
+ device.queue.writeBuffer(pb,0,new Uint32Array([mainC,skipC,outC,spatial]));
+
+ const code=`
+ struct Params{mainC:u32,skipC:u32,outC:u32,spatial:u32}
+ @group(0) @binding(0) var<storage,read> A:array<f32>;
+ @group(0) @binding(1) var<storage,read> B:array<f32>;
+ @group(0) @binding(2) var<storage,read_write> O:array<f32>;
+ @group(0) @binding(3) var<uniform> P:Params;
+
+ @compute @workgroup_size(64)
+ fn main(@builtin(global_invocation_id) id:vec3<u32>){
+  let i=id.x;
+  if(i>=P.spatial*P.outC){return;}
+  let pixel=i/P.outC;
+  let channel=i%P.outC;
+  if(channel<P.mainC){
+   O[i]=A[pixel*P.mainC+channel];
+  }else{
+   O[i]=B[pixel*P.skipC+channel-P.mainC];
+  }
+ }`;
+
+ const module=device.createShaderModule({code});
+ const pipeline=device.createComputePipeline({layout:"auto",compute:{module,entryPoint:"main"}});
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:mb}},
+   {binding:1,resource:{buffer:sb}},
+   {binding:2,resource:{buffer:ob}},
+   {binding:3,resource:{buffer:pb}}
+  ]
+ });
+
+ const enc=device.createCommandEncoder();
+ const cp=enc.beginComputePass();
+ cp.setPipeline(pipeline);
+ cp.setBindGroup(0,bind);
+ cp.dispatchWorkgroups(Math.ceil(total/64));
+ cp.end();
+ enc.copyBufferToBuffer(ob,0,rb,0,total*4);
+ device.queue.submit([enc.finish()]);
+ await rb.mapAsync(GPUMapMode.READ);
+ const result=new Float32Array(rb.getMappedRange().slice(0));
+ rb.unmap();
+ [mb,sb,ob,rb,pb].forEach(b=>b.destroy());
+ return result;
+}
+
+async function runGPU(){
+ log("\n【三、WebGPU设备】");
+ if(!navigator.gpu)throw Error("当前浏览器没有WebGPU接口");
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("无法获取WebGPU Adapter");
+ const device=await adapter.requestDevice();
+ pass("获取WebGPU Adapter成功");
+ pass("创建WebGPU Device成功");
+ info("最大Storage Buffer："+device.limits.maxStorageBufferBindingSize);
+
+ log("\n【四、Skip保存】");
+ const stack=saved.map((x,i)=>({...x,marker:100+i}));
+ stack.forEach((x,i)=>log("[保存] #"+(i+1)+" "+x.name+" / C="+x.c+" / "+x.h+"x"+x.w));
+ check(stack.length===9,"Skip保存9组","Skip保存数量错误");
+
+ log("\n【五、GPU拼接与回读】");
+ let tested=0,popped=0;
+
+ for(let si=0;si<stages.length;si++){
+  const s=stages[si];
+  log("\n"+s.name);
+
+  for(let j=0;j<3;j++){
+   const sk=stack.pop();
+   if(!sk){fail("Skip队列提前耗尽");continue}
+
+   const mainC=s.main[j];
+   const skipC=s.skip[j];
+   const concatC=mainC+skipC;
+   const expectedConcat=s.concat[j];
+   const expectedOutput=s.output[j];
+
+   check(sk.c===skipC,
+    s.name+".resnets."+j+" Skip通道 "+sk.c,
+    s.name+".resnets."+j+" Skip通道错误");
+
+   check(sk.h===s.h&&sk.w===s.h,
+    s.name+".resnets."+j+" 空间尺寸 "+s.h+"x"+s.h,
+    s.name+".resnets."+j+" 空间尺寸错误");
+
+   check(concatC===expectedConcat,
+    s.name+".resnets."+j+" 拼接通道 "+mainC+"+"+skipC+"="+concatC,
+    s.name+".resnets."+j+" 预期拼接通道 "+expectedConcat+"，实际 "+concatC);
+
+   const a=probe(mainC,10+si*3+j);
+   const b=probe(skipC,sk.marker);
+   const result=await gpuConcat(device,a,b,mainC,skipC);
+
+   let valid=true;
+   for(let p=0;p<4&&valid;p++){
+    for(let c=0;c<mainC;c++){
+     if(result[p*concatC+c]!==10+si*3+j){valid=false;break}
+    }
+    for(let c=0;c<skipC&&valid;c++){
+     if(result[p*concatC+mainC+c]!==sk.marker){valid=false;break}
+    }
+   }
+
+   check(valid,
+    s.name+".resnets."+j+" GPU拼接与回读正确",
+    s.name+".resnets."+j+" GPU回读数据错误");
+
+   info("真实ResNet输出通道预期："+expectedOutput+
+    "；拼接输入通道："+concatC+
+    "；Skip来源："+sk.name);
+
+   info("GPU回读 #"+(++tested)+" / 主干C="+mainC+
+    " / Skip C="+skipC+" / 拼接C="+concatC);
+   popped++;
+  }
+ }
+
+ check(stack.length===0,"Skip剩余数量0","Skip剩余："+stack.length);
+ check(popped===9,"Skip弹出9组","Skip弹出："+popped);
+ check(tested===9,"GPU拼接执行9组","GPU拼接："+tested);
+
+ device.destroy();
+
+ log("\n【六、最终统计】");
+ log("GPU拼接："+tested+"/9");
+ log("Skip弹出："+popped+"/9");
+ log("Skip剩余："+stack.length);
+ log("失败项目："+failures);
+
+ if(failures===0&&tested===9){
+  log("\nV6.26.1 WebGPU Runtime Flow 测试通过。");
+  log("9组GPU通道拼接均已执行并回读核对。");
+  log("本测试仍不是完整UNet前向推理。");
+  statusBox.textContent="V6.26.1 GPU测试通过";
+ }else{
+  log("\nV6.26.1 测试未全部通过。");
+  statusBox.textContent="测试存在失败项目";
+ }
+}
+
+async function start(){
+ report=[];
+ failures=0;
+ logBox.textContent="";
+ statusBox.textContent="正在测试...";
+ runBtn.disabled=true;
+
+ try{
+  const cf=$("configFile").files[0];
+  const wf=$("weightFile").files[0];
+  if(!cf||!wf)throw Error("请同时选择config.json和safetensors文件");
+
+  info("读取配置...");
+  const cfg=JSON.parse(await cf.text());
+  info("解析Safetensors Header...");
+  const model=await parseSafetensors(wf);
+  auditModel(cfg,model);
+
+  if(failures)throw Error("模型配置或权重检查失败，已停止GPU测试");
+  await runGPU();
+
+ }catch(e){
+  fail(e.message||String(e));
+  statusBox.textContent="测试未完成";
+  log("\n错误详情："+(e.stack||e));
+ }finally{
+  runBtn.disabled=false;
+ }
+}
+
+runBtn.addEventListener("click",start);
+</script>
+</body>
+</html>
