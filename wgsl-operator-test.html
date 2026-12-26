@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite WGSL 算子测试</title>
+<style>
+body {
+  background:#10121b;
+  color:#fff;
+  font-family:Arial,sans-serif;
+  padding:20px;
+}
+button {
+  padding:14px 22px;
+  background:#a78bfa;
+  border:0;
+  border-radius:10px;
+  font-size:16px;
+  margin:8px 0;
+}
+pre {
+  background:#202433;
+  padding:15px;
+  border-radius:10px;
+  white-space:pre-wrap;
+  line-height:1.6;
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite WGSL 算子兼容性测试</h2>
+<p>测试 iPhone WebGPU 是否支持基础模型计算算子。</p>
+
+<button id="start">开始测试</button>
+<pre id="output">等待测试……</pre>
+
+<script>
+const output = document.getElementById("output");
+const start = document.getElementById("start");
+
+function log(text) {
+  output.textContent += "\n" + text;
+}
+
+start.onclick = async () => {
+  start.disabled = true;
+  output.textContent = "开始检测……";
+
+  let device;
+  let buffers = [];
+
+  try {
+    if (!navigator.gpu) {
+      throw new Error("浏览器不支持 WebGPU");
+    }
+
+    const adapter = await navigator.gpu.requestAdapter({
+      powerPreference: "high-performance"
+    });
+
+    if (!adapter) throw new Error("GPU 适配器创建失败");
+
+    device = await adapter.requestDevice();
+    log("✅ GPU 设备创建成功");
+
+    const shader = `
+      @group(0) @binding(0)
+      var<storage, read> input: array<f32>;
+
+      @group(0) @binding(1)
+      var<storage, read_write> output: array<f32>;
+
+      @compute @workgroup_size(1)
+      fn main() {
+        let n = 8u;
+        let eps = 0.00001;
+
+        // SiLU
+        for (var i = 0u; i < n; i++) {
+          let x = input[i];
+          output[i] = x / (1.0 + exp(-x));
+        }
+
+        // RMSNorm
+        var sum = 0.0;
+        for (var i = 0u; i < n; i++) {
+          sum += input[i] * input[i];
+        }
+
+        let rms = sqrt(sum / f32(n) + eps);
+
+        for (var i = 0u; i < n; i++) {
+          output[8u + i] = input[i] / rms;
+        }
+
+        // Softmax
+        var maxValue = input[0];
+
+        for (var i = 1u; i < n; i++) {
+          maxValue = max(maxValue, input[i]);
+        }
+
+        var total = 0.0;
+
+        for (var i = 0u; i < n; i++) {
+          total += exp(input[i] - maxValue);
+        }
+
+        for (var i = 0u; i < n; i++) {
+          output[16u + i] =
+            exp(input[i] - maxValue) / total;
+        }
+      }
+    `;
+
+    const module = device.createShaderModule({
+      code: shader
+    });
+
+    const info = await module.getCompilationInfo();
+
+    for (const message of info.messages) {
+      if (message.type === "error") {
+        throw new Error("WGSL 编译错误：" + message.message);
+      }
+    }
+
+    log("✅ WGSL 着色器编译通过");
+
+    const pipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: {
+        module,
+        entryPoint: "main"
+      }
+    });
+
+    log("✅ GPU 计算管线创建成功");
+
+    const values = new Float32Array([
+      -4, -3, -2, -1, 0, 1, 2, 3
+    ]);
+
+    const inputBuffer = device.createBuffer({
+      size: values.byteLength,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_DST
+    });
+
+    buffers.push(inputBuffer);
+
+    const outputBuffer = device.createBuffer({
+      size: 24 * 4,
+      usage:
+        GPUBufferUsage.STORAGE |
+        GPUBufferUsage.COPY_SRC
+    });
+
+    buffers.push(outputBuffer);
+
+    const readBuffer = device.createBuffer({
+      size: 24 * 4,
+      usage:
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.MAP_READ
+    });
+
+    buffers.push(readBuffer);
+
+    device.queue.writeBuffer(
+      inputBuffer, 0, values
+    );
+
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        {
+          binding: 0,
+          resource: { buffer: inputBuffer }
+        },
+        {
+          binding: 1,
+          resource: { buffer: outputBuffer }
+        }
+      ]
+    });
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+      outputBuffer, 0,
+      readBuffer, 0,
+      24 * 4
+    );
+
+    device.queue.submit([encoder.finish()]);
+
+    await readBuffer.mapAsync(GPUMapMode.READ);
+
+    const result = new Float32Array(
+      readBuffer.getMappedRange().slice(0)
+    );
+
+    readBuffer.unmap();
+
+    log("✅ GPU 计算完成，开始验证结果");
+
+    function check(name, actual, expected, tolerance = 0.0005) {
+      for (let i = 0; i < actual.length; i++) {
+        if (
+          !Number.isFinite(actual[i]) ||
+          Math.abs(actual[i] - expected[i]) > tolerance
+        ) {
+          log("❌ " + name + " 验证失败，位置：" + i);
+          return false;
+        }
+      }
+
+      log("✅ " + name + " 计算及结果验证通过");
+      return true;
+    }
+
+    const silu = values.map(
+      x => x / (1 + Math.exp(-x))
+    );
+
+    const squareMean =
+      values.reduce((s, x) => s + x * x, 0) / 8;
+
+    const rms = Math.sqrt(squareMean + 0.00001);
+
+    const norm = values.map(x => x / rms);
+
+    const maxValue = Math.max(...values);
+
+    const exps = values.map(
+      x => Math.exp(x - maxValue)
+    );
+
+    const total = exps.reduce((a, b) => a + b, 0);
+
+    const softmax = exps.map(x => x / total);
+
+    const a = check(
+      "SiLU",
+      result.slice(0, 8),
+      silu
+    );
+
+    const b = check(
+      "RMSNorm",
+      result.slice(8, 16),
+      norm
+    );
+
+    const c = check(
+      "Softmax",
+      result.slice(16, 24),
+      softmax
+    );
+
+    if (a && b && c) {
+      log("\n🎉 三项算子全部通过！");
+    } else {
+      log("\n⚠️ 部分算子验证失败");
+    }
+
+  } catch (error) {
+    log("\n❌ 测试失败：" + error.message);
+    console.error(error);
+
+  } finally {
+    for (const buffer of buffers) {
+      try { buffer.destroy(); } catch {}
+    }
+
+    if (device) device.destroy();
+
+    start.disabled = false;
+    log("\n测试结束。");
+  }
+};
+</script>
+
+</body>
+</html>
