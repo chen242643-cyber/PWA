@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DreamLite GPU 内存测试</title>
+<style>
+body {
+  background:#101018;
+  color:#eee;
+  font-family:Arial,sans-serif;
+  padding:20px;
+}
+h2 { color:#a78bfa; }
+button {
+  background:#a78bfa;
+  color:#111;
+  border:0;
+  padding:14px 22px;
+  border-radius:10px;
+  font-size:16px;
+  margin:8px 4px;
+}
+#stop { background:#ff83bd; }
+#log {
+  background:#20202c;
+  padding:14px;
+  border-radius:10px;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  line-height:1.7;
+  min-height:180px;
+}
+.warning { color:#ff83bd; }
+</style>
+</head>
+<body>
+
+<h2>DreamLite GPU 内存测试</h2>
+
+<p class="warning">
+注意：测试会逐级申请 GPU 内存。256 MiB 测试可能导致 Safari 卡顿，
+如设备不稳定请立即停止。
+</p>
+
+<button id="start">开始测试</button>
+<button id="stop">停止测试</button>
+
+<div id="log">等待测试……</div>
+
+<script>
+const log = document.getElementById("log");
+const startBtn = document.getElementById("start");
+const stopBtn = document.getElementById("stop");
+
+let stopped = false;
+
+function output(message) {
+  log.textContent += "\n" + message;
+}
+
+stopBtn.onclick = () => {
+  stopped = true;
+  output("收到停止指令。");
+};
+
+startBtn.onclick = async () => {
+  stopped = false;
+  startBtn.disabled = true;
+  log.textContent = "开始检测……";
+
+  const buffers = [];
+
+  try {
+    if (!navigator.gpu) {
+      throw new Error("当前浏览器不支持 WebGPU");
+    }
+
+    const adapter = await navigator.gpu.requestAdapter({
+      powerPreference: "high-performance"
+    });
+
+    if (!adapter) {
+      throw new Error("无法创建 GPU Adapter");
+    }
+
+    const device = await adapter.requestDevice();
+
+    output("✅ GPU 设备创建成功");
+    output("最大缓冲区：" + device.limits.maxBufferSize);
+    output("最大 Storage Buffer：" +
+      device.limits.maxStorageBufferBindingSize);
+
+    const levels = [16, 32, 64, 128, 256];
+
+    for (const mib of levels) {
+      if (stopped) break;
+
+      const size = mib * 1024 * 1024;
+
+      if (size > device.limits.maxBufferSize) {
+        output("❌ " + mib + " MiB 超过设备缓冲区上限");
+        break;
+      }
+
+      output("正在测试 " + mib + " MiB……");
+
+      let buffer = null;
+      let readback = null;
+
+      try {
+        buffer = device.createBuffer({
+          size: size,
+          usage:
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_SRC |
+            GPUBufferUsage.COPY_DST
+        });
+
+        buffers.push(buffer);
+
+        readback = device.createBuffer({
+          size: 16,
+          usage:
+            GPUBufferUsage.COPY_DST |
+            GPUBufferUsage.MAP_READ
+        });
+
+        const encoder = device.createCommandEncoder();
+
+        // 清零整个 GPU 缓冲区
+        encoder.clearBuffer(buffer);
+
+        // 复制少量数据用于验证
+        encoder.copyBufferToBuffer(
+          buffer, 0,
+          readback, 0,
+          16
+        );
+
+        device.queue.submit([encoder.finish()]);
+
+        await readback.mapAsync(GPUMapMode.READ);
+
+        const data = new Uint32Array(
+          readback.getMappedRange()
+        );
+
+        const passed = data.every(value => value === 0);
+
+        readback.unmap();
+
+        if (!passed) {
+          throw new Error("数据校验失败");
+        }
+
+        output("✅ " + mib + " MiB 分配及读取通过");
+
+      } catch (error) {
+        output("❌ " + mib + " MiB 测试失败：" +
+          error.message);
+        break;
+
+      } finally {
+        if (readback) readback.destroy();
+        if (buffer) buffer.destroy();
+      }
+
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+
+    if (stopped) {
+      output("测试已停止。");
+    } else {
+      output("内存测试结束。");
+    }
+
+    device.destroy();
+
+  } catch (error) {
+    output("❌ 测试异常：" + error.message);
+
+  } finally {
+    buffers.forEach(buffer => {
+      try { buffer.destroy(); } catch(e) {}
+    });
+    startBtn.disabled = false;
+  }
+};
+</script>
+
+</body>
+</html>
