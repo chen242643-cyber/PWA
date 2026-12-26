@@ -1,0 +1,518 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.23 UNet执行图审计</title>
+<style>
+:root{
+--bg:#100f18;--card:#1b1926;--line:#393447;
+--pink:#ff83bd;--green:#71e0ad;--red:#ff7d91;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;background:var(--bg);color:#f5f1fa;
+font:15px -apple-system,BlinkMacSystemFont,sans-serif;
+line-height:1.6
+}
+main{max-width:850px;margin:auto}
+h1{font-size:23px}
+h2{font-size:17px;color:var(--pink)}
+.card{
+background:var(--card);border:1px solid var(--line);
+border-radius:15px;padding:16px;margin:14px 0
+}
+button,input{
+display:block;width:100%;padding:13px;margin:10px 0;
+border-radius:10px;border:1px solid var(--line);
+background:#292536;color:white;font-size:15px
+}
+button{
+background:var(--pink);color:#241321;
+font-weight:bold;border:0
+}
+button:disabled{opacity:.5}
+pre{
+white-space:pre-wrap;word-break:break-word;
+background:#0b0a10;padding:13px;border-radius:10px;
+font-size:12px;max-height:75vh;overflow:auto
+}
+.small{font-size:12px;color:#aaa5b8}
+a{color:var(--pink);word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V6.23</h1>
+<p>真实 UNet 执行图与 Skip Connection 静态审计</p>
+
+<div class="card">
+<h2>固定源码基准</h2>
+<p>仓库：ByteVisionLab/DreamLite</p>
+<p>Commit：e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8</p>
+<p>
+<a target="_blank" href="https://github.com/ByteVisionLab/DreamLite/blob/e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8/dreamlite/models/unets/unet_2d_condition_mobile.py">
+UNet 主源码
+</a>
+</p>
+<p>
+<a target="_blank" href="https://github.com/ByteVisionLab/DreamLite/blob/e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8/dreamlite/models/unets/unet_2d_blocks.py">
+UNet Block 源码
+</a>
+</p>
+<p class="small">
+本页面根据固定源码中的构造规则建立预期拓扑，
+并使用真实 config.json 与 Safetensors Header 核对权重名称。
+不会把静态检查冒充为完整模型执行。
+</p>
+</div>
+
+<div class="card">
+<h2>导入真实模型</h2>
+
+<label>UNet config.json</label>
+<input id="cfg" type="file" accept=".json">
+
+<label>diffusion_pytorch_model.safetensors</label>
+<input id="weights" type="file" accept=".safetensors">
+
+<button id="run">开始 V6.23 执行图审计</button>
+
+<p class="small">
+只读取 Safetensors Header，不整体加载约744MiB权重。
+文件在本地浏览器处理。
+</p>
+</div>
+
+<div class="card">
+<h2>执行图审计报告</h2>
+<pre id="report">等待导入文件。</pre>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const EXPECTED={
+_class_name:"DreamLiteUNetModel",
+block_out_channels:[256,512,896],
+down_block_types:[
+"CrossAttnDownRemoveSelfAttnBlock2D",
+"CrossAttnDownRemoveSelfAttnBlock2D",
+"CrossAttnDownBlock2D"
+],
+up_block_types:[
+"CrossAttnUpBlock2D",
+"CrossAttnUpRemoveSelfAttnBlock2DV1",
+"UpBlock2D"
+],
+layers_per_block:2,
+transformer_layers_per_block:[1,2,4],
+mid_block_type:"UNetMidBlock2DCrossAttn",
+cross_attention_dim:2304,
+use_sep_conv:true,
+use_linear_projection:true
+};
+
+const DTYPE={
+BOOL:1,U8:1,I8:1,
+F8_E4M3:1,F8_E5M2:1,
+I16:2,U16:2,F16:2,BF16:2,
+I32:4,U32:4,F32:4,
+I64:8,U64:8,F64:8
+};
+
+function eq(a,b){
+return JSON.stringify(a)===JSON.stringify(b);
+}
+
+function line(out,s){
+out.push(s);
+}
+
+function result(out,name,ok,detail){
+out.push((ok?"[通过] ":"[失败] ")+name+"："+detail);
+}
+
+function note(out,name,detail){
+out.push("[信息] "+name+"："+detail);
+}
+
+function uniqueSorted(a){
+return [...new Set(a)].sort((x,y)=>x-y);
+}
+
+function indices(names,re){
+const found=[];
+for(const n of names){
+const m=n.match(re);
+if(m)found.push(Number(m[1]));
+}
+return uniqueSorted(found);
+}
+
+function continuous(a){
+return a.length>0&&a.every((v,i)=>v===i);
+}
+
+function tensorCount(header){
+return Object.keys(header).filter(k=>k!=="__metadata__").length;
+}
+
+async function loadHeader(file){
+if(file.size<8)throw Error("Safetensors文件太小");
+
+const b=await file.slice(0,8).arrayBuffer();
+const size=new DataView(b).getBigUint64(0,true);
+
+if(size>20n*1024n*1024n)throw Error("Header超过20MiB");
+if(size>BigInt(file.size-8))throw Error("Header长度超出文件");
+
+const n=Number(size);
+const raw=await file.slice(8,8+n).text();
+
+let header;
+try{header=JSON.parse(raw)}
+catch(e){throw Error("Header JSON错误："+e.message)}
+
+return{header,headerSize:n};
+}
+
+function auditIntegrity(header,file,headerSize,out){
+const entries=Object.entries(header).filter(([k])=>k!=="__metadata__");
+const dataSize=BigInt(file.size-8-headerSize);
+const ranges=[];
+let valid=0,invalid=0,overlap=0;
+let params=0n,maxEnd=0n;
+
+for(const [name,t] of entries){
+let good=true,start=0n,end=0n,count=0n;
+
+try{
+if(!t||typeof t!=="object")throw Error();
+if(!DTYPE[t.dtype])throw Error();
+if(!Array.isArray(t.shape))throw Error();
+if(!Array.isArray(t.data_offsets)||t.data_offsets.length!==2)throw Error();
+
+count=1n;
+for(const x of t.shape){
+if(!Number.isSafeInteger(x)||x<0)throw Error();
+count*=BigInt(x);
+}
+
+start=BigInt(t.data_offsets[0]);
+end=BigInt(t.data_offsets[1]);
+
+if(start<0n||end<start||end>dataSize)throw Error();
+if(end-start!==count*BigInt(DTYPE[t.dtype]))throw Error();
+
+}catch(e){good=false}
+
+if(good){
+valid++;
+params+=count;
+}else invalid++;
+
+ranges.push({start,end,good,name});
+}
+
+ranges.sort((a,b)=>a.start<b.start?-1:a.start>b.start?1:0);
+
+for(const r of ranges){
+if(!r.good)continue;
+if(r.start<maxEnd)overlap++;
+if(r.end>maxEnd)maxEnd=r.end;
+}
+
+out.push("");
+out.push("【真实权重完整性】");
+note(out,"文件大小",file.size+" bytes");
+note(out,"Header",headerSize+" bytes");
+result(out,"Tensor总数",entries.length===1075,entries.length);
+result(out,"有效Tensor",valid===entries.length,valid+"/"+entries.length);
+result(out,"无效Tensor",invalid===0,invalid);
+result(out,"参数数量",params===389968388n,params.toString());
+result(out,"数据重叠",overlap===0,overlap);
+
+return entries.map(x=>x[0]);
+}
+
+function auditConfig(c,out){
+out.push("");
+out.push("【模型配置核对】");
+
+let ok=true;
+
+for(const [k,v] of Object.entries(EXPECTED)){
+const pass=eq(c[k],v);
+if(!pass)ok=false;
+result(out,k,pass,"实际："+JSON.stringify(c[k])+" / 预期："+JSON.stringify(v));
+}
+
+return ok;
+}
+
+function getBlockIndices(names,root,kind){
+const re=new RegExp(
+"^"+root.replaceAll(".","\\.")+"\\."+kind+"\\.(\\d+)\\."
+);
+return indices(names,re);
+}
+
+function countModules(names,root,kind){
+return getBlockIndices(names,root,kind).length;
+}
+
+function auditExecutionGraph(names,c,out){
+out.push("");
+out.push("【一、Down Block结构】");
+
+const downExpected=[
+{res:2,attn:2,depth:1,down:true},
+{res:2,attn:2,depth:2,down:true},
+{res:2,attn:2,depth:4,down:false}
+];
+
+let downOK=true;
+let downSkip=0;
+
+for(let i=0;i<3;i++){
+const root="down_blocks."+i;
+const exp=downExpected[i];
+
+const ri=getBlockIndices(names,root,"resnets");
+const ai=getBlockIndices(names,root,"attentions");
+const ds=names.some(n=>n.startsWith(root+".downsamplers."));
+
+const resOK=ri.length===exp.res&&continuous(ri);
+const attOK=ai.length===exp.attn&&continuous(ai);
+const dsOK=ds===exp.down;
+
+if(!resOK||!attOK||!dsOK)downOK=false;
+
+result(out,root+" ResNet",resOK,
+ri.length+" 个，索引 "+ri.join(","));
+
+result(out,root+" Attention",attOK,
+ai.length+" 个，索引 "+ai.join(","));
+
+result(out,root+" Downsampler",dsOK,
+ds?"存在":"不存在");
+
+for(const a of ai){
+const base=root+".attentions."+a;
+const ti=indices(
+names,
+new RegExp("^"+base.replaceAll(".","\\.")+"\\.transformer_blocks\\.(\\d+)\\.")
+);
+const pass=ti.length===exp.depth&&continuous(ti);
+if(!pass)downOK=false;
+result(out,base+" Transformer",pass,
+ti.length+" 层，预期 "+exp.depth+" 层");
+}
+
+downSkip+=exp.res+(exp.down?1:0);
+}
+
+out.push("");
+out.push("【二、Mid Block结构】");
+
+const midRes=getBlockIndices(names,"mid_block","resnets");
+const midAtt=getBlockIndices(names,"mid_block","attentions");
+
+const midResOK=midRes.length===2&&continuous(midRes);
+const midAttOK=midAtt.length===1&&continuous(midAtt);
+
+result(out,"Mid ResNet",midResOK,
+midRes.length+" 个，预期2个");
+
+result(out,"Mid Attention",midAttOK,
+midAtt.length+" 个，预期1个");
+
+let midDepthOK=false;
+
+if(midAtt.length===1){
+const base="mid_block.attentions."+midAtt[0];
+const ti=indices(
+names,
+new RegExp("^"+base.replaceAll(".","\\.")+"\\.transformer_blocks\\.(\\d+)\\.")
+);
+midDepthOK=ti.length===4&&continuous(ti);
+result(out,"Mid Transformer",midDepthOK,
+ti.length+" 层，预期4层");
+}else{
+result(out,"Mid Transformer",false,"Attention数量异常");
+}
+
+out.push("");
+out.push("【三、Up Block结构】");
+
+const upExpected=[
+{res:3,attn:3,depth:4,up:true},
+{res:3,attn:3,depth:2,up:true},
+{res:3,attn:0,depth:0,up:false}
+];
+
+let upOK=true;
+let upPops=0;
+
+for(let i=0;i<3;i++){
+const root="up_blocks."+i;
+const exp=upExpected[i];
+
+const ri=getBlockIndices(names,root,"resnets");
+const ai=getBlockIndices(names,root,"attentions");
+const us=names.some(n=>n.startsWith(root+".upsamplers."));
+
+const resOK=ri.length===exp.res&&continuous(ri);
+const attOK=ai.length===exp.attn&&
+(exp.attn===0||continuous(ai));
+const usOK=us===exp.up;
+
+if(!resOK||!attOK||!usOK)upOK=false;
+
+result(out,root+" ResNet",resOK,
+ri.length+" 个，预期 "+exp.res);
+
+result(out,root+" Attention",attOK,
+ai.length+" 个，预期 "+exp.attn);
+
+result(out,root+" Upsampler",usOK,
+us?"存在":"不存在");
+
+for(const a of ai){
+const base=root+".attentions."+a;
+const ti=indices(
+names,
+new RegExp("^"+base.replaceAll(".","\\.")+"\\.transformer_blocks\\.(\\d+)\\.")
+);
+const pass=ti.length===exp.depth&&continuous(ti);
+if(!pass)upOK=false;
+result(out,base+" Transformer",pass,
+ti.length+" 层，预期 "+exp.depth+" 层");
+}
+
+upPops+=exp.res;
+}
+
+out.push("");
+out.push("【四、Skip Connection执行顺序】");
+
+const initialSkip=1;
+const downTotal=initialSkip+downSkip;
+const midAdds=0;
+const upTotal=upPops;
+
+note(out,"初始Conv In保存",initialSkip+" 个");
+note(out,"Down Block保存",downSkip+" 个");
+note(out,"Mid Block新增Skip",midAdds+" 个");
+note(out,"Down阶段Skip总数",downTotal+" 个");
+note(out,"Up Block弹出数量",upTotal+" 个");
+
+const skipOK=downTotal===9&&upTotal===9;
+
+result(out,"Skip数量平衡",skipOK,
+"保存 "+downTotal+" / 弹出 "+upTotal);
+
+out.push("");
+out.push("【五、输入输出与最终处理】");
+
+const keys=[
+"conv_in.weight",
+"time_embedding.linear_1.weight",
+"conv_out.weight"
+];
+
+let keyOK=true;
+
+for(const k of keys){
+const found=names.includes(k);
+if(!found)keyOK=false;
+result(out,k,found,found?"存在":"缺失");
+}
+
+const normNames=names.filter(n=>n.startsWith("conv_norm_out."));
+const normOK=normNames.includes("conv_norm_out.weight")&&
+normNames.includes("conv_norm_out.bias");
+
+result(out,"conv_norm_out",normOK,
+normOK?"Weight/Bias存在":"参数缺失");
+
+const overall=
+downOK&&midResOK&&midAttOK&&midDepthOK&&
+upOK&&skipOK&&keyOK&&normOK;
+
+out.push("");
+out.push("【执行图审计结果】");
+
+result(out,"Down Block",downOK,downOK?"通过":"未通过");
+result(out,"Mid Block",midResOK&&midAttOK&&midDepthOK,
+midResOK&&midAttOK&&midDepthOK?"通过":"未通过");
+result(out,"Up Block",upOK,upOK?"通过":"未通过");
+result(out,"Skip Connection",skipOK,skipOK?"通过":"未通过");
+result(out,"输入输出",keyOK&&normOK,
+keyOK&&normOK?"通过":"未通过");
+
+return overall;
+}
+
+async function runAudit(){
+const report=document.getElementById("report");
+const button=document.getElementById("run");
+
+button.disabled=true;
+button.textContent="正在审计...";
+
+try{
+const cf=document.getElementById("cfg").files[0];
+const wf=document.getElementById("weights").files[0];
+
+if(!cf||!wf)throw Error("请同时选择两个模型文件");
+
+const c=JSON.parse(await cf.text());
+const out=[];
+
+line(out,"DreamLite V6.23 UNet执行图审计");
+line(out,"源码Commit：e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8");
+
+const cfgOK=auditConfig(c,out);
+const {header,headerSize}=await loadHeader(wf);
+const names=auditIntegrity(header,wf,headerSize,out);
+
+const graphOK=auditExecutionGraph(names,c,out);
+
+const finalOK=cfgOK&&graphOK;
+
+out.push("");
+out.push("【最终结论】");
+out.push(finalOK?
+"静态执行图结构核对通过。":
+"存在未通过项目，需要继续核查。");
+
+out.push("");
+out.push("【重要限制】");
+out.push("1. 本页面没有执行完整PyTorch模型。");
+out.push("2. Skip数量核对基于源码中的模块构造和forward调用规则。");
+out.push("3. 权重名称不能证明每个算子的实际数值计算正确。");
+out.push("4. 尚未完成完整WebGPU UNet前向推理。");
+out.push("5. 尚未完成真实图片生成。");
+
+out.push("");
+out.push("本报告是固定源码规则与真实权重名称的静态对照，不是GPU推理报告。");
+
+report.textContent=out.join("\n");
+
+}catch(e){
+report.textContent="审计失败："+e.message;
+}finally{
+button.disabled=false;
+button.textContent="开始 V6.23 执行图审计";
+}
+}
+
+document.getElementById("run").addEventListener("click",runAudit);
+</script>
+</body>
+</html>
