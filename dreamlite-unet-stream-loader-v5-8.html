@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V5.8</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px;font-weight:bold}
+button:disabled{opacity:.4}
+input{display:block;margin:12px 0;max-width:100%}
+pre{background:#10111b;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+progress{width:100%;height:20px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V5.8 · 全量流式 GPU 验证</h2>
+<p class="small">逐个读取 Safetensors Tensor，分块上传 GPU，抽样回读验证后释放缓冲区。不需要同时占用全部 GPU 显存。</p>
+
+<div class="card">
+<h3>① 选择 V5.6 JSON 清单</h3>
+<input id="manifest" type="file" accept=".json">
+<h3>② 选择 UNet 权重</h3>
+<input id="weights" type="file" accept=".safetensors">
+<button id="check">检测 GPU</button>
+<pre id="gpu">等待检测</pre>
+</div>
+
+<div class="card">
+<h3>③ 开始全量验证</h3>
+<button id="start" disabled>开始验证 1075 个 Tensor</button>
+<button id="stop" disabled>停止</button>
+<progress id="progress" value="0" max="100"></progress>
+<pre id="status">等待开始</pre>
+</div>
+
+<div class="card">
+<h3>④ 最终报告</h3>
+<pre id="result">尚无报告</pre>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+const MiB=1024*1024;
+const CHUNK=4*MiB;
+
+let device=null;
+let cancelled=false;
+let running=false;
+
+function status(s){$("status").textContent=s}
+
+$("check").onclick=async()=>{
+ try{
+  if(!navigator.gpu)throw Error("当前浏览器不支持 WebGPU");
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter)throw Error("没有找到 GPU Adapter");
+
+  device=await adapter.requestDevice();
+  const l=device.limits;
+  const info=adapter.info||{};
+
+  $("gpu").textContent=
+   "WebGPU：可用\n"+
+   "GPU："+(info.description||info.device||"未提供")+"\n"+
+   "最大 Buffer："+(l.maxBufferSize/MiB).toFixed(1)+" MiB\n"+
+   "最大 Storage Binding："+(l.maxStorageBufferBindingSize/MiB).toFixed(1)+" MiB\n"+
+   "状态：GPU 设备创建成功";
+
+  device.lost.then(v=>{
+   device=null;
+   status("GPU 设备丢失："+v.message);
+  });
+
+  $("start").disabled=false;
+ }catch(e){
+  $("gpu").textContent="检测失败："+e.message;
+ }
+};
+
+async function loadEntries(){
+ const mf=$("manifest").files[0];
+ const f=$("weights").files[0];
+
+ if(!mf||!f)throw Error("请先选择 JSON 清单和 Safetensors 文件");
+
+ const m=JSON.parse(await mf.text());
+
+ if(m.format!=="DreamLite-GPU-Weight-Binding")
+  throw Error("不是 V5.6 权重清单");
+
+ if(!m.source||m.source.weights_size!==f.size)
+  throw Error("权重文件大小与清单不一致");
+
+ if(!Array.isArray(m.tensors)||!m.tensors.length)
+  throw Error("清单没有 Tensor");
+
+ if(m.validation&&(
+  m.validation.offset_errors!==0||
+  m.validation.byte_length_errors!==0||
+  m.validation.data_overlaps!==0
+ ))throw Error("V5.6 清单检查存在异常");
+
+ const first=await f.slice(0,8).arrayBuffer();
+ if(first.byteLength!==8)throw Error("Safetensors 文件头错误");
+
+ const headerLen=Number(new DataView(first).getBigUint64(0,true));
+
+ if(headerLen!==m.source.header_size)
+  throw Error("Header 长度不一致");
+
+ const raw=await f.slice(8,8+headerLen).arrayBuffer();
+ const header=JSON.parse(new TextDecoder().decode(raw));
+ const dataStart=8+headerLen;
+
+ const entries=m.tensors.map(t=>{
+  const v=header[t.name];
+  if(!v)throw Error("找不到 Tensor："+t.name);
+
+  if(JSON.stringify(v.shape)!==JSON.stringify(t.shape))
+   throw Error("Shape 不一致："+t.name);
+
+  if(v.dtype!==t.dtype)
+   throw Error("dtype 不一致："+t.name);
+
+  const a=v.data_offsets[0];
+  const b=v.data_offsets[1];
+
+  if(!Number.isSafeInteger(a)||!Number.isSafeInteger(b)||
+     a<0||b<=a||b>f.size-dataStart)
+   throw Error("偏移异常："+t.name);
+
+  if(b-a!==t.byte_length)
+   throw Error("字节长度异常："+t.name);
+
+  return {
+   name:t.name,
+   start:dataStart+a,
+   bytes:b-a
+  };
+ });
+
+ return {f,entries};
+}
+
+async function verifyTensor(f,t){
+ const alloc=Math.ceil(t.bytes/4)*4;
+
+ if(alloc>device.limits.maxBufferSize)
+  throw Error("单 Tensor 超过 GPU Buffer 限制");
+
+ const buffer=device.createBuffer({
+  size:alloc,
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_DST|
+        GPUBufferUsage.COPY_SRC
+ });
+
+ let verified=false;
+
+ try{
+  for(let pos=0;pos<t.bytes;){
+   if(cancelled)throw Error("用户停止");
+
+   const len=Math.min(CHUNK,t.bytes-pos);
+   const raw=await f.slice(
+    t.start+pos,t.start+pos+len
+   ).arrayBuffer();
+
+   let data=raw;
+
+   if(len%4){
+    const padded=new Uint8Array(Math.ceil(len/4)*4);
+    padded.set(new Uint8Array(raw));
+    data=padded.buffer;
+   }
+
+   device.queue.writeBuffer(buffer,pos,data);
+   pos+=len;
+  }
+
+  await device.queue.onSubmittedWorkDone();
+
+  const sampleSize=Math.min(alloc,4096);
+  const staging=device.createBuffer({
+   size:sampleSize,
+   usage:GPUBufferUsage.COPY_DST|
+         GPUBufferUsage.MAP_READ
+  });
+
+  try{
+   const encoder=device.createCommandEncoder();
+   encoder.copyBufferToBuffer(
+    buffer,0,staging,0,sampleSize
+   );
+   device.queue.submit([encoder.finish()]);
+   await staging.mapAsync(GPUMapMode.READ);
+
+   const actual=new Uint8Array(staging.getMappedRange());
+   const expected=new Uint8Array(
+    await f.slice(
+     t.start,t.start+Math.min(t.bytes,sampleSize)
+    ).arrayBuffer()
+   );
+
+   for(let i=0;i<expected.length;i++){
+    if(actual[i]!==expected[i])
+     throw Error("回读数据不一致");
+   }
+
+   verified=true;
+  }finally{
+   if(staging.mapState==="mapped")staging.unmap();
+   staging.destroy();
+  }
+
+  return verified;
+ }finally{
+  buffer.destroy();
+ }
+}
+
+$("start").onclick=async()=>{
+ if(running)return;
+ if(!device){status("请先检测 GPU");return;}
+
+ running=true;
+ cancelled=false;
+ $("start").disabled=true;
+ $("stop").disabled=false;
+ $("progress").value=0;
+
+ let success=0,failed=0,verified=0;
+ let uploaded=0;
+ let errors=[];
+ const started=performance.now();
+
+ try{
+  const {f,entries}=await loadEntries();
+  const total=entries.length;
+
+  for(let i=0;i<total;i++){
+   if(cancelled)break;
+
+   const t=entries[i];
+
+   try{
+    await verifyTensor(f,t);
+    success++;
+    verified++;
+    uploaded+=t.bytes;
+   }catch(e){
+    failed++;
+    errors.push(t.name+"："+e.message);
+    if(e.message==="用户停止")break;
+   }
+
+   $("progress").value=(i+1)/total*100;
+
+   status(
+    "检查进度："+(i+1)+"/"+total+
+    "\n成功："+success+
+    "\n失败："+failed+
+    "\n已验证权重："+(uploaded/MiB).toFixed(2)+" MiB"+
+    "\n当前 Tensor："+t.name
+   );
+
+   await new Promise(r=>setTimeout(r,0));
+  }
+
+  await device.queue.onSubmittedWorkDone();
+
+  const elapsed=(performance.now()-started)/1000;
+
+  $("result").textContent=
+   "DreamLite V5.8 流式 GPU 验证报告\n\n"+
+   "Tensor 总数："+(success+failed)+"/"+(entries.length||0)+"\n"+
+   "上传成功："+success+"\n"+
+   "失败："+failed+"\n"+
+   "回读验证："+verified+"\n"+
+   "成功上传数据："+(uploaded/MiB).toFixed(2)+" MiB\n"+
+   "耗时："+elapsed.toFixed(2)+" 秒\n"+
+   "用户停止："+(cancelled?"是":"否")+"\n\n"+
+   (success===entries.length&&!cancelled&&failed===0?
+    "🎉 全部 Tensor 流式 GPU 上传及抽样回读验证通过！":
+    "本次未完成全部验证。")+
+   "\n\n失败详情：\n"+(errors.join("\n")||"无")+
+   "\n\n注意：每个 Tensor 验证后已释放 GPU Buffer，不代表全模型同时驻留 GPU，也不代表 UNet 已完成推理。";
+
+  status("验证结束");
+ }catch(e){
+  $("result").textContent="验证失败："+e.message;
+  status("错误："+e.message);
+ }finally{
+  running=false;
+  $("start").disabled=false;
+  $("stop").disabled=true;
+ }
+};
+
+$("stop").onclick=()=>{
+ cancelled=true;
+ status("正在停止，请稍候……");
+};
+
+$("copy").onclick=async()=>{
+ const t=$("result").textContent;
+ try{
+  await navigator.clipboard.writeText(t);
+  status("报告复制成功");
+ }catch(e){
+  status("请长按报告文字复制");
+ }
+};
+</script>
+</body>
+</html>
