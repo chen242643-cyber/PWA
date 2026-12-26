@@ -106,8 +106,8 @@ select{
   等待选择模型文件……
  </div>
  <p class="note">
-  本工具不会把整个模型一次性载入内存。
-  使用小块文件读取和 GPU 回读验证。
+  本工具只读取必要的文件头和当前 Tensor 数据块，
+  不会一次性把整个模型复制到内存。
  </p>
 </section>
 
@@ -127,7 +127,7 @@ select{
 
 <section class="panel">
  <h2>③ GPU 批量设置</h2>
- <label class="note">每批读取大小</label>
+ <label class="note">每个数据块的最大读取大小</label>
  <select id="chunkSize">
   <option value="2">2 MB（低内存模式）</option>
   <option value="4">4 MB</option>
@@ -138,23 +138,17 @@ select{
  <button id="stop" class="secondary" disabled>停止测试</button>
  <button id="reset" class="secondary">重置结果</button>
  <div class="progress"><div id="progress"></div></div>
- <div id="progressText" class="status">
-  等待开始……
- </div>
+ <div id="progressText" class="status">等待开始……</div>
 </section>
 
 <section class="panel">
- <h2>④ 实时验证结果</h2>
- <div id="gpuStatus" class="status">
-  尚未开始 GPU 测试。
- </div>
+ <h2>④ 实时验证状态</h2>
+ <div id="gpuStatus" class="status">尚未开始 GPU 测试。</div>
 </section>
 
 <section class="panel">
  <h2>⑤ 模块统计</h2>
- <div id="moduleStats" class="status">
-  等待模型解析……
- </div>
+ <div id="moduleStats" class="status">等待模型解析……</div>
 </section>
 
 <section class="panel">
@@ -164,11 +158,8 @@ select{
   <table>
    <thead>
     <tr>
-     <th>Tensor</th>
-     <th>Shape</th>
-     <th>dtype</th>
-     <th>数据大小</th>
-     <th>状态</th>
+     <th>Tensor</th><th>Shape</th><th>dtype</th>
+     <th>数据大小</th><th>状态</th>
     </tr>
    </thead>
    <tbody id="results">
@@ -181,18 +172,17 @@ select{
 <section class="panel">
  <h2>⑦ 导出报告</h2>
  <button id="export" disabled>导出 GPU 验证报告 JSON</button>
- <div id="exportStatus" class="status">
-  完成测试后可以导出报告。
- </div>
+ <div id="exportStatus" class="status">完成测试后可以导出报告。</div>
 </section>
 
 <section class="panel">
  <h2>⑧ 测试说明</h2>
  <div class="note">
-  本工具执行的是原始模型权重数据的 GPU 上传与回读校验。
-  通过后可以确认对应数据块上传前后保持一致。
-  这不等于 UNet 算子已经使用这些权重完成计算，
-  也不代表 DreamLite 已经可以生成图像。
+  每个 Tensor 会按数据块读取，上传到 GPU Buffer，
+  再复制到可回读 Buffer，并逐字节比较。
+  每个数据块验证后释放 GPU Buffer。
+  通过表示该 Tensor 的原始数据上传与回读一致。
+  这还不代表完整 UNet 已经执行推理或能够生成图像。
  </div>
 </section>
 
@@ -201,181 +191,697 @@ select{
 <script>
 "use strict";
 
-const $=id=>document.getElementById(id);
+const $ = id => document.getElementById(id);
 
-let file=null;
-let tensors=[];
-let report=null;
-let device=null;
-let running=false;
-let stopRequested=false;
-let passed=0;
-let failed=0;
-let completed=0;
-
-const DATA_TYPES={
+const DATA_TYPES = {
  BF16:2,F16:2,F32:4,F64:8,
  I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1
 };
 
+let file = null;
+let tensors = [];
+let device = null;
+let running = false;
+let stopRequested = false;
+let passed = 0;
+let failed = 0;
+let completed = 0;
+let headerInfo = null;
+let lastError = "";
+
 function fmt(n){
  return Number(n).toLocaleString("en-US");
 }
+
 function formatBytes(n){
- if(n<1024)return n+" B";
- if(n<1024**2)return (n/1024).toFixed(2)+" KB";
- if(n<1024**3)return (n/1024**2).toFixed(2)+" MB";
+ if(n < 1024) return n+" B";
+ if(n < 1024**2) return (n/1024).toFixed(2)+" KB";
+ if(n < 1024**3) return (n/1024**2).toFixed(2)+" MB";
  return (n/1024**3).toFixed(2)+" GB";
 }
-function setStatus(id,msg,color){
- $(id).textContent=msg;
- if(color)$(id).style.color=color;
-}
+
 function classify(name){
- const n=name.toLowerCase();
+ const n = name.toLowerCase();
 
  if(n.startsWith("down_blocks.")){
-  if(n.includes(".attentions."))return "Encoder Attention";
-  if(n.includes(".resnets."))return "Encoder ResBlock";
-  if(n.includes(".downsamplers."))return "Downsample";
+  if(n.includes(".attentions.")) return "Encoder Attention";
+  if(n.includes(".resnets.")) return "Encoder ResBlock";
+  if(n.includes(".downsamplers.")) return "Downsample";
   return "Encoder";
  }
  if(n.startsWith("up_blocks.")){
-  if(n.includes(".attentions."))return "Decoder Attention";
-  if(n.includes(".resnets."))return "Decoder ResBlock";
-  if(n.includes(".upsamplers."))return "Upsample";
+  if(n.includes(".attentions.")) return "Decoder Attention";
+  if(n.includes(".resnets.")) return "Decoder ResBlock";
+  if(n.includes(".upsamplers.")) return "Upsample";
   return "Decoder";
  }
  if(n.startsWith("mid_block.")){
-  if(n.includes(".attentions."))return "Middle Attention";
-  if(n.includes(".resnets."))return "Middle ResBlock";
+  if(n.includes(".attentions.")) return "Middle Attention";
+  if(n.includes(".resnets.")) return "Middle ResBlock";
   return "Middle";
  }
- if(n.startsWith("time_embedding."))return "Time Embedding";
- if(n.startsWith("add_embedding."))return "Addition Embedding";
- if(n.startsWith("conv_in."))return "Input Conv";
- if(n.startsWith("conv_out."))return "Output Conv";
- if(n.startsWith("conv_norm_out."))return "Output Norm";
- if(n.startsWith("encoder_hid_proj."))return "Text Projection";
+ if(n.startsWith("time_embedding.")) return "Time Embedding";
+ if(n.startsWith("add_embedding.")) return "Addition Embedding";
+ if(n.startsWith("conv_in.")) return "Input Conv";
+ if(n.startsWith("conv_out.")) return "Output Conv";
+ if(n.startsWith("conv_norm_out.")) return "Output Norm";
+ if(n.startsWith("encoder_hid_proj.")) return "Text Projection";
  return "Other";
 }
 
 async function parseFile(f){
- const first=await f.slice(0,8).arrayBuffer();
- const length=Number(new DataView(first).getBigUint64(0,true));
+ const first = await f.slice(0,8).arrayBuffer();
+ const headerLength = Number(new DataView(first).getBigUint64(0,true));
 
- if(!Number.isSafeInteger(length)||length<2||length>64*1024*1024){
+ if(!Number.isSafeInteger(headerLength) ||
+    headerLength < 2 ||
+    headerLength > 64*1024*1024){
   throw new Error("Safetensors Header 长度异常");
  }
 
- const raw=await f.slice(8,8+length).arrayBuffer();
- const header=JSON.parse(new TextDecoder().decode(raw));
- const dataStart=8+length;
- const list=[];
- let params=0;
- let invalid=0;
+ const dataStart = 8 + headerLength;
+
+ if(dataStart > f.size){
+  throw new Error("Header 超出文件大小");
+ }
+
+ const raw = await f.slice(8,dataStart).arrayBuffer();
+ const header = JSON.parse(new TextDecoder().decode(raw));
+
+ const list = [];
+ let params = 0;
 
  for(const [name,item] of Object.entries(header)){
-  if(name==="__metadata__")continue;
+  if(name === "__metadata__") continue;
 
-  const shape=Array.isArray(item.shape)?item.shape.map(Number):[];
-  const dtype=String(item.dtype||"UNKNOWN");
-  const offsets=item.data_offsets;
-  const count=shape.reduce((a,b)=>a*b,1);
+  const shape = Array.isArray(item.shape)
+   ? item.shape.map(Number) : [];
 
-  let start=-1,end=-1,valid=true,error="";
+  const dtype = String(item.dtype || "UNKNOWN");
+  const offsets = item.data_offsets;
 
-  if(!Array.isArray(offsets)||offsets.length!==2){
-   valid=false;error="偏移格式错误";
-  }else{
-   start=Number(offsets[0]);
-   end=Number(offsets[1]);
-   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||
-      start<0||end<start||dataStart+end>f.size){
-    valid=false;error="数据区间非法";
+  let count = 1;
+  let shapeValid = true;
+
+  for(const d of shape){
+   if(!Number.isSafeInteger(d) || d < 0){
+    shapeValid = false;
+    break;
+   }
+   count *= d;
+   if(!Number.isSafeInteger(count)){
+    shapeValid = false;
+    break;
    }
   }
 
-  const unit=DATA_TYPES[dtype];
-  if(!unit){
-   valid=false;error="不支持的数据类型 "+dtype;
-  }else if(valid&&end-start!==count*unit){
-   valid=false;error="Shape 与字节数不一致";
+  const unit = DATA_TYPES[dtype];
+  let start = -1;
+  let end = -1;
+  let valid = true;
+  let error = "";
+
+  if(!shapeValid){
+   valid = false;
+   error = "Shape 非法";
   }
 
-  params+=count;
+  if(!Array.isArray(offsets) || offsets.length !== 2){
+   valid = false;
+   error = "偏移格式错误";
+  }else{
+   start = Number(offsets[0]);
+   end = Number(offsets[1]);
+
+   if(!Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 || end < start ||
+      dataStart + end > f.size){
+    valid = false;
+    error = "数据区间非法";
+   }
+  }
+
+  if(!unit){
+   valid = false;
+   error = "不支持的数据类型 "+dtype;
+  }else if(valid && end-start !== count*unit){
+   valid = false;
+   error = "Shape 与字节数不一致";
+  }
+
+  params += shapeValid ? count : 0;
 
   list.push({
    name,shape,dtype,params:count,
-   start,end,bytes:end-start,
+   start,end,bytes:valid?end-start:0,
    category:classify(name),
-   valid,error,
-   result:"等待"
+   valid,error,result:valid?"等待":"异常",
+   checkedChunks:0,failedChunks:0
   });
  }
 
- list.sort((a,b)=>a.start-b.start);
+ const sorted = list
+  .filter(t=>t.valid)
+  .slice()
+  .sort((a,b)=>a.start-b.start);
 
- let lastEnd=0;
- for(const t of list){
-  if(t.valid&&t.start<lastEnd){
-   t.valid=false;
-   t.error="数据区间重叠";
+ let lastEnd = 0;
+
+ for(const t of sorted){
+  if(t.start < lastEnd){
+   t.valid = false;
+   t.error = "数据区间重叠";
+   t.result = "异常";
+   t.bytes = 0;
+  }else{
+   lastEnd = t.end;
   }
-  if(t.valid)lastEnd=t.end;
  }
-
- invalid=list.filter(t=>!t.valid).length;
 
  return {
   tensors:list,
   params,
-  invalid,
-  valid:list.length-invalid,
+  invalid:list.filter(t=>!t.valid).length,
+  valid:list.filter(t=>t.valid).length,
   dataStart,
   headerBytes:dataStart
  };
 }
 
 function renderModules(){
- const map={};
+ const map = {};
+
  for(const t of tensors){
-  map[t.category]=(map[t.category]||0)+1;
+  map[t.category] = (map[t.category] || 0) + 1;
  }
- const box=$("moduleStats");
- box.innerHTML="";
+
+ const box = $("moduleStats");
+ box.innerHTML = "";
+
  Object.entries(map).sort((a,b)=>b[1]-a[1]).forEach(([name,count])=>{
-  const row=document.createElement("div");
-  row.className="row";
-  const a=document.createElement("strong");
-  a.textContent=name;
-  const b=document.createElement("span");
-  b.textContent=fmt(count)+" tensors";
-  b.className="green";
+  const row = document.createElement("div");
+  row.className = "row";
+
+  const a = document.createElement("strong");
+  a.textContent = name;
+
+  const b = document.createElement("span");
+  b.textContent = fmt(count)+" tensors";
+  b.className = "green";
+
   row.append(a,b);
   box.appendChild(row);
  });
 }
 
 function renderResults(){
- const q=$("search").value.trim().toLowerCase();
- const list=tensors.filter(t=>
-  (t.name+" "+t.category+" "+t.dtype+" "+t.result).toLowerCase().includes(q)
+ const q = $("search").value.trim().toLowerCase();
+
+ const list = tensors.filter(t=>
+  (t.name+" "+t.category+" "+t.dtype+" "+t.result)
+   .toLowerCase().includes(q)
  );
- const body=$("results");
- body.innerHTML="";
+
+ const body = $("results");
+ body.innerHTML = "";
 
  list.slice(0,300).forEach(t=>{
-  const tr=document.createElement("tr");
-  const values=[
+  const tr = document.createElement("tr");
+
+  const values = [
    t.name,
    "["+t.shape.join(",")+"]",
    t.dtype,
    formatBytes(t.bytes),
    t.result
   ];
+
   values.forEach((v,i)=>{
-   const td=document.createElement("td");
-   td.textContent=v;
+   const td = document.createElement("td");
+   td.textContent = v;
+
    if(i===4){
-    td.className=v==="通过"?"green":v==="失败"?"red":"
+    td.className =
+     v==="通过" ? "green" :
+     (v==="失败" || v==="异常") ? "red" : "";
+   }
+
+   tr.appendChild(td);
+  });
+
+  body.appendChild(tr);
+ });
+
+ if(!list.length){
+  body.innerHTML = '<tr><td colspan="5">没有匹配记录</td></tr>';
+ }
+}
+
+function updateStats(){
+ $("passed").textContent = fmt(passed);
+ $("failed").textContent = fmt(failed);
+
+ const validTotal = tensors.filter(t=>t.valid).length;
+ const pct = validTotal ? completed/validTotal*100 : 0;
+
+ $("progress").style.width = pct+"%";
+
+ $("progressText").textContent =
+  "完成："+fmt(completed)+" / "+fmt(validTotal)+
+  "\n成功："+fmt(passed)+
+  "\n失败："+fmt(failed)+
+  "\n进度："+pct.toFixed(2)+"%";
+
+ renderResults();
+}
+
+function releaseGPU(){
+ if(device){
+  try{device.destroy();}catch(e){}
+  device = null;
+ }
+}
+
+async function initGPU(){
+ if(!navigator.gpu){
+  throw new Error("当前浏览器没有提供 WebGPU。请使用支持 WebGPU 的 Safari。");
+ }
+
+ const adapter = await navigator.gpu.requestAdapter();
+
+ if(!adapter){
+  throw new Error("无法创建 WebGPU Adapter");
+ }
+
+ device = await adapter.requestDevice();
+
+ device.lost.then(info=>{
+  if(running){
+   lastError = "GPU 设备丢失："+(info.message || info.reason || "未知原因");
+   stopRequested = true;
+  }
+ });
+
+ return device;
+}
+
+function equalBytes(a,b,length){
+ const aa = new Uint8Array(a,0,length);
+ const bb = new Uint8Array(b,0,length);
+
+ for(let i=0;i<length;i++){
+  if(aa[i] !== bb[i]) return false;
+ }
+ return true;
+}
+
+async function verifyChunk(sourceBytes){
+ const realLength = sourceBytes.byteLength;
+
+ if(realLength === 0) return true;
+
+ // WebGPU writeBuffer 和 copyBufferToBuffer 需要 4 字节对齐
+ const paddedLength = Math.ceil(realLength/4)*4;
+
+ const uploadData = new Uint8Array(paddedLength);
+ uploadData.set(new Uint8Array(sourceBytes));
+
+ let uploadBuffer = null;
+ let readBuffer = null;
+
+ try{
+  uploadBuffer = device.createBuffer({
+   size:paddedLength,
+   usage:GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST
+  });
+
+  readBuffer = device.createBuffer({
+   size:paddedLength,
+   usage:GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+  });
+
+  device.queue.writeBuffer(uploadBuffer,0,uploadData);
+
+  const encoder = device.createCommandEncoder();
+
+  encoder.copyBufferToBuffer(
+   uploadBuffer,0,
+   readBuffer,0,
+   paddedLength
+  );
+
+  device.queue.submit([encoder.finish()]);
+
+  await readBuffer.mapAsync(GPUMapMode.READ);
+
+  const mapped = readBuffer.getMappedRange();
+  const result = mapped.slice(0,paddedLength);
+
+  const ok = equalBytes(uploadData.buffer,result,realLength);
+
+  readBuffer.unmap();
+
+  return ok;
+
+ }finally{
+  if(uploadBuffer){
+   try{uploadBuffer.destroy();}catch(e){}
+  }
+  if(readBuffer){
+   try{readBuffer.destroy();}catch(e){}
+  }
+ }
+}
+
+async function verifyTensor(t,chunkBytes){
+ const absoluteStart = headerInfo.dataStart + t.start;
+ let offset = 0;
+ let chunkNumber = 0;
+
+ while(offset < t.bytes){
+  if(stopRequested) return "停止";
+
+  let length = Math.min(chunkBytes,t.bytes-offset);
+
+  // 非最后一个块使用 4 字节倍数长度
+  if(offset+length < t.bytes){
+   length = Math.floor(length/4)*4;
+  }
+
+  if(length <= 0){
+   length = t.bytes-offset;
+  }
+
+  const blob = file.slice(
+   absoluteStart+offset,
+   absoluteStart+offset+length
+  );
+
+  const bytes = await blob.arrayBuffer();
+
+  if(stopRequested) return "停止";
+
+  const ok = await verifyChunk(bytes);
+
+  chunkNumber++;
+  t.checkedChunks++;
+
+  if(!ok){
+   t.failedChunks++;
+   return "失败";
+  }
+
+  offset += length;
+
+  setStatus(
+   "gpuStatus",
+   "当前 Tensor："+t.name+
+   "\n数据类型："+t.dtype+
+   "\n当前块："+chunkNumber+
+   "\n已验证："+formatBytes(offset)+" / "+formatBytes(t.bytes)+
+   "\n当前块：GPU 上传及回读一致",
+   "#62e6a7"
+  );
+
+  // 让浏览器有机会更新界面
+  await new Promise(resolve=>setTimeout(resolve,0));
+ }
+
+ return "通过";
+}
+
+async function runBatch(){
+ if(!file || !tensors.length || running) return;
+
+ running = true;
+ stopRequested = false;
+ lastError = "";
+
+ $("start").disabled = true;
+ $("stop").disabled = false;
+ $("reset").disabled = true;
+ $("export").disabled = true;
+
+ passed = 0;
+ failed = 0;
+ completed = 0;
+
+ for(const t of tensors){
+  t.checkedChunks = 0;
+  t.failedChunks = 0;
+  if(t.valid) t.result = "等待";
+ }
+
+ updateStats();
+
+ try{
+  setStatus("gpuStatus","正在初始化 WebGPU……");
+  await initGPU();
+
+  const chunkMB = Number($("chunkSize").value);
+  const chunkBytes = chunkMB*1024*1024;
+
+  setStatus(
+   "gpuStatus",
+   "GPU 设备创建成功\n分块大小："+chunkMB+" MB\n开始批量验证……",
+   "#62e6a7"
+  );
+
+  for(const t of tensors){
+   if(stopRequested) break;
+
+   if(!t.valid){
+    t.result = "异常";
+    continue;
+   }
+
+   setStatus(
+    "gpuStatus",
+    "正在验证："+t.name+
+    "\nShape：["+t.shape.join(",")+"]"+
+    "\n数据类型："+t.dtype+
+    "\n数据大小："+formatBytes(t.bytes),
+    "#a78bfa"
+   );
+
+   try{
+    const result = await verifyTensor(t,chunkBytes);
+
+    if(result === "停止"){
+     t.result = "已停止";
+     break;
+    }
+
+    t.result = result;
+
+    if(result === "通过"){
+     passed++;
+    }else{
+     failed++;
+    }
+
+   }catch(err){
+    t.result = "失败";
+    t.error = String(err.message || err);
+    failed++;
+   }
+
+   completed++;
+   updateStats();
+
+   await new Promise(resolve=>setTimeout(resolve,0));
+  }
+
+  if(stopRequested){
+   setStatus(
+    "gpuStatus",
+    "测试已停止。\n已完成："+completed+
+    "\nGPU 成功："+passed+
+    "\nGPU 失败："+failed+
+    (lastError?"\n原因："+lastError:""),
+    "#ff83bd"
+   );
+  }else{
+   setStatus(
+    "gpuStatus",
+    "🎉 批量验证完成！"+
+    "\nTensor 总数："+tensors.length+
+    "\n有效 Tensor："+tensors.filter(t=>t.valid).length+
+    "\nGPU 成功："+passed+
+    "\nGPU 失败："+failed+
+    "\nGPU 设备已完成本轮验证。",
+    failed===0?"#62e6a7":"#ff7185"
+   );
+  }
+
+ }catch(err){
+  lastError = String(err.message || err);
+  setStatus("gpuStatus","测试发生错误：\n"+lastError,"#ff7185");
+
+ }finally{
+  releaseGPU();
+
+  running = false;
+  $("start").disabled = false;
+  $("stop").disabled = true;
+  $("reset").disabled = false;
+  $("export").disabled = false;
+
+  updateStats();
+ }
+}
+
+$("modelFile").addEventListener("change",async e=>{
+ const f = e.target.files[0];
+ if(!f) return;
+
+ file = f;
+ tensors = [];
+ headerInfo = null;
+ passed = 0;
+ failed = 0;
+ completed = 0;
+
+ $("start").disabled = true;
+ $("export").disabled = true;
+
+ setStatus("fileStatus","正在读取 Safetensors 文件头……");
+
+ try{
+  const result = await parseFile(f);
+
+  tensors = result.tensors;
+  headerInfo = result;
+
+  $("total").textContent = fmt(tensors.length);
+  $("params").textContent = fmt(result.params);
+  $("size").textContent = formatBytes(f.size);
+
+  const types = [...new Set(tensors.map(t=>t.dtype))];
+  $("dtype").textContent = types.join(", ");
+
+  $("valid").textContent = fmt(result.valid);
+  $("invalid").textContent = fmt(result.invalid);
+
+  setStatus(
+   "fileStatus",
+   "模型文件解析成功！"+
+   "\n文件："+f.name+
+   "\n文件大小："+formatBytes(f.size)+
+   "\nHeader："+formatBytes(result.headerBytes)+
+   "\nTensor 数量："+fmt(tensors.length)+
+   "\n有效 Tensor："+fmt(result.valid)+
+   "\n异常 Tensor："+fmt(result.invalid),
+   "#62e6a7"
+  );
+
+  renderModules();
+  renderResults();
+
+  $("start").disabled = result.valid===0;
+  $("export").disabled = false;
+
+  setStatus("gpuStatus","模型已解析，等待开始 GPU 批量验证。");
+
+ }catch(err){
+  setStatus("fileStatus","解析失败："+String(err.message || err),"#ff7185");
+  $("total").textContent = "--";
+ }
+});
+
+$("start").addEventListener("click",runBatch);
+
+$("stop").addEventListener("click",()=>{
+ if(running){
+  stopRequested = true;
+  setStatus("gpuStatus","正在停止……等待当前 GPU 数据块完成。");
+ }
+});
+
+$("reset").addEventListener("click",()=>{
+ if(running) return;
+
+ passed = 0;
+ failed = 0;
+ completed = 0;
+
+ for(const t of tensors){
+  t.result = t.valid?"等待":"异常";
+  t.checkedChunks = 0;
+  t.failedChunks = 0;
+ }
+
+ $("progress").style.width = "0%";
+ $("progressText").textContent = "结果已重置，等待重新测试。";
+ $("gpuStatus").textContent = "测试结果已重置。";
+
+ updateStats();
+});
+
+$("search").addEventListener("input",renderResults);
+
+$("export").addEventListener("click",()=>{
+ if(!tensors.length) return;
+
+ const report = {
+  tool:"DreamLite WebGPU Batch Weight Loader V3",
+  createdAt:new Date().toISOString(),
+  fileName:file?file.name:null,
+  fileSize:file?file.size:null,
+  headerBytes:headerInfo?headerInfo.headerBytes:null,
+  tensorCount:tensors.length,
+  parameterCount:headerInfo?headerInfo.params:null,
+  validCount:tensors.filter(t=>t.valid).length,
+  invalidCount:tensors.filter(t=>!t.valid).length,
+  gpuPassed:passed,
+  gpuFailed:failed,
+  completed,
+  stopped:stopRequested,
+  verification:
+   "GPU Buffer upload and readback byte comparison",
+  tensors:tensors.map(t=>({
+   name:t.name,
+   shape:t.shape,
+   dtype:t.dtype,
+   params:t.params,
+   dataBytes:t.bytes,
+   category:t.category,
+   valid:t.valid,
+   parseError:t.error||null,
+   result:t.result,
+   checkedChunks:t.checkedChunks,
+   failedChunks:t.failedChunks
+  }))
+ };
+
+ const blob = new Blob(
+  [JSON.stringify(report,null,2)],
+  {type:"application/json"}
+ );
+
+ const url = URL.createObjectURL(blob);
+ const a = document.createElement("a");
+
+ a.href = url;
+ a.download = "dreamlite-unet-gpu-batch-report-v3.json";
+ a.click();
+
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+
+ setStatus(
+  "exportStatus",
+  "报告已生成。\nTensor："+tensors.length+
+  "\nGPU 成功："+passed+
+  "\nGPU 失败："+failed,
+  "#62e6a7"
+ );
+});
+
+window.addEventListener("beforeunload",()=>{
+ if(running) stopRequested = true;
+ releaseGPU();
+});
+</script>
+</body>
+</html>
