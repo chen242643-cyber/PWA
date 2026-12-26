@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WGSL Batch Normalization Test</title>
+<style>
+body{background:#101018;color:#eee;font-family:Arial,sans-serif;padding:20px}
+button{background:#a78bfa;color:white;border:0;padding:14px 22px;border-radius:10px;font-size:16px}
+pre{white-space:pre-wrap;background:#20202c;padding:15px;border-radius:10px;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>Batch Normalization GPU 测试</h2>
+<p>测试 WebGPU 批归一化、均值、方差、Scale 和 Bias。</p>
+
+<button id="start">开始检测</button>
+<pre id="log">等待检测……</pre>
+
+<script>
+const logBox=document.getElementById("log");
+function log(s){logBox.textContent+=s+"\n";}
+
+document.getElementById("start").onclick=async()=>{
+ logBox.textContent="开始检测……\n";
+
+ let device;
+ let buffers=[];
+
+ try{
+  if(!navigator.gpu)throw new Error("浏览器不支持 WebGPU");
+
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter)throw new Error("无法获取 GPU");
+
+  device=await adapter.requestDevice();
+  log("✅ GPU 设备创建成功");
+
+  const B=2;
+  const C=3;
+  const H=2;
+  const W=2;
+  const EPSILON=0.00001;
+
+  const N=B*C*H*W;
+
+  const input=new Float32Array(N);
+  const mean=new Float32Array(C);
+  const variance=new Float32Array(C);
+  const scale=new Float32Array(C);
+  const bias=new Float32Array(C);
+
+  for(let i=0;i<N;i++){
+    input[i]=(i-5)*0.17;
+  }
+
+  for(let c=0;c<C;c++){
+    mean[c]=(c-1)*0.1;
+    variance[c]=0.5+c*0.2;
+    scale[c]=1+c*0.15;
+    bias[c]=(c-1)*0.05;
+  }
+
+  const shader=`
+  const B:u32=2u;
+  const C:u32=3u;
+  const H:u32=2u;
+  const W:u32=2u;
+  const EPSILON:f32=0.00001;
+
+  @group(0) @binding(0)
+  var<storage,read> src:array<f32>;
+
+  @group(0) @binding(1)
+  var<storage,read> mean:array<f32>;
+
+  @group(0) @binding(2)
+  var<storage,read> variance:array<f32>;
+
+  @group(0) @binding(3)
+  var<storage,read> scale:array<f32>;
+
+  @group(0) @binding(4)
+  var<storage,read> bias:array<f32>;
+
+  @group(0) @binding(5)
+  var<storage,read_write> dst:array<f32>;
+
+  @compute @workgroup_size(64)
+  fn main(@builtin(global_invocation_id) id:vec3<u32>){
+    let idx=id.x;
+
+    if(idx>=B*C*H*W){
+      return;
+    }
+
+    let channel=(idx/(H*W))%C;
+
+    let normalized=
+      (src[idx]-mean[channel])/
+      sqrt(variance[channel]+EPSILON);
+
+    dst[idx]=normalized*scale[channel]+bias[channel];
+  }
+  `;
+
+  const module=device.createShaderModule({code:shader});
+
+  const info=await module.getCompilationInfo();
+  const errors=info.messages.filter(m=>m.type==="error");
+
+  if(errors.length){
+    throw new Error(errors.map(e=>e.message).join("\n"));
+  }
+
+  log("✅ WGSL BatchNorm 着色器编译通过");
+
+  const pipeline=device.createComputePipeline({
+    layout:"auto",
+    compute:{
+      module,
+      entryPoint:"main"
+    }
+  });
+
+  log("✅ GPU 计算管线创建成功");
+
+  function createStorage(data,extraUsage=0){
+    const buffer=device.createBuffer({
+      size:data.byteLength,
+      usage:GPUBufferUsage.STORAGE|
+            GPUBufferUsage.COPY_DST|
+            extraUsage
+    });
+
+    device.queue.writeBuffer(buffer,0,data);
+    buffers.push(buffer);
+    return buffer;
+  }
+
+  const src=createStorage(input);
+  const meanBuffer=createStorage(mean);
+  const varianceBuffer=createStorage(variance);
+  const scaleBuffer=createStorage(scale);
+  const biasBuffer=createStorage(bias);
+
+  const dst=device.createBuffer({
+    size:N*4,
+    usage:GPUBufferUsage.STORAGE|
+          GPUBufferUsage.COPY_SRC
+  });
+
+  const read=device.createBuffer({
+    size:N*4,
+    usage:GPUBufferUsage.COPY_DST|
+          GPUBufferUsage.MAP_READ
+  });
+
+  buffers.push(dst,read);
+
+  const bind=device.createBindGroup({
+    layout:pipeline.getBindGroupLayout(0),
+    entries:[
+      {binding:0,resource:{buffer:src}},
+      {binding:1,resource:{buffer:meanBuffer}},
+      {binding:2,resource:{buffer:varianceBuffer}},
+      {binding:3,resource:{buffer:scaleBuffer}},
+      {binding:4,resource:{buffer:biasBuffer}},
+      {binding:5,resource:{buffer:dst}}
+    ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bind);
+  pass.dispatchWorkgroups(Math.ceil(N/64));
+  pass.end();
+
+  encoder.copyBufferToBuffer(dst,0,read,0,N*4);
+
+  device.queue.submit([encoder.finish()]);
+
+  await read.mapAsync(GPUMapMode.READ);
+
+  const gpu=new Float32Array(
+    read.getMappedRange().slice(0)
+  );
+
+  read.unmap();
+
+  log("✅ GPU Batch Normalization 计算完成");
+
+  // CPU 参考计算
+  const cpu=new Float32Array(N);
+
+  for(let b=0;b<B;b++){
+    for(let c=0;c<C;c++){
+      for(let h=0;h<H;h++){
+        for(let w=0;w<W;w++){
+
+          const idx=((b*C+c)*H+h)*W+w;
+
+          const normalized=
+            (input[idx]-mean[c])/
+            Math.sqrt(variance[c]+EPSILON);
+
+          cpu[idx]=normalized*scale[c]+bias[c];
+        }
+      }
+    }
+  }
+
+  log("GPU 与 CPU 结果对比完成");
+
+  let maxError=0;
+
+  for(let i=0;i<N;i++){
+    const error=Math.abs(gpu[i]-cpu[i]);
+
+    if(!Number.isFinite(error)){
+      throw new Error("输出包含无效数值");
+    }
+
+    maxError=Math.max(maxError,error);
+  }
+
+  log("Batch Size："+B);
+  log("Channels："+C);
+  log("空间尺寸："+H+" × "+W);
+  log("最大误差："+maxError.toFixed(8));
+
+  if(maxError<0.0001){
+    log("🎉 Batch Normalization 算子测试通过！");
+  }else{
+    log("❌ 结果误差过大，测试失败");
+  }
+
+ }catch(e){
+  log("❌ 测试失败："+e.message);
+ }finally{
+  for(const b of buffers){
+    b.destroy();
+  }
+
+  if(device){
+    device.destroy();
+  }
+ }
+};
+</script>
+
+</body>
+</html>
