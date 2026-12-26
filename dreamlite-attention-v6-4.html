@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.4 GPU Attention</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px 3px;font-weight:bold}
+input{display:block;margin:12px 0;max-width:100%}
+pre,textarea{width:100%;background:#10111b;color:#eee;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+textarea{height:210px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.4 · 真实权重 GPU Attention</h2>
+<p class="small">
+读取真实Safetensors中的Q/K/V投影权重，
+使用GPU执行投影和Scaled Dot-Product Attention，
+并与CPU参考结果比较。
+本测试不是完整Attention模块或UNet推理。
+</p>
+
+<div class="card">
+<h3>① 选择三个文件</h3>
+<p>V6.0 JSON网络层绑定清单</p>
+<input id="manifest" type="file" accept=".json">
+<p>原始 UNet config.json</p>
+<input id="config" type="file" accept=".json">
+<p>真实 UNet Safetensors</p>
+<input id="weights" type="file" accept=".safetensors">
+<button id="run">开始真实 GPU Attention</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="card">
+<h3>② 计算结果</h3>
+<pre id="stats">等待测试</pre>
+</div>
+
+<div class="card">
+<h3>③ 测试报告</h3>
+<textarea id="report" readonly></textarea>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+
+function bf16(v){
+ const b=new ArrayBuffer(4);
+ const d=new DataView(b);
+ d.setUint32(0,v<<16,true);
+ return d.getFloat32(0,true);
+}
+
+function inputData(seq,n){
+ const a=new Float32Array(seq*n);
+ for(let i=0;i<a.length;i++)
+  a[i]=Math.sin(i*.071)*.2;
+ return a;
+}
+
+function cpuAttention(x,qw,kw,vw,p){
+ const {seq,n,d}=p;
+ const Q=new Float32Array(seq*d);
+ const K=new Float32Array(seq*d);
+ const V=new Float32Array(seq*d);
+
+ for(let s=0;s<seq;s++){
+  for(let o=0;o<d;o++){
+   let a=0,b=0,c=0;
+   for(let i=0;i<n;i++){
+    const z=x[s*n+i];
+    a+=z*qw[o*n+i];
+    b+=z*kw[o*n+i];
+    c+=z*vw[o*n+i];
+   }
+   Q[s*d+o]=a;
+   K[s*d+o]=b;
+   V[s*d+o]=c;
+  }
+ }
+
+ const out=new Float32Array(seq*d);
+ const scale=1/Math.sqrt(d);
+
+ for(let s=0;s<seq;s++){
+  const scores=new Float32Array(seq);
+  let mx=-Infinity;
+
+  for(let j=0;j<seq;j++){
+   let z=0;
+   for(let k=0;k<d;k++)
+    z+=Q[s*d+k]*K[j*d+k];
+
+   scores[j]=z*scale;
+   mx=Math.max(mx,scores[j]);
+  }
+
+  let den=0;
+  for(let j=0;j<seq;j++){
+   scores[j]=Math.exp(scores[j]-mx);
+   den+=scores[j];
+  }
+
+  for(let o=0;o<d;o++){
+   let z=0;
+   for(let j=0;j<seq;j++)
+    z+=(scores[j]/den)*V[j*d+o];
+   out[s*d+o]=z;
+  }
+ }
+ return out;
+}
+
+async function gpuAttention(x,qw,kw,vw,p){
+ if(!navigator.gpu)
+  throw Error("当前浏览器没有提供WebGPU");
+
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("无法创建GPU Adapter");
+
+ const device=await adapter.requestDevice();
+
+ const shader=`
+struct P{
+ n:u32,
+ d:u32,
+ seq:u32,
+ pad:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> X:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> WQ:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> WK:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read> WV:array<f32>;
+
+@group(0) @binding(4)
+var<storage,read_write> Y:array<f32>;
+
+@group(0) @binding(5)
+var<uniform> p:P;
+
+fn qproj(s:u32,o:u32)->f32{
+ var z=0.0;
+ for(var i=0u;i<p.n;i++){
+  z+=X[s*p.n+i]*WQ[o*p.n+i];
+ }
+ return z;
+}
+
+fn kproj(s:u32,o:u32)->f32{
+ var z=0.0;
+ for(var i=0u;i<p.n;i++){
+  z+=X[s*p.n+i]*WK[o*p.n+i];
+ }
+ return z;
+}
+
+fn vproj(s:u32,o:u32)->f32{
+ var z=0.0;
+ for(var i=0u;i<p.n;i++){
+  z+=X[s*p.n+i]*WV[o*p.n+i];
+ }
+ return z;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let idx=gid.x;
+ let total=p.seq*p.d;
+ if(idx>=total){return;}
+
+ let s=idx/p.d;
+ let o=idx%p.d;
+ let scale=inverseSqrt(f32(p.d));
+
+ var scores:array<f32,8>;
+ var mx=-3.402823e+38;
+
+ for(var j=0u;j<p.seq;j++){
+  var dot=0.0;
+
+  for(var k=0u;k<p.d;k++){
+   dot+=qproj(s,k)*kproj(j,k);
+  }
+
+  let score=dot*scale;
+  scores[j]=score;
+  mx=max(mx,score);
+ }
+
+ var denom=0.0;
+
+ for(var j=0u;j<p.seq;j++){
+  scores[j]=exp(scores[j]-mx);
+  denom+=scores[j];
+ }
+
+ var value=0.0;
+
+ for(var j=0u;j<p.seq;j++){
+  value+=(scores[j]/denom)*vproj(j,o);
+ }
+
+ Y[idx]=value;
+}
+`;
+
+ try{
+  const module=device.createShaderModule({code:shader});
+  const info=await module.getCompilationInfo();
+  const errors=info.messages.filter(m=>m.type==="error");
+
+  if(errors.length)
+   throw Error("WGSL编译失败："+errors.map(m=>m.message).join("; "));
+
+  const pipeline=device.createComputePipeline({
+   layout:"auto",
+   compute:{module,entryPoint:"main"}
+  });
+
+  function make(data,usage){
+   const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+   const b=device.createBuffer({
+    size,usage,mappedAtCreation:true
+   });
+   new Uint8Array(b.getMappedRange()).set(
+    new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
+   );
+   b.unmap();
+   return b;
+  }
+
+  const xb=make(x,GPUBufferUsage.STORAGE);
+  const qb=make(qw,GPUBufferUsage.STORAGE);
+  const kb=make(kw,GPUBufferUsage.STORAGE);
+  const vb=make(vw,GPUBufferUsage.STORAGE);
+
+  const outBytes=p.seq*p.d*4;
+
+  const ob=device.createBuffer({
+   size:outBytes,
+   usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+  });
+
+  const rb=device.createBuffer({
+   size:outBytes,
+   usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+  });
+
+  const pp=new Uint32Array([p.n,p.d,p.seq,0]);
+
+  const pb=device.createBuffer({
+   size:16,
+   usage:GPUBufferUsage.UNIFORM,
+   mappedAtCreation:true
+  });
+
+  new Uint32Array(pb.getMappedRange()).set(pp);
+  pb.unmap();
+
+  const bind=device.createBindGroup({
+   layout:pipeline.getBindGroupLayout(0),
+   entries:[
+    {binding:0,resource:{buffer:xb}},
+    {binding:1,resource:{buffer:qb}},
+    {binding:2,resource:{buffer:kb}},
+    {binding:3,resource:{buffer:vb}},
+    {binding:4,resource:{buffer:ob}},
+    {binding:5,resource:{buffer:pb}}
+   ]
+  });
+
+  const enc=device.createCommandEncoder();
+  const pass=enc.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bind);
+  pass.dispatchWorkgroups(Math.ceil(p.seq*p.d/64));
+  pass.end();
+
+  enc.copyBufferToBuffer(ob,0,rb,0,outBytes);
+  device.queue.submit([enc.finish()]);
+
+  await rb.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(
+   rb.getMappedRange().slice(0)
+  );
+
+  rb.unmap();
+
+  [xb,qb,kb,vb,ob,rb,pb].forEach(b=>b.destroy());
+
+  return result;
+
+ }finally{
+  device.destroy();
+ }
+}
+
+function groupKey(name){
+ let n=name.replace(/\.(weight|bias)$/i,"");
+ return n
+  .replace(/\.(to_q|q_proj|query)$/i,".__QKV__")
+  .replace(/\.(to_k|k_proj|key)$/i,".__QKV__")
+  .replace(/\.(to_v|v_proj|value)$/i,".__QKV__");
+}
+
+async function loadMatrix(file,header,dataStart,item,d,n){
+ const info=header[item.name];
+
+ if(!info||info.dtype!=="BF16"||info.shape.length!==2)
+  throw Error("Q/K/V Tensor不是二维BF16："+item.name);
+
+ const [rows,cols]=info.shape;
+
+ if(rows<d||cols<n)
+  throw Error("Q/K/V矩阵维度不足："+item.name);
+
+ const [a,b]=info.data_offsets;
+
+ if(b-a!==rows*cols*2||dataStart+b>file.size)
+  throw Error("Q/K/V Tensor字节长度异常："+item.name);
+
+ const raw=await file.slice(
+  dataStart+a,
+  dataStart+a+((d-1)*cols+n)*2
+ ).arrayBuffer();
+
+ const view=new DataView(raw);
+ const out=new Float32Array(d*n);
+
+ for(let r=0;r<d;r++){
+  for(let c=0;c<n;c++){
+   out[r*n+c]=bf16(
+    view.getUint16((r*cols+c)*2,true)
+   );
+  }
+ }
+
+ return {data:out,shape:info.shape};
+}
+
+$("run").onclick=async()=>{
+ const mf=$("manifest").files[0];
+ const cf=$("config").files[0];
+ const wf=$("weights").files[0];
+
+ if(!mf||!cf||!wf){
+  $("status").textContent="请先选择三个文件";
+  return;
+ }
+
+ $("run").disabled=true;
+
+ try{
+  $("status").textContent="读取绑定清单和Safetensors Header……";
+
+  const m=JSON.parse(await mf.text());
+  const c=JSON.parse(await cf.text());
+
+  if(m.format!=="DreamLite-UNet-Layer-Binding"||
+     m.version!=="6.0")
+   throw Error("请选择V6.0网络层绑定清单");
+
+  if(c._class_name!=="DreamLiteUNetModel")
+   throw Error("UNet配置类型不匹配");
+
+  if(m.source.weights_size!==wf.size)
+   throw Error("权重文件大小与绑定清单不一致");
+
+  const first=await wf.slice(0,8).arrayBuffer();
+
+  const hlen=Number(
+   new DataView(first).getBigUint64(0,true)
+  );
+
+  if(!Number.isSafeInteger(hlen)||hlen<=0||hlen>wf.size-8)
+   throw Error("Safetensors Header长度异常");
+
+  const header=JSON.parse(
+   new TextDecoder().decode(
+    await wf.slice(8,8+hlen).arrayBuffer()
+   )
+  );
+
+  const dataStart=8+hlen;
+
+  const roles={
+   ATTENTION_QUERY:[],
+   ATTENTION_KEY:[],
+   ATTENTION_VALUE:[]
+  };
+
+  for(const t of m.tensors||[]){
+   if(roles[t.role])roles[t.role].push(t);
+  }
+
+  const groups={};
+
+  for(const role of Object.keys(roles)){
+   for(const t of roles[role]){
+    const key=groupKey(t.name);
+
+    if(!groups[key])groups[key]={};
+
+    groups[key][role]=t;
+   }
+  }
+
+  let chosen=null;
+
+  for(const [key,g] of Object.entries(groups)){
+   if(g.ATTENTION_QUERY&&
+      g.ATTENTION_KEY&&
+      g.ATTENTION_VALUE){
+    chosen={key,...g};
+    break;
+   }
+  }
+
+  if(!chosen)
+   throw Error("没有找到同组Q/K/V权重");
+
+  for(const role of [
+   "ATTENTION_QUERY",
+   "ATTENTION_KEY",
+   "ATTENTION_VALUE"
+  ]){
+   const t=chosen[role];
+   const actual=header[t.name];
+
+   if(!actual)
+    throw Error("Safetensors缺少："+t.name);
+
+   if(JSON.stringify(actual.shape)!==JSON.stringify(t.shape))
+    throw Error("Shape不匹配："+t.name);
+  }
+
+  const qi=header[chosen.ATTENTION_QUERY.name].shape;
+  const ki=header[chosen.ATTENTION_KEY.name].shape;
+  const vi=header[chosen.ATTENTION_VALUE.name].shape;
+
+  if(qi.length!==2||ki.length!==2||vi.length!==2)
+   throw Error("Q/K/V必须为二维投影权重");
+
+  const n=Math.min(16,qi[1],ki[1],vi[1]);
+  const d=Math.min(8,qi[0],ki[0],vi[0]);
+  const seq=4;
+
+  if(n<1||d<1)
+   throw Error("Q/K/V维度无效");
+
+  $("status").textContent="读取真实Q/K/V BF16权重……";
+
+  const q=await loadMatrix(
+   wf,header,dataStart,chosen.ATTENTION_QUERY,d,n
+  );
+
+  const k=await loadMatrix(
+   wf,header,dataStart,chosen.ATTENTION_KEY,d,n
+  );
+
+  const v=await loadMatrix(
+   wf,header,dataStart,chosen.ATTENTION_VALUE,d,n
+  );
+
+  const x=inputData(seq,n);
+  const p={seq,n,d};
+
+  $("status").textContent="CPU参考Attention计算……";
+  const cpu=cpuAttention(x,q.data,k.data,v.data,p);
+
+  $("status").textContent="WebGPU Q/K/V投影与Attention计算……";
+  const gpu=await gpuAttention(x,q.data,k.data,v.data,p);
+
+  let maxError=0;
+  let failed=0;
+
+  for(let i=0;i<cpu.length;i++){
+   const e=Math.abs(cpu[i]-gpu[i]);
+   maxError=Math.max(maxError,e);
+   if(e>0.01)failed++;
+  }
+
+  const passed=failed===0;
+
+  const report=[
+   "DreamLite V6.4 真实权重 GPU Attention 报告",
+   "",
+   "结果："+(passed?"GPU Attention计算通过":"GPU与CPU结果不一致"),
+   "Q Tensor："+chosen.ATTENTION_QUERY.name,
+   "K Tensor："+chosen.ATTENTION_KEY.name,
+   "V Tensor："+chosen.ATTENTION_VALUE.name,
+   "Q原始Shape："+JSON.stringify(q.shape),
+   "K原始Shape："+JSON.stringify(k.shape),
+   "V原始Shape："+JSON.stringify(v.shape),
+   "数据类型：BF16",
+   "",
+   "使用投影维度："+d,
+   "输入特征维度："+n,
+   "序列长度："+seq,
+   "输出元素："+cpu.length,
+   "最大误差："+maxError.toExponential(6),
+   "误差超限："+failed,
+   "",
+   "BF16权重转换：通过",
+   "GPU投影与Attention计算："+(passed?"通过":"未通过"),
+   "",
+   "注意：只使用真实Q/K/V权重的局部子矩阵。",
+   "输入为合成测试数据，不是UNet真实隐藏状态。",
+   "本测试不验证完整多头/GQA布局、Attention输出投影或完整UNet推理。"
+  ].join("\n");
+
+  $("stats").textContent=report;
+  $("report").value=report;
+
+  $("status").textContent=passed?
+   "V6.4真实权重GPU Attention测试通过！":
+   "计算完成，请检查误差报告。";
+
+ }catch(e){
+  $("status").textContent="失败："+e.message;
+  $("stats").textContent=e.stack||e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();
+ t.select();
+
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告文字复制";
+ }
+};
+</script>
+</body>
+</html>
