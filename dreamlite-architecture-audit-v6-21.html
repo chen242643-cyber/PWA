@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.21 真实架构审计</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font:15px Arial}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#211e2d;padding:16px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;color:white;border:0;padding:13px 18px;border-radius:8px;font-weight:bold;margin:8px 4px 8px 0}
+input{display:block;margin:14px 0;max-width:100%}
+textarea{width:100%;height:520px;background:#171521;color:#eee;border:1px solid #555;padding:12px;font-size:12px;line-height:1.5}
+.note{color:#c8b9e9;font-size:13px;line-height:1.7}
+#status{color:#ff83bd;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.21 · 真实架构审计</h2>
+
+<div class="box">
+<p>① 导入 UNet config.json</p>
+<input id="config" type="file" accept=".json,application/json">
+
+<p>② 导入 diffusion_pytorch_model.safetensors</p>
+<input id="weights" type="file" accept=".safetensors">
+
+<button id="run">开始真实架构审计</button>
+<button id="copy">复制报告</button>
+
+<p id="status">等待导入文件</p>
+
+<div class="note">
+扫描真实 Safetensors Header。<br>
+检查全部 Tensor 名称、Shape、数据类型和偏移。<br>
+统计 Down / Up / Mid Block 及 Transformer 模块。<br>
+不上传模型，不需要 API。
+</div>
+</div>
+
+<div class="box">
+<h3>V6.21 审计报告</h3>
+<textarea id="report" readonly>等待检查</textarea>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function formatBytes(n){
+ if(n>=1073741824)return (n/1073741824).toFixed(2)+" GiB";
+ if(n>=1048576)return (n/1048576).toFixed(2)+" MiB";
+ if(n>=1024)return (n/1024).toFixed(2)+" KiB";
+ return n+" bytes";
+}
+
+function add(map,key,value=1){
+ map.set(key,(map.get(key)||0)+value);
+}
+
+function sectionName(name){
+ const m=name.match(
+  /^(down_blocks\.\d+|up_blocks\.\d+|mid_block)(?:\.|$)/
+ );
+ return m?m[1]:"OTHER";
+}
+
+function transformerName(name){
+ const m=name.match(
+  /^((?:down_blocks|up_blocks)\.\d+\.attentions\.\d+\.transformer_blocks\.\d+|mid_block\..*?transformer_blocks\.\d+)/
+ );
+ if(m)return m[1];
+
+ const a=name.match(
+  /^((?:down_blocks|up_blocks)\.\d+\.attentions\.\d+|mid_block\..*?attentions\.\d+)/
+ );
+ return a?a[1]:null;
+}
+
+function isWeight(name){
+ return name.endsWith(".weight");
+}
+
+function isBias(name){
+ return name.endsWith(".bias");
+}
+
+function pairBase(name){
+ return name.replace(/\.(weight|bias)$/,"");
+}
+
+function classify(name){
+ if(/to_q\.weight$/.test(name))return "ATTN_Q";
+ if(/to_k\.weight$/.test(name))return "ATTN_K";
+ if(/to_v\.weight$/.test(name))return "ATTN_V";
+ if(/to_out\.\d+\.weight$/.test(name))return "ATTN_OUT";
+ if(/norm_q\.weight$/.test(name))return "Q_NORM";
+ if(/norm_k\.weight$/.test(name))return "K_NORM";
+ if(/ff\.net\.\d+\..*weight$/.test(name))return "FFN";
+ if(/norm\d*\.(weight|bias)$/.test(name))return "NORM";
+ if(/conv.*\.weight$/.test(name))return "CONV";
+ if(/\.weight$/.test(name))return "LINEAR_OR_WEIGHT";
+ if(/\.bias$/.test(name))return "BIAS";
+ return "OTHER";
+}
+
+function checkPair(header){
+ const bases=new Map();
+
+ for(const name of Object.keys(header)){
+  if(name==="__metadata__")continue;
+
+  if(!/\.(weight|bias)$/.test(name))continue;
+
+  const base=pairBase(name);
+  if(!bases.has(base))bases.set(base,{weight:false,bias:false});
+
+  const item=bases.get(base);
+
+  if(isWeight(name))item.weight=true;
+  if(isBias(name))item.bias=true;
+ }
+
+ let both=0;
+ let onlyWeight=0;
+ let onlyBias=0;
+
+ for(const v of bases.values()){
+  if(v.weight&&v.bias)both++;
+  else if(v.weight)onlyWeight++;
+  else if(v.bias)onlyBias++;
+ }
+
+ return {both,onlyWeight,onlyBias,total:bases.size};
+}
+
+function inspectHeader(header,fileSize,start){
+ const names=Object.keys(header).filter(x=>x!=="__metadata__");
+
+ let valid=0;
+ let invalid=0;
+ let totalParams=0;
+ let totalData=0;
+ let bf16=0;
+ let fp16=0;
+ let fp32=0;
+ let other=0;
+
+ const ranges=[];
+ const sections=new Map();
+ const transformers=new Map();
+ const attentions=new Map();
+ const classes=new Map();
+ const problems=[];
+
+ for(const name of names){
+  const t=header[name];
+
+  if(!t||!Array.isArray(t.shape)||
+     !Array.isArray(t.data_offsets)){
+   invalid++;
+   problems.push("Header 格式异常："+name);
+   continue;
+  }
+
+  const [a,b]=t.data_offsets;
+  const count=product(t.shape);
+  const bytes=b-a;
+
+  let unit=0;
+
+  if(t.dtype==="BF16"||t.dtype==="F16")unit=2;
+  else if(t.dtype==="F32"||t.dtype==="I32"||
+          t.dtype==="U32")unit=4;
+  else if(t.dtype==="F64"||t.dtype==="I64"||
+          t.dtype==="U64")unit=8;
+  else if(t.dtype==="I16"||t.dtype==="U16")unit=2;
+  else if(t.dtype==="I8"||t.dtype==="U8"||
+          t.dtype==="BOOL")unit=1;
+
+  const ok=Number.isSafeInteger(a)&&
+    Number.isSafeInteger(b)&&
+    a>=0&&b>=a&&
+    b<=fileSize-start&&
+    (unit===0||bytes===count*unit);
+
+  if(!ok){
+   invalid++;
+   problems.push(
+    "偏移或字节长度异常："+name+
+    " Shape="+JSON.stringify(t.shape)+
+    " Offset="+a+"-"+b
+   );
+   continue;
+  }
+
+  valid++;
+  totalParams+=count;
+  totalData+=bytes;
+
+  if(t.dtype==="BF16")bf16++;
+  else if(t.dtype==="F16")fp16++;
+  else if(t.dtype==="F32")fp32++;
+  else other++;
+
+  ranges.push({a,b,name});
+
+  add(sections,sectionName(name));
+
+  const tr=transformerName(name);
+  if(tr)add(transformers,tr);
+
+  const am=name.match(
+   /^((?:down_blocks|up_blocks)\.\d+\.attentions\.\d+|mid_block\..*?attentions\.\d+)/
+  );
+  if(am)add(attentions,am[1]);
+
+  add(classes,classify(name));
+ }
+
+ ranges.sort((a,b)=>a.a-b.a);
+
+ let overlap=0;
+
+ for(let i=1;i<ranges.length;i++){
+  if(ranges[i].a<ranges[i-1].b){
+   overlap++;
+   problems.push(
+    "Tensor 数据重叠："+ranges[i-1].name+
+    " / "+ranges[i].name
+   );
+  }
+ }
+
+ const pairs=checkPair(header);
+
+ return {
+  names,valid,invalid,totalParams,totalData,
+  bf16,fp16,fp32,other,
+  sections,transformers,attentions,classes,
+  pairs,overlap,problems
+ };
+}
+
+function inspectAttention(header){
+ const map=new Map();
+
+ for(const name of Object.keys(header)){
+  if(name==="__metadata__")continue;
+
+  const module=transformerName(name);
+  if(!module)continue;
+
+  if(!map.has(module)){
+   map.set(module,{
+    total:0,q:0,k:0,v:0,out:0,
+    qnorm:0,knorm:0,ffn:0,norm:0
+   });
+  }
+
+  const x=map.get(module);
+  x.total++;
+
+  if(/attn\d+\.to_q\.weight$/.test(name)||
+     /attn2\.to_q\.weight$/.test(name))x.q++;
+
+  if(/attn\d+\.to_k\.weight$/.test(name)||
+     /attn2\.to_k\.weight$/.test(name))x.k++;
+
+  if(/attn\d+\.to_v\.weight$/.test(name)||
+     /attn2\.to_v\.weight$/.test(name))x.v++;
+
+  if(/attn\d+\.to_out\.\d+\.weight$/.test(name))x.out++;
+
+  if(/norm_q\.weight$/.test(name))x.qnorm++;
+  if(/norm_k\.weight$/.test(name))x.knorm++;
+
+  if(/ff\.net\.\d+.*weight$/.test(name))x.ffn++;
+
+  if(/norm\d*\.(weight|bias)$/.test(name))x.norm++;
+ }
+
+ return map;
+}
+
+function reportMap(lines,title,map){
+ lines.push("");
+ lines.push("【"+title+"】");
+
+ const entries=[...map.entries()].sort(
+  (a,b)=>a[0].localeCompare(b[0])
+ );
+
+ if(!entries.length){
+  lines.push("没有匹配到项目");
+  return;
+ }
+
+ for(const [name,count] of entries){
+  lines.push(name+" : "+count);
+ }
+}
+
+async function run(){
+ $("run").disabled=true;
+
+ try{
+  const cf=$("config").files[0];
+  const wf=$("weights").files[0];
+
+  if(!cf||!wf){
+   throw Error("请同时选择 config.json 和 Safetensors");
+  }
+
+  $("status").textContent="读取模型配置……";
+
+  const cfg=JSON.parse(await cf.text());
+
+  if(cfg._class_name!=="DreamLiteUNetModel"){
+   throw Error("模型类型不匹配："+cfg._class_name);
+  }
+
+  $("status").textContent="读取 Safetensors Header……";
+
+  const first=await wf.slice(0,8).arrayBuffer();
+
+  const headerLength=Number(
+   new DataView(first).getBigUint64(0,true)
+  );
+
+  if(!Number.isSafeInteger(headerLength)||
+     headerLength<=0||
+     headerLength>wf.size-8||
+     headerLength>100*1024*1024){
+   throw Error("Safetensors Header 长度异常");
+  }
+
+  const start=8+headerLength;
+
+  const header=JSON.parse(
+   new TextDecoder().decode(
+    await wf.slice(8,start).arrayBuffer()
+   )
+  );
+
+  $("status").textContent="检查全部 Tensor……";
+
+  const r=inspectHeader(header,wf.size,start);
+  const att=inspectAttention(header);
+
+  const lines=[
+   "DreamLite V6.21 真实架构审计报告",
+   "",
+   "模型："+cfg._class_name,
+   "Diffusers 版本："+(cfg._diffusers_version||"未提供"),
+   "权重文件："+wf.name,
+   "权重大小："+wf.size+" bytes",
+   "Header 大小："+headerLength+" bytes",
+   "",
+   "【模型配置】",
+   "通道："+JSON.stringify(cfg.block_out_channels),
+   "Down Block："+JSON.stringify(cfg.down_block_types),
+   "Up Block："+JSON.stringify(cfg.up_block_types),
+   "Attention Head Dim："+JSON.stringify(cfg.attention_head_dim),
+   "Transformer Layers："+JSON.stringify(cfg.transformer_layers_per_block),
+   "Layers Per Block："+JSON.stringify(cfg.layers_per_block),
+   "Cross Attention Dim："+cfg.cross_attention_dim,
+   "KV Heads："+cfg.num_kv_heads,
+   "QK Norm："+cfg.qk_norm,
+   "Norm Epsilon："+cfg.norm_eps,
+   "Use Linear Projection："+cfg.use_linear_projection,
+   "Use Sep Conv："+cfg.use_sep_conv,
+   "",
+   "【Tensor 完整性】",
+   "Tensor 总数："+r.names.length,
+   "有效 Tensor："+r.valid,
+   "无效 Tensor："+r.invalid,
+   "总参数量："+r.totalParams.toLocaleString(),
+   "Tensor 数据总量："+formatBytes(r.totalData),
+   "BF16 Tensor："+r.bf16,
+   "FP16 Tensor："+r.fp16,
+   "FP32 Tensor："+r.fp32,
+   "其他类型 Tensor："+r.other,
+   "数据重叠："+r.overlap,
+   "",
+   "【Weight / Bias 配对】",
+   "配对基数："+r.pairs.total,
+   "Weight + Bias："+r.pairs.both,
+   "只有 Weight："+r.pairs.onlyWeight,
+   "只有 Bias："+r.pairs.onlyBias
+  ];
+
+  reportMap(lines,"Block Tensor 分布",r.sections);
+  reportMap(lines,"Attention 模块分布",r.attentions);
+  reportMap(lines,"Transformer 模块分布",r.transformers);
+  reportMap(lines,"算子名称分类",r.classes);
+
+  lines.push("");
+  lines.push("【Transformer 详细统计】");
+
+  for(const [name,x] of [...att.entries()].sort(
+   (a,b)=>a[0].localeCompare(b[0])
+  )){
+   lines.push("");
+   lines.push(name);
+   lines.push("Tensor 数："+x.total);
+   lines.push("Q 投影："+x.q);
+   lines.push("K 投影："+x.k);
+   lines.push("V 投影："+x.v);
+   lines.push("OUT 投影："+x.out);
+   lines.push("Q RMSNorm："+x.qnorm);
+   lines.push("K RMSNorm："+x.knorm);
+   lines.push("FFN 权重："+x.ffn);
+   lines.push("Norm 权重："+x.norm);
+  }
+
+  lines.push("");
+  lines.push("【异常项目】");
+
+  if(r.problems.length){
+   lines.push(...r.problems.slice(0,100));
+   if(r.problems.length>100){
+    lines.push("其余异常："+(r.problems.length-100));
+   }
+  }else{
+   lines.push("没有发现偏移、字节长度或重叠异常");
+  }
+
+  lines.push("");
+  lines.push("【审计结论】");
+
+  const pass=r.invalid===0&&r.overlap===0;
+
+  lines.push(
+   pass?
+   "Safetensors Header 和 Tensor 数据范围检查通过":
+   "发现数据完整性异常，需要检查权重文件"
+  );
+
+  lines.push("");
+  lines.push("【重要限制】");
+  lines.push("本工具扫描真实权重名称、Shape、dtype 和偏移。");
+  lines.push("权重名称统计不能单独证明真实算子执行顺序。");
+  lines.push("Safetensors 不包含完整网络执行图。");
+  lines.push("本报告不代表完整 UNet 已连接或可以生成图片。");
+  lines.push("后续仍需核对对应版本的官方模型源码。");
+
+  $("report").value=lines.join("\n");
+
+  $("status").textContent=pass?
+   "V6.21 真实权重结构检查通过":
+   "V6.21 检查发现异常";
+
+ }catch(e){
+  $("report").value=
+   "V6.21 审计失败：\n"+
+   (e.stack||e.message);
+
+  $("status").textContent="失败："+e.message;
+
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ const el=$("report");
+ el.focus();
+ el.select();
+
+ try{
+  await navigator.clipboard.writeText(el.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告复制";
+ }
+});
+</script>
+</body>
+</html>
