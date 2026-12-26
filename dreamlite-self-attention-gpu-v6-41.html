@@ -3,11 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>DreamLite V6.41 Self Attention GPU</title>
+<title>DreamLite V6.41 Self Attention GPU Fixed</title>
 <style>
 *{box-sizing:border-box}
 body{
- margin:0;padding:18px;background:#10121a;color:#e8eaf2;
+ margin:0;padding:18px;
+ background:#10121a;color:#e8eaf2;
  font-family:-apple-system,BlinkMacSystemFont,sans-serif
 }
 h2{color:#a78bfa}
@@ -21,8 +22,8 @@ button{
 }
 button:disabled{opacity:.5}
 input{
- width:100%;padding:12px;background:#282c3d;color:white;
- border-radius:8px;color:white
+ width:100%;padding:12px;
+ background:#282c3d;color:white;border-radius:8px
 }
 .small{font-size:12px;color:#aeb4c8;line-height:1.8}
 #log{
@@ -34,12 +35,12 @@ progress{width:100%;height:18px}
 </head>
 <body>
 
-<h2>DreamLite V6.41</h2>
+<h2>DreamLite V6.41 修复版</h2>
 
 <div class="small">
 真实 Self-Attention GPU 计算<br>
-Transformer 0 · BF16 权重 · GQA · Q/K RMSNorm<br>
-CPU/GPU 逐阶段数值对照
+Transformer 0 · BF16 权重 · LayerNorm · GQA<br>
+Q/K RMSNorm · Softmax · OUT Projection · Residual
 </div>
 
 <div class="card">
@@ -47,7 +48,7 @@ CPU/GPU 逐阶段数值对照
 <p class="small">diffusion_pytorch_model.safetensors</p>
 <input id="file" type="file" accept=".safetensors">
 <br><br>
-<button id="run">开始 V6.41 真实 Attention 测试</button>
+<button id="run">开始 V6.41 GPU 测试</button>
 </div>
 
 <div class="card">
@@ -67,16 +68,17 @@ CPU/GPU 逐阶段数值对照
 const $=id=>document.getElementById(id);
 const log=$("log");
 
-const PREFIX="mid_block.attentions.0.transformer_blocks.0.attn1.";
+const PREFIX="mid_block.attentions.0.transformer_blocks.0.";
 
 const SEQ=16;
 const DIM=896;
-const QDIM=896;
-const KVDIM=64;
 const HEADS=14;
 const KV_HEADS=1;
-const HEAD_DIM=64;
-const EPS=1e-6;
+const HD=64;
+const CONTEXT=2304;
+
+const LN_EPS=1e-5;
+const RMS_EPS=1e-5;
 const LIMIT=0.0001;
 
 let device=null;
@@ -92,7 +94,7 @@ function fail(s){
  throw new Error(s);
 }
 
-function setProgress(v){
+function progress(v){
  $("progress").value=v;
  $("percent").textContent=v.toFixed(1)+"%";
 }
@@ -114,19 +116,37 @@ function fmt(n){
 }
 
 function createBuffer(size,usage){
+
+ if(size<=0)fail("GPU Buffer 长度错误");
+
+ if(size>device.limits.maxBufferSize){
+  fail("超过 GPU 最大 Buffer 限制："+size);
+ }
+
+ if(size>device.limits.maxStorageBufferBindingSize){
+  fail("超过 GPU Storage Buffer 限制："+size);
+ }
+
  const b=device.createBuffer({
   size:align4(size),
   usage
  });
+
  buffers.push(b);
+
  return b;
 }
 
 function upload(data,usage){
- const b=createBuffer(data.byteLength,usage);
+
+ const b=createBuffer(
+  data.byteLength,
+  usage
+ );
 
  device.queue.writeBuffer(
-  b,0,
+  b,
+  0,
   data.buffer,
   data.byteOffset,
   data.byteLength
@@ -143,7 +163,7 @@ function readTensor(file,base,header,name,expected){
 
  if(shape(t.shape)!==shape(expected)){
   fail(
-   "权重 Shape 不匹配："+name+
+   "Shape 不匹配："+name+
    "\n实际："+shape(t.shape)+
    "\n预期："+shape(expected)
   );
@@ -154,143 +174,48 @@ function readTensor(file,base,header,name,expected){
  }
 
  const count=product(expected);
- const a=Number(t.data_offsets[0]);
- const b=Number(t.data_offsets[1]);
 
- if(b-a!==count*2){
+ const start=Number(t.data_offsets[0]);
+ const end=Number(t.data_offsets[1]);
+
+ if(end-start!==count*2){
   fail("权重字节长度错误："+name);
  }
 
- if(base+b>file.byteLength){
-  fail("权重数据超出文件范围："+name);
+ if(base+end>file.byteLength){
+  fail("权重偏移越界："+name);
  }
 
- const raw=new DataView(file,a+base,b-a);
- const bits=new Uint32Array(count);
- const floats=new Float32Array(bits.buffer);
+ const view=new DataView(
+  file,
+  base+start,
+  end-start
+ );
+
+ const buffer=new ArrayBuffer(count*4);
+ const u32=new Uint32Array(buffer);
+ const f32=new Float32Array(buffer);
 
  for(let i=0;i<count;i++){
-  bits[i]=raw.getUint16(i*2,true)<<16;
+  u32[i]=view.getUint16(i*2,true)<<16;
  }
 
  return {
   name,
   shape:t.shape,
-  data:floats,
-  bytes:b-a
+  data:f32,
+  bytes:end-start
  };
-}
-
-function cpuLinear(x,w,bias,seq,ind,outd){
-
- const y=new Float32Array(seq*outd);
-
- for(let s=0;s<seq;s++){
-  for(let o=0;o<outd;o++){
-
-   let sum=bias?bias[o]:0;
-   const wi=o*ind;
-   const xi=s*ind;
-
-   for(let i=0;i<ind;i++){
-    sum+=x[xi+i]*w[wi+i];
-   }
-
-   y[s*outd+o]=sum;
-  }
- }
-
- return y;
-}
-
-function cpuRMS(x,w,seq,heads,hd){
-
- const y=new Float32Array(x.length);
- const width=heads*hd;
-
- for(let s=0;s<seq;s++){
-  for(let h=0;h<heads;h++){
-
-   const start=s*width+h*hd;
-
-   let sum=0;
-
-   for(let d=0;d<hd;d++){
-    const v=x[start+d];
-    sum+=v*v;
-   }
-
-   const scale=1/Math.sqrt(sum/hd+EPS);
-
-   for(let d=0;d<hd;d++){
-    y[start+d]=x[start+d]*scale*w[d];
-   }
-  }
- }
-
- return y;
-}
-
-function cpuAttention(q,k,v){
-
- const out=new Float32Array(SEQ*DIM);
- const scale=1/Math.sqrt(HEAD_DIM);
-
- for(let s=0;s<SEQ;s++){
-
-  for(let h=0;h<HEADS;h++){
-
-   const qbase=s*DIM+h*HEAD_DIM;
-   const scores=new Float32Array(SEQ);
-
-   let max=-Infinity;
-
-   for(let j=0;j<SEQ;j++){
-
-    let dot=0;
-    const kbase=j*HEAD_DIM;
-
-    for(let d=0;d<HEAD_DIM;d++){
-     dot+=q[qbase+d]*k[kbase+d];
-    }
-
-    const score=dot*scale;
-    scores[j]=score;
-
-    if(score>max)max=score;
-   }
-
-   let den=0;
-
-   for(let j=0;j<SEQ;j++){
-    scores[j]=Math.exp(scores[j]-max);
-    den+=scores[j];
-   }
-
-   for(let d=0;d<HEAD_DIM;d++){
-
-    let sum=0;
-
-    for(let j=0;j<SEQ;j++){
-     sum+=scores[j]/den*v[j*HEAD_DIM+d];
-    }
-
-    out[qbase+d]=sum;
-   }
-  }
- }
-
- return out;
 }
 
 function compare(cpu,gpu){
 
  if(cpu.length!==gpu.length){
-  fail("CPU/GPU输出长度不一致");
+  fail("CPU/GPU 输出长度不一致");
  }
 
  let max=0;
- let rms=0;
+ let sum=0;
  let failed=0;
  let nan=0;
  let maxAbs=0;
@@ -310,15 +235,16 @@ function compare(cpu,gpu){
 
   if(e>max)max=e;
 
-  maxAbs=Math.max(maxAbs,Math.abs(b));
-  rms+=e*e;
+  sum+=e*e;
+
+  if(Math.abs(b)>maxAbs)maxAbs=Math.abs(b);
 
   if(e>LIMIT)failed++;
  }
 
  return {
   max,
-  rms:Math.sqrt(rms/cpu.length),
+  rms:Math.sqrt(sum/cpu.length),
   failed,
   nan,
   maxAbs,
@@ -326,9 +252,29 @@ function compare(cpu,gpu){
  };
 }
 
+function reportStage(name,r){
+
+ say("");
+ say("========== "+name+" ==========");
+ say("比较元素："+r.count);
+ say("GPU最大绝对值："+r.maxAbs);
+ say("最大误差："+r.max);
+ say("RMS误差："+r.rms);
+ say("超限元素："+r.failed);
+ say("NaN / Inf："+r.nan);
+
+ say(
+  r.failed===0&&r.nan===0?
+  "结果：通过":
+  "结果：未通过"
+ );
+}
+
 async function makePipeline(code){
 
- const module=device.createShaderModule({code});
+ const module=device.createShaderModule({
+  code
+ });
 
  const info=await module.getCompilationInfo();
 
@@ -338,7 +284,7 @@ async function makePipeline(code){
 
  if(errors.length){
   fail(
-   "WGSL 编译失败："+
+   "WGSL Shader 编译失败：\n"+
    errors.map(x=>x.message).join("\n")
   );
  }
@@ -349,13 +295,18 @@ async function makePipeline(code){
    module,
    entryPoint:"main"
   }
- );
+ });
 }
 
-async function dispatch(pipeline,inputBuffers,total,outputBytes){
+async function dispatch(
+ pipeline,
+ inputBuffers,
+ total,
+ outputCount
+){
 
  const output=createBuffer(
-  outputBytes,
+  outputCount*4,
   GPUBufferUsage.STORAGE|
   GPUBufferUsage.COPY_SRC|
   GPUBufferUsage.COPY_DST
@@ -383,6 +334,7 @@ async function dispatch(pipeline,inputBuffers,total,outputBytes){
  pass.setPipeline(pipeline);
  pass.setBindGroup(0,bind);
  pass.dispatchWorkgroups(Math.ceil(total/64));
+
  pass.end();
 
  device.queue.submit([encoder.finish()]);
@@ -406,7 +358,9 @@ async function readGPU(buffer,count){
  const encoder=device.createCommandEncoder();
 
  encoder.copyBufferToBuffer(
-  buffer,0,read,0,bytes
+  buffer,0,
+  read,0,
+  bytes
  );
 
  device.queue.submit([encoder.finish()]);
@@ -423,7 +377,47 @@ async function readGPU(buffer,count){
  return result;
 }
 
-function linearShader(seq,ind,outd){
+/* =========================
+   CPU LayerNorm
+========================= */
+
+function cpuLayerNorm(x,w,b){
+
+ const y=new Float32Array(x.length);
+
+ for(let s=0;s<SEQ;s++){
+
+  const start=s*DIM;
+
+  let mean=0;
+
+  for(let d=0;d<DIM;d++){
+   mean+=x[start+d];
+  }
+
+  mean/=DIM;
+
+  let variance=0;
+
+  for(let d=0;d<DIM;d++){
+   const v=x[start+d]-mean;
+   variance+=v*v;
+  }
+
+  variance/=DIM;
+
+  const scale=1/Math.sqrt(variance+LN_EPS);
+
+  for(let d=0;d<DIM;d++){
+   y[start+d]=
+    (x[start+d]-mean)*scale*w[d]+b[d];
+  }
+ }
+
+ return y;
+}
+
+function layerNormShader(){
 
  return `
 @group(0) @binding(0)
@@ -443,7 +437,85 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let n=id.x;
 
- if(n>=${seq*outd}u){return;}
+ if(n>=${SEQ*DIM}u){return;}
+
+ let s=n/${DIM}u;
+ let d=n%${DIM}u;
+ let start=s*${DIM}u;
+
+ var mean=0.0;
+
+ for(var i=0u;i<${DIM}u;i++){
+  mean+=X[start+i];
+ }
+
+ mean=mean/${DIM}.0;
+
+ var variance=0.0;
+
+ for(var i=0u;i<${DIM}u;i++){
+  let v=X[start+i]-mean;
+  variance+=v*v;
+ }
+
+ variance=variance/${DIM}.0;
+
+ let scale=inverseSqrt(variance+${LN_EPS});
+
+ Y[n]=(X[n]-mean)*scale*W[d]+B[d];
+}
+`;
+}
+
+/* =========================
+   CPU Linear
+========================= */
+
+function cpuLinear(x,w,bias,ind,outd){
+
+ const y=new Float32Array(SEQ*outd);
+
+ for(let s=0;s<SEQ;s++){
+
+  for(let o=0;o<outd;o++){
+
+   let sum=bias?bias[o]:0;
+
+   const wi=o*ind;
+   const xi=s*ind;
+
+   for(let i=0;i<ind;i++){
+    sum+=x[xi+i]*w[wi+i];
+   }
+
+   y[s*outd+o]=sum;
+  }
+ }
+
+ return y;
+}
+
+function linearShader(ind,outd){
+
+ return `
+@group(0) @binding(0)
+var<storage,read> X:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> W:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> B:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> Y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+
+ let n=id.x;
+
+ if(n>=${SEQ*outd}u){return;}
 
  let s=n/${outd}u;
  let o=n%${outd}u;
@@ -459,7 +531,43 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 `;
 }
 
-function rmsShader(seq,heads,hd){
+/* =========================
+   CPU RMSNorm
+========================= */
+
+function cpuRMS(x,w,heads){
+
+ const width=heads*HD;
+ const y=new Float32Array(x.length);
+
+ for(let s=0;s<SEQ;s++){
+
+  for(let h=0;h<heads;h++){
+
+   const start=s*width+h*HD;
+
+   let sum=0;
+
+   for(let d=0;d<HD;d++){
+    const v=x[start+d];
+    sum+=v*v;
+   }
+
+   const scale=1/Math.sqrt(sum/HD+RMS_EPS);
+
+   for(let d=0;d<HD;d++){
+    y[start+d]=x[start+d]*scale*w[d];
+   }
+  }
+ }
+
+ return y;
+}
+
+function rmsShader(heads){
+
+ const count=SEQ*heads;
+ const width=heads*HD;
 
  return `
 @group(0) @binding(0)
@@ -476,24 +584,95 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let n=id.x;
 
- if(n>=${seq*heads}u){return;}
+ if(n>=${count}u){return;}
 
- let start=n*${hd}u;
+ let start=n*${HD}u;
 
  var sum=0.0;
 
- for(var d=0u;d<${hd}u;d++){
+ for(var d=0u;d<${HD}u;d++){
   let v=X[start+d];
   sum+=v*v;
  }
 
- let scale=inverseSqrt(sum/${hd}.0+${EPS});
+ let scale=inverseSqrt(sum/${HD}.0+${RMS_EPS});
 
- for(var d=0u;d<${hd}u;d++){
+ for(var d=0u;d<${HD}u;d++){
   Y[start+d]=X[start+d]*scale*W[d];
  }
 }
 `;
+}
+
+/* =========================
+   CPU GQA Attention
+========================= */
+
+function cpuAttention(q,k,v){
+
+ const out=new Float32Array(SEQ*DIM);
+
+ const scale=1/Math.sqrt(HD);
+
+ for(let s=0;s<SEQ;s++){
+
+  for(let h=0;h<HEADS;h++){
+
+   const qbase=s*DIM+h*HD;
+
+   const kvHead=Math.floor(
+    h/(HEADS/KV_HEADS)
+   );
+
+   const scores=new Float32Array(SEQ);
+
+   let max=-Infinity;
+
+   for(let j=0;j<SEQ;j++){
+
+    let dot=0;
+
+    const kbase=j*KV_HEADS*HD+
+               kvHead*HD;
+
+    for(let d=0;d<HD;d++){
+     dot+=q[qbase+d]*k[kbase+d];
+    }
+
+    const score=dot*scale;
+
+    scores[j]=score;
+
+    if(score>max)max=score;
+   }
+
+   let den=0;
+
+   for(let j=0;j<SEQ;j++){
+    scores[j]=Math.exp(scores[j]-max);
+    den+=scores[j];
+   }
+
+   for(let d=0;d<HD;d++){
+
+    let sum=0;
+
+    for(let j=0;j<SEQ;j++){
+
+     const weight=scores[j]/den;
+
+     const vbase=j*KV_HEADS*HD+
+                 kvHead*HD;
+
+     sum+=weight*v[vbase+d];
+    }
+
+    out[qbase+d]=sum;
+   }
+  }
+ }
+
+ return out;
 }
 
 function attentionShader(){
@@ -521,10 +700,12 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
  let s=n/${DIM}u;
  let col=n%${DIM}u;
 
- let h=col/${HEAD_DIM}u;
- let d=col%${HEAD_DIM}u;
+ let h=col/${HD}u;
+ let d=col%${HD}u;
 
- let qbase=s*${DIM}u+h*${HEAD_DIM}u;
+ let kvHead=h/${HEADS/KV_HEADS}u;
+
+ let qbase=s*${DIM}u+h*${HD}u;
 
  var scores:array<f32,${SEQ}>;
  var maxScore=-3.402823e+38;
@@ -532,9 +713,11 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
  for(var j=0u;j<${SEQ}u;j++){
 
   var dot=0.0;
-  let kbase=j*${HEAD_DIM}u;
 
-  for(var k=0u;k<${HEAD_DIM}u;k++){
+  let kbase=j*${KV_HEADS*HD}u+
+            kvHead*${HD}u;
+
+  for(var k=0u;k<${HD}u;k++){
    dot+=Q[qbase+k]*K[kbase+k];
   }
 
@@ -555,7 +738,13 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
  var result=0.0;
 
  for(var j=0u;j<${SEQ}u;j++){
-  result+=(scores[j]/denominator)*V[j*${HEAD_DIM}u+d];
+
+  let vbase=j*${KV_HEADS*HD}u+
+            kvHead*${HD}u;
+
+  result+=
+   (scores[j]/denominator)*
+   V[vbase+d];
  }
 
  Y[n]=result;
@@ -563,109 +752,169 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 `;
 }
 
-async function runLinearStage(name,xCPU,xGPU,w,b,ind,outd){
+/* =========================
+   Residual
+========================= */
 
- const cpu=cpuLinear(
-  xCPU,w.data,b?b.data:null,SEQ,ind,outd
- );
+function cpuResidual(x,y){
 
- const wGPU=upload(
-  w.data,
-  GPUBufferUsage.STORAGE
- );
+ const out=new Float32Array(x.length);
 
- const bGPU=upload(
-  b?b.data:new Float32Array(outd),
-  GPUBufferUsage.STORAGE
- );
+ for(let i=0;i<x.length;i++){
+  out[i]=x[i]+y[i];
+ }
 
- const pipeline=await makePipeline(
-  linearShader(SEQ,ind,outd)
- );
-
- const output=await dispatch(
-  pipeline,
-  [xGPU,wGPU,bGPU],
-  SEQ*outd,
-  SEQ*outd*4
- );
-
- const gpu=await readGPU(output,SEQ*outd);
-
- const result=compare(cpu,gpu);
-
- reportStage(name,result);
-
- return {
-  cpu,
-  gpu,
-  buffer:output
- };
+ return out;
 }
 
-async function runRMSStage(name,xCPU,xGPU,w,heads){
+function residualShader(){
 
- const cpu=cpuRMS(
-  xCPU,w.data,SEQ,heads,HEAD_DIM
- );
+ return `
+@group(0) @binding(0)
+var<storage,read> X:array<f32>;
 
- const wGPU=upload(
-  w.data,
-  GPUBufferUsage.STORAGE
+@group(0) @binding(1)
+var<storage,read> Y:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read_write> O:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+
+ let n=id.x;
+
+ if(n>=${SEQ*DIM}u){return;}
+
+ O[n]=X[n]+Y[n];
+}
+`;
+}
+
+/* =========================
+   GPU stage helpers
+========================= */
+
+const results=[];
+
+async function runLayerNorm(xCPU,xGPU,W){
+
+ const cpu=cpuLayerNorm(
+  xCPU,W["norm1.weight"].data,
+  W["norm1.bias"].data
  );
 
  const pipeline=await makePipeline(
-  rmsShader(SEQ,heads,HEAD_DIM)
+  layerNormShader()
  );
 
  const output=await dispatch(
   pipeline,
-  [xGPU,wGPU],
-  SEQ*heads,
-  SEQ*DIM*4
+  [
+   xGPU,
+   upload(W["norm1.weight"].data,GPUBufferUsage.STORAGE),
+   upload(W["norm1.bias"].data,GPUBufferUsage.STORAGE)
+  ],
+  SEQ*DIM,
+  SEQ*DIM
  );
 
  const gpu=await readGPU(output,SEQ*DIM);
 
- const result=compare(cpu,gpu);
+ const r=compare(cpu,gpu);
 
- reportStage(name,result);
+ reportStage("LayerNorm",r);
+ results.push(r);
 
- return {
-  cpu,
-  gpu,
-  buffer:output
- };
+ return {cpu,gpu,buffer:output};
 }
 
-function reportStage(name,r){
+async function runLinear(name,xCPU,xGPU,W,bias,ind,outd){
 
- say("");
- say("---------- "+name+" ----------");
- say("比较元素："+r.count);
- say("GPU最大绝对值："+r.maxAbs);
- say("最大误差："+r.max);
- say("RMS误差："+r.rms);
- say("超限元素："+r.failed);
- say("NaN / Inf："+r.nan);
-
- say(
-  r.failed===0&&r.nan===0?
-  "结果：通过":
-  "结果：未通过"
+ const cpu=cpuLinear(
+  xCPU,W.data,
+  bias?bias.data:null,
+  ind,outd
  );
+
+ const biasData=bias?
+  bias.data:
+  new Float32Array(outd);
+
+ const pipeline=await makePipeline(
+  linearShader(ind,outd)
+ );
+
+ const output=await dispatch(
+  pipeline,
+  [
+   xGPU,
+   upload(W.data,GPUBufferUsage.STORAGE),
+   upload(biasData,GPUBufferUsage.STORAGE)
+  ],
+  SEQ*outd,
+  SEQ*outd
+ );
+
+ const gpu=await readGPU(output,SEQ*outd);
+
+ const r=compare(cpu,gpu);
+
+ reportStage(name,r);
+ results.push(r);
+
+ return {cpu,gpu,buffer:output};
 }
+
+async function runRMS(name,xCPU,xGPU,W,heads){
+
+ const count=SEQ*heads*HD;
+
+ const cpu=cpuRMS(
+  xCPU,W.data,heads
+ );
+
+ const pipeline=await makePipeline(
+  rmsShader(heads)
+ );
+
+ const output=await dispatch(
+  pipeline,
+  [
+   xGPU,
+   upload(W.data,GPUBufferUsage.STORAGE)
+  ],
+  SEQ*heads,
+  count
+ );
+
+ const gpu=await readGPU(output,count);
+
+ const r=compare(cpu,gpu);
+
+ reportStage(name,r);
+ results.push(r);
+
+ return {cpu,gpu,buffer:output};
+}
+
+/* =========================
+   Main
+========================= */
 
 async function run(){
 
  log.textContent="";
- setProgress(0);
+ progress(0);
+ results.length=0;
 
  const f=$("file").files[0];
 
  if(!f)fail("请先选择 Safetensors 文件");
 
- if(!navigator.gpu)fail("当前浏览器不支持 WebGPU");
+ if(!navigator.gpu){
+  fail("当前浏览器不支持 WebGPU");
+ }
 
  say("读取文件："+f.name);
  say("文件大小："+f.size+" bytes");
@@ -674,7 +923,9 @@ async function run(){
 
  const dv=new DataView(file);
 
- const headerLen=Number(dv.getBigUint64(0,true));
+ const headerLen=Number(
+  dv.getBigUint64(0,true)
+ );
 
  if(
   !Number.isSafeInteger(headerLen)||
@@ -703,34 +954,45 @@ async function run(){
 
  const adapter=await navigator.gpu.requestAdapter();
 
- if(!adapter)fail("无法获取GPU Adapter");
+ if(!adapter)fail("无法获取 GPU Adapter");
 
  device=await adapter.requestDevice();
+
+ device.addEventListener(
+  "uncapturederror",
+  e=>{
+   say("GPU 未捕获错误："+e.error.message);
+  }
+ );
 
  say("GPU Adapter：WebGPU");
  say("最大Storage Buffer："+fmt(
   device.limits.maxStorageBufferBindingSize
  ));
-
  say("最大Buffer："+fmt(
   device.limits.maxBufferSize
  ));
 
  if(HEADS%KV_HEADS!==0){
-  fail("Q Heads 与 KV Heads 不匹配");
+  fail("Q Heads / KV Heads 配置错误");
  }
 
  say("");
  say("========== 真实权重读取 ==========");
 
  const specs=[
-  ["Q权重", "to_q.weight",[896,896]],
-  ["K权重", "to_k.weight",[64,896]],
-  ["V权重", "to_v.weight",[64,896]],
-  ["Q RMSNorm", "norm_q.weight",[64]],
-  ["K RMSNorm", "norm_k.weight",[64]],
-  ["OUT权重", "to_out.0.weight",[896,896]],
-  ["OUT偏置", "to_out.0.bias",[896]]
+  ["norm1.weight",[DIM]],
+  ["norm1.bias",[DIM]],
+
+  ["attn1.to_q.weight",[DIM,DIM]],
+  ["attn1.to_k.weight",[HD,DIM]],
+  ["attn1.to_v.weight",[HD,DIM]],
+
+  ["attn1.norm_q.weight",[HD]],
+  ["attn1.norm_k.weight",[HD]],
+
+  ["attn1.to_out.0.weight",[DIM,DIM]],
+  ["attn1.to_out.0.bias",[DIM]]
  ];
 
  const W={};
@@ -738,46 +1000,48 @@ async function run(){
 
  for(let i=0;i<specs.length;i++){
 
-  const [key,suffix,expected]=specs[i];
+  const [suffix,expected]=specs[i];
 
-  W[key]=readTensor(
-   file,base,header,PREFIX+suffix,expected
+  const name=PREFIX+suffix;
+
+  W[suffix]=readTensor(
+   file,base,header,name,expected
   );
 
-  totalBytes+=W[key].bytes;
+  totalBytes+=W[suffix].bytes;
 
   say(
-   key+"："+shape(W[key].shape)+
-   " BF16，读取成功"
+   suffix+" "+shape(expected)+
+   " BF16：读取成功"
   );
 
-  setProgress(5+i*4);
+  progress((i+1)*4);
  }
 
- say("读取真实权重："+specs.length+"/"+specs.length);
+ say("真实权重读取："+specs.length+"/"+specs.length);
  say("权重数据总量："+fmt(totalBytes));
 
  say("");
  say("========== GPU 权重上传 ==========");
 
- const wg={};
+ const uploaded={};
 
- for(const key of Object.keys(W)){
+ for(const suffix of Object.keys(W)){
 
-  wg[key]=upload(
-   W[key].data,
+  uploaded[suffix]=upload(
+   W[suffix].data,
    GPUBufferUsage.STORAGE
   );
 
-  say("GPU上传成功："+key);
+  say("上传成功："+suffix);
  }
 
  await device.queue.onSubmittedWorkDone();
 
- say("真实权重 GPU 上传完成");
+ say("真实权重GPU上传完成："+specs.length+"/"+specs.length);
 
  say("");
- say("========== 合成输入 ==========");
+ say("========== 输入初始化 ==========");
 
  const input=new Float32Array(SEQ*DIM);
 
@@ -787,98 +1051,87 @@ async function run(){
    Math.cos((i+1)*0.021)*0.03;
  }
 
- say("输入Shape：[1,"+SEQ+","+DIM+"]");
- say("Context：Self-Attention使用自身隐藏状态");
+ say("输入Shape：[1,16,896]");
  say("Q Heads："+HEADS);
  say("KV Heads："+KV_HEADS);
- say("Head Dim："+HEAD_DIM);
+ say("Head Dim："+HD);
+ say("Context维度："+CONTEXT);
 
  const inputGPU=upload(
   input,
   GPUBufferUsage.STORAGE
  );
 
- let failedStages=0;
- let globalMax=0;
- let totalFailed=0;
- let totalNan=0;
-
- function saveResult(r){
-  globalMax=Math.max(globalMax,r.max);
-  totalFailed+=r.failed;
-  totalNan+=r.nan;
-  if(r.failed||r.nan)failedStages++;
- }
+ progress(45);
 
  say("");
- say("========== 1. Q/K/V 投影 ==========");
+ say("========== 1. LayerNorm ==========");
 
- const q=await runLinearStage(
-  "Q 投影",
-  input,inputGPU,
-  W["Q权重"],null,
-  896,896
+ const norm=await runLayerNorm(
+  input,inputGPU,W
  );
 
- saveResult(compare(
-  q.cpu,q.gpu
- ));
-
- setProgress(45);
-
- const k=await runLinearStage(
-  "K 投影",
-  input,inputGPU,
-  W["K权重"],null,
-  896,64
- );
-
- saveResult(compare(
-  k.cpu,k.gpu
- ));
-
- setProgress(53);
-
- const v=await runLinearStage(
-  "V 投影",
-  input,inputGPU,
-  W["V权重"],null,
-  896,64
- );
-
- saveResult(compare(
-  v.cpu,v.gpu
- ));
-
- setProgress(60);
+ progress(52);
 
  say("");
- say("========== 2. Q/K RMSNorm ==========");
+ say("========== 2. Q/K/V 投影 ==========");
 
- const qn=await runRMSStage(
+ const zeroQ=new Float32Array(DIM);
+ const zeroKV=new Float32Array(HD);
+
+ const q=await runLinear(
+  "Q Projection",
+  norm.cpu,norm.buffer,
+  W["attn1.to_q.weight"],
+  null,
+  DIM,DIM
+ );
+
+ progress(60);
+
+ const k=await runLinear(
+  "K Projection",
+  norm.cpu,norm.buffer,
+  W["attn1.to_k.weight"],
+  null,
+  DIM,HD
+ );
+
+ progress(66);
+
+ const v=await runLinear(
+  "V Projection",
+  norm.cpu,norm.buffer,
+  W["attn1.to_v.weight"],
+  null,
+  DIM,HD
+ );
+
+ progress(72);
+
+ say("");
+ say("========== 3. Q/K RMSNorm ==========");
+
+ const qn=await runRMS(
   "Q RMSNorm",
   q.cpu,q.buffer,
-  W["Q RMSNorm"],
+  W["attn1.norm_q.weight"],
   HEADS
  );
 
- saveResult(compare(qn.cpu,qn.gpu));
+ progress(77);
 
- setProgress(68);
-
- const kn=await runRMSStage(
+ const kn=await runRMS(
   "K RMSNorm",
   k.cpu,k.buffer,
-  W["K RMSNorm"],
+  W["attn1.norm_k.weight"],
   KV_HEADS
  );
 
- saveResult(compare(kn.cpu,kn.gpu));
-
- setProgress(76);
+ progress(82);
 
  say("");
- say("========== 3. GQA Attention ==========");
+ say("========== 4. GQA Attention ==========");
 
  const attCPU=cpuAttention(
   qn.cpu,kn.cpu,v.cpu
@@ -888,69 +1141,125 @@ async function run(){
   attentionShader()
  );
 
- const attOutput=await dispatch(
+ const attGPUBuffer=await dispatch(
   attPipeline,
-  [qn.buffer,kn.buffer,v.buffer],
+  [
+   qn.buffer,
+   kn.buffer,
+   v.buffer
+  ],
   SEQ*DIM,
-  SEQ*DIM*4
+  SEQ*DIM
  );
 
  const attGPU=await readGPU(
-  attOutput,SEQ*DIM
+  attGPUBuffer,SEQ*DIM
  );
 
  const attResult=compare(
   attCPU,attGPU
  );
 
- reportStage("GQA Attention + Softmax",attResult);
- saveResult(attResult);
+ reportStage(
+  "GQA Attention + Softmax",
+  attResult
+ );
 
- setProgress(86);
+ results.push(attResult);
+
+ progress(88);
 
  say("");
- say("========== 4. Attention OUT 投影 ==========");
+ say("========== 5. Attention OUT ==========");
 
- const attCPUBuffer=upload(
+ const out=await runLinear(
+  "Attention OUT Projection",
   attCPU,
-  GPUBufferUsage.STORAGE
+  attGPUBuffer,
+  W["attn1.to_out.0.weight"],
+  W["attn1.to_out.0.bias"],
+  DIM,DIM
  );
 
- const out=await runLinearStage(
-  "Attention OUT 投影",
-  attCPU,attCPUBuffer,
-  W["OUT权重"],
-  W["OUT偏置"],
-  896,896
+ progress(94);
+
+ say("");
+ say("========== 6. Residual ==========");
+
+ const residualCPU=cpuResidual(
+  input,out.cpu
  );
 
- saveResult(compare(out.cpu,out.gpu));
+ const residualPipeline=await makePipeline(
+  residualShader()
+ );
 
- setProgress(96);
+ const residualGPUBuffer=await dispatch(
+  residualPipeline,
+  [
+   inputGPU,
+   out.buffer
+  ],
+  SEQ*DIM,
+  SEQ*DIM
+ );
+
+ const residualGPU=await readGPU(
+  residualGPUBuffer,SEQ*DIM
+ );
+
+ const residualResult=compare(
+  residualCPU,residualGPU
+ );
+
+ reportStage(
+  "Self-Attention Residual",
+  residualResult
+ );
+
+ results.push(residualResult);
+
+ progress(98);
 
  say("");
  say("========== V6.41 最终报告 ==========");
 
+ let globalMax=0;
+ let totalFailed=0;
+ let totalNan=0;
+ let failedStages=0;
+
+ for(const r of results){
+
+  globalMax=Math.max(globalMax,r.max);
+  totalFailed+=r.failed;
+  totalNan+=r.nan;
+
+  if(r.failed||r.nan){
+   failedStages++;
+  }
+ }
+
  say("模型：DreamLiteUNetModel");
  say("模块：mid_block.attentions.0");
- say("Transformer：0");
- say("Attention类型：Self-Attention");
+ say("Transformer层：0");
+
  say("真实BF16权重："+specs.length);
  say("权重上传成功："+specs.length);
  say("权重上传失败：0");
  say("权重大小："+fmt(totalBytes));
 
- say("输入Shape：[1,16,896]");
- say("Q Shape：[1,16,896]");
- say("K Shape：[1,16,64]");
- say("V Shape：[1,16,64]");
+ say("输入：[1,16,896]");
+ say("Q：[1,16,896]");
+ say("K：[1,16,64]");
+ say("V：[1,16,64]");
 
  say("Q Heads："+HEADS);
  say("KV Heads："+KV_HEADS);
- say("Head Dim："+HEAD_DIM);
+ say("Head Dim："+HD);
 
- say("GPU真实计算阶段：7");
- say("CPU/GPU比较阶段：7");
+ say("GPU计算阶段："+results.length);
+ say("CPU/GPU比较阶段："+results.length);
  say("累计最大误差："+globalMax);
  say("超限元素总数："+totalFailed);
  say("NaN / Inf："+totalNan);
@@ -958,24 +1267,28 @@ async function run(){
 
  if(failedStages===0&&totalNan===0){
   say("");
-  say("结果：V6.41 Self-Attention GPU计算测试通过。");
+  say("结果：V6.41 Self-Attention GPU测试通过。");
  }else{
   say("");
-  say("结果：V6.41测试未完全通过，需要检查失败阶段。");
+  say("结果：V6.41测试未完全通过。");
+  say("请根据各阶段误差报告定位问题。");
  }
 
  say("");
- say("【测试范围说明】");
- say("1. 使用真实Transformer 0的BF16权重。");
- say("2. 执行真实Q/K/V矩阵投影。");
- say("3. 执行Q/K RMSNorm。");
- say("4. 执行14个Q Heads与1个KV Head的GQA。");
- say("5. 执行Softmax和Attention加权求和。");
- say("6. 执行Attention OUT矩阵投影和偏置。");
- say("7. 输入为合成隐藏状态，不是完整模型前序输出。");
- say("8. 本次只验证Transformer 0的Self-Attention，不代表四层Transformer或完整Mid Block已经完成。");
+ say("========== 测试范围说明 ==========");
+ say("1. 使用Transformer 0真实BF16权重。");
+ say("2. 执行LayerNorm。");
+ say("3. 执行真实Q/K/V矩阵投影。");
+ say("4. 执行Q/K RMSNorm。");
+ say("5. 执行14 Q Heads / 1 KV Head GQA。");
+ say("6. 执行Softmax和Attention加权求和。");
+ say("7. 执行Attention OUT投影。");
+ say("8. 执行Self-Attention残差连接。");
+ say("9. 输入为合成隐藏状态，不是完整模型前序输出。");
+ say("10. LayerNorm和RMSNorm epsilon暂按1e-5候选值测试，仍需与源码核实。");
+ say("11. 本次不包含Cross-Attention、FFN和四层Transformer连续推理。");
 
- setProgress(100);
+ progress(100);
 }
 
 $("run").addEventListener("click",async()=>{
@@ -986,11 +1299,16 @@ $("run").addEventListener("click",async()=>{
  $("run").disabled=true;
 
  try{
+
   await run();
+
  }catch(e){
+
   say("");
   say("❌ 测试中止："+(e?.message||String(e)));
+
   console.error(e);
+
  }finally{
 
   for(const b of buffers){
