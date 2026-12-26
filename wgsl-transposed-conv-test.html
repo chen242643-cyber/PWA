@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WGSL Transposed Convolution Test</title>
+<style>
+body {
+  background:#101018;
+  color:#eee;
+  font-family:Arial,sans-serif;
+  padding:20px;
+}
+button {
+  background:#a78bfa;
+  color:white;
+  border:0;
+  padding:14px 22px;
+  border-radius:10px;
+  font-size:16px;
+}
+pre {
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  background:#20202c;
+  padding:15px;
+  border-radius:10px;
+  line-height:1.6;
+}
+</style>
+</head>
+<body>
+
+<h2>Transposed Convolution GPU 测试</h2>
+<p>测试 WebGPU 2D 转置卷积，并与 CPU 结果对比。</p>
+
+<button id="start">开始检测</button>
+<pre id="log">等待检测……</pre>
+
+<script>
+const logBox = document.getElementById("log");
+
+function log(s) {
+  logBox.textContent += s + "\n";
+}
+
+document.getElementById("start").onclick = async () => {
+  logBox.textContent = "开始检测……\n";
+
+  let device;
+  let buffers = [];
+
+  try {
+    if (!navigator.gpu) {
+      throw new Error("当前浏览器不支持 WebGPU");
+    }
+
+    const adapter = await navigator.gpu.requestAdapter();
+
+    if (!adapter) {
+      throw new Error("无法获取 GPU 设备");
+    }
+
+    device = await adapter.requestDevice();
+    log("✅ GPU 设备创建成功");
+
+    // 测试参数
+    const IC = 2;
+    const OC = 2;
+    const H = 2;
+    const W = 2;
+    const K = 3;
+    const STRIDE = 2;
+
+    const OH = (H - 1) * STRIDE + K;
+    const OW = (W - 1) * STRIDE + K;
+
+    const input = new Float32Array(IC * H * W);
+    const weights = new Float32Array(IC * OC * K * K);
+
+    for (let i = 0; i < input.length; i++) {
+      input[i] = (i + 1) * 0.1;
+    }
+
+    for (let i = 0; i < weights.length; i++) {
+      weights[i] = ((i % 7) - 3) * 0.05;
+    }
+
+    const outputLength = OC * OH * OW;
+
+    // WGSL 转置卷积着色器
+    const shader = `
+      const IC: u32 = 2u;
+      const OC: u32 = 2u;
+      const H: u32 = 2u;
+      const W: u32 = 2u;
+      const K: u32 = 3u;
+      const STRIDE: u32 = 2u;
+      const OH: u32 = 5u;
+      const OW: u32 = 5u;
+
+      @group(0) @binding(0)
+      var<storage, read> src: array<f32>;
+
+      @group(0) @binding(1)
+      var<storage, read> weight: array<f32>;
+
+      @group(0) @binding(2)
+      var<storage, read_write> dst: array<f32>;
+
+      @compute @workgroup_size(64)
+      fn main(
+        @builtin(global_invocation_id) id: vec3<u32>
+      ) {
+        let idx = id.x;
+
+        if (idx >= OC * OH * OW) {
+          return;
+        }
+
+        let ox = idx % OW;
+        let oy = (idx / OW) % OH;
+        let oc = idx / (OH * OW);
+
+        var sum: f32 = 0.0;
+
+        for (var ic: u32 = 0u; ic < IC; ic = ic + 1u) {
+          for (var ky: u32 = 0u; ky < K; ky = ky + 1u) {
+            for (var kx: u32 = 0u; kx < K; kx = kx + 1u) {
+
+              if (oy >= ky && ox >= kx) {
+                let dy = oy - ky;
+                let dx = ox - kx;
+
+                if (dy % STRIDE == 0u && dx % STRIDE == 0u) {
+                  let iy = dy / STRIDE;
+                  let ix = dx / STRIDE;
+
+                  if (iy < H && ix < W) {
+                    let inputIndex = ic * H * W + iy * W + ix;
+                    let weightIndex = ((ic * OC + oc) * K + ky) * K + kx;
+
+                    sum = sum + src[inputIndex] * weight[weightIndex];
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        dst[idx] = sum;
+      }
+    `;
+
+    const module = device.createShaderModule({
+      code: shader
+    });
+
+    const info = await module.getCompilationInfo();
+    const errors = info.messages.filter(m => m.type === "error");
+
+    if (errors.length) {
+      throw new Error(errors.map(e => e.message).join("\n"));
+    }
+
+    log("✅ WGSL Transposed Convolution 着色器编译通过");
+
+    const pipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: {
+        module,
+        entryPoint: "main"
+      }
+    });
+
+    log("✅ GPU 计算管线创建成功");
+
+    // GPU 缓冲区
+    const src = device.createBuffer({
+      size: input.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+
+    const weight = device.createBuffer({
+      size: weights.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+    });
+
+    const dst = device.createBuffer({
+      size: outputLength * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+
+    const read = device.createBuffer({
+      size: outputLength * 4,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
+    });
+
+    buffers = [src, weight, dst, read];
+
+    device.queue.writeBuffer(src, 0, input);
+    device.queue.writeBuffer(weight, 0, weights);
+
+    const bind = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: src } },
+        { binding: 1, resource: { buffer: weight } },
+        { binding: 2, resource: { buffer: dst } }
+      ]
+    });
+
+    // 执行 GPU 计算
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bind);
+    pass.dispatchWorkgroups(Math.ceil(outputLength / 64));
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+      dst, 0, read, 0, outputLength * 4
+    );
+
+    device.queue.submit([encoder.finish()]);
+
+    await read.mapAsync(GPUMapMode.READ);
+
+    const gpu = new Float32Array(
+      read.getMappedRange().slice(0)
+    );
+
+    read.unmap();
+
+    log("✅ GPU 转置卷积计算完成");
+
+    // CPU 参考计算
+    function cpuCalculate() {
+      const out = new Float32Array(outputLength);
+
+      for (let oc = 0; oc < OC; oc++) {
+        for (let oy = 0; oy < OH; oy++) {
+          for (let ox = 0; ox < OW; ox++) {
+
+            let sum = 0;
+
+            for (let ic = 0; ic < IC; ic++) {
+              for (let ky = 0; ky < K; ky++) {
+                for (let kx = 0; kx < K; kx++) {
+
+                  if (oy >= ky && ox >= kx) {
+                    const dy = oy - ky;
+                    const dx = ox - kx;
+
+                    if (dy % STRIDE === 0 &&
+                        dx % STRIDE === 0) {
+
+                      const iy = dy / STRIDE;
+                      const ix = dx / STRIDE;
+
+                      if (iy < H && ix < W) {
+                        const inputIndex =
+                          ic * H * W + iy * W + ix;
+
+                        const weightIndex =
+                          ((ic * OC + oc) * K + ky) * K + kx;
+
+                        sum += input[inputIndex] * weights[weightIndex];
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            out[oc * OH * OW + oy * OW + ox] = sum;
+          }
+        }
+      }
+
+      return out;
+    }
+
+    const expected = cpuCalculate();
+
+    log("GPU 与 CPU 结果对比完成");
+
+    log(
+      "GPU 前 8 个结果：" +
+      Array.from(gpu.slice(0, 8)).join(", ")
+    );
+
+    log(
+      "CPU 前 8 个结果：" +
+      Array.from(expected.slice(0, 8)).join(", ")
+    );
+
+    let maxError = 0;
+
+    for (let i = 0; i < outputLength; i++) {
+      const error = Math.abs(gpu[i] - expected[i]);
+
+      if (!Number.isFinite(error)) {
+        throw new Error("GPU 输出包含无效数值");
+      }
+
+      maxError = Math.max(maxError, error);
+    }
+
+    log("最大误差：" + maxError.toFixed(8));
+
+    if (maxError < 0.0001) {
+      log("🎉 Transposed Convolution 算子测试通过！");
+    } else {
+      log("❌ 结果误差过大，测试失败");
+    }
+
+  } catch (e) {
+    log("❌ 测试失败：" + e.message);
+  } finally {
+    for (const buffer of buffers) {
+      buffer.destroy();
+    }
+
+    if (device) {
+      device.destroy();
+    }
+  }
+};
+</script>
+
+</body>
+</html>
