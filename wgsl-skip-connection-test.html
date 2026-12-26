@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UNet Skip Connection Test</title>
+<style>
+body {
+    background:#100f18;
+    color:#eee;
+    font-family:Arial,sans-serif;
+    padding:20px;
+}
+h2 { color:#ff83bd; }
+button {
+    background:#ff83bd;
+    color:#100f18;
+    border:0;
+    border-radius:8px;
+    padding:14px 22px;
+    font-weight:bold;
+}
+pre {
+    background:#201d2b;
+    padding:15px;
+    border-radius:10px;
+    white-space:pre-wrap;
+    line-height:1.6;
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite UNet Skip Connection</h2>
+<p>Feature Concatenation | Channel Axis</p>
+<p>Input A: 16×16×8</p>
+<p>Input B: 16×16×8</p>
+<p>Output: 16×16×16</p>
+
+<button onclick="runTest()">开始检测</button>
+<pre id="log">等待测试...</pre>
+
+<script>
+const output = document.getElementById("log");
+
+function log(s) {
+    output.textContent += "\n" + s;
+}
+
+async function runTest() {
+    output.textContent = "开始检测……";
+
+    let device = null;
+    const buffers = [];
+
+    try {
+        if (!navigator.gpu) {
+            throw new Error("浏览器不支持 WebGPU");
+        }
+
+        const adapter = await navigator.gpu.requestAdapter({
+            powerPreference: "high-performance"
+        });
+
+        if (!adapter) {
+            throw new Error("GPU 适配器创建失败");
+        }
+
+        device = await adapter.requestDevice();
+        log("✅ GPU 设备创建成功");
+
+        // 参数：NHWC 以外的 CHW 特征布局
+        const W = 16;
+        const H = 16;
+        const CA = 8;
+        const CB = 8;
+        const CO = CA + CB;
+
+        const SIZE = W * H;
+        const SIZE_A = CA * SIZE;
+        const SIZE_B = CB * SIZE;
+        const SIZE_OUT = CO * SIZE;
+
+        const inputA = new Float32Array(SIZE_A);
+        const inputB = new Float32Array(SIZE_B);
+
+        for (let i = 0; i < SIZE_A; i++) {
+            inputA[i] =
+                Math.sin(i * 0.071) * 0.5 +
+                Math.cos(i * 0.023) * 0.3;
+        }
+
+        for (let i = 0; i < SIZE_B; i++) {
+            inputB[i] =
+                Math.cos(i * 0.053) * 0.4 +
+                Math.sin(i * 0.031) * 0.2;
+        }
+
+        // WGSL
+        const shader = `
+struct Params {
+    width: u32,
+    height: u32,
+    channelsA: u32,
+    channelsB: u32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> inputA: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read> inputB: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(3)
+var<uniform> params: Params;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>
+) {
+    let index = id.x;
+
+    let spatialSize = params.width * params.height;
+    let totalChannels = params.channelsA + params.channelsB;
+    let totalSize = spatialSize * totalChannels;
+
+    if (index >= totalSize) {
+        return;
+    }
+
+    let channel = index / spatialSize;
+    let position = index % spatialSize;
+
+    if (channel < params.channelsA) {
+        let srcIndex = channel * spatialSize + position;
+        outputData[index] = inputA[srcIndex];
+    } else {
+        let sourceChannel = channel - params.channelsA;
+        let srcIndex = sourceChannel * spatialSize + position;
+        outputData[index] = inputB[srcIndex];
+    }
+}
+`;
+
+        const module = device.createShaderModule({
+            code: shader
+        });
+
+        const compilation = await module.getCompilationInfo();
+
+        const errors = compilation.messages.filter(
+            m => m.type === "error"
+        );
+
+        if (errors.length > 0) {
+            throw new Error(
+                errors.map(m => m.message).join("\n")
+            );
+        }
+
+        log("✅ WGSL Skip Connection 着色器编译通过");
+
+        const pipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ GPU 计算管线创建成功");
+
+        function createStorage(data) {
+            const buffer = device.createBuffer({
+                size: data.byteLength,
+                usage:
+                    GPUBufferUsage.STORAGE |
+                    GPUBufferUsage.COPY_DST
+            });
+
+            buffers.push(buffer);
+            device.queue.writeBuffer(buffer, 0, data);
+            return buffer;
+        }
+
+        const bufferA = createStorage(inputA);
+        const bufferB = createStorage(inputB);
+
+        const outputBuffer = device.createBuffer({
+            size: SIZE_OUT * 4,
+            usage:
+                GPUBufferUsage.STORAGE |
+                GPUBufferUsage.COPY_SRC
+        });
+
+        buffers.push(outputBuffer);
+
+        const params = new Uint32Array([
+            W, H, CA, CB, 0, 0, 0, 0
+        ]);
+
+        const paramsBuffer = device.createBuffer({
+            size: params.byteLength,
+            usage:
+                GPUBufferUsage.UNIFORM |
+                GPUBufferUsage.COPY_DST
+        });
+
+        buffers.push(paramsBuffer);
+        device.queue.writeBuffer(paramsBuffer, 0, params);
+
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: bufferA } },
+                { binding: 1, resource: { buffer: bufferB } },
+                { binding: 2, resource: { buffer: outputBuffer } },
+                { binding: 3, resource: { buffer: paramsBuffer } }
+            ]
+        });
+
+        const readBuffer = device.createBuffer({
+            size: SIZE_OUT * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        buffers.push(readBuffer);
+
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(
+            Math.ceil(SIZE_OUT / 64)
+        );
+
+        pass.end();
+
+        encoder.copyBufferToBuffer(
+            outputBuffer,
+            0,
+            readBuffer,
+            0,
+            SIZE_OUT * 4
+        );
+
+        device.queue.submit([encoder.finish()]);
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+
+        const gpuResult = new Float32Array(
+            readBuffer.getMappedRange().slice(0)
+        );
+
+        readBuffer.unmap();
+
+        log("✅ GPU Skip Connection 计算完成");
+
+        // CPU Reference
+        const cpuResult = new Float32Array(SIZE_OUT);
+
+        for (let c = 0; c < CA; c++) {
+            for (let p = 0; p < SIZE; p++) {
+                cpuResult[c * SIZE + p] =
+                    inputA[c * SIZE + p];
+            }
+        }
+
+        for (let c = 0; c < CB; c++) {
+            for (let p = 0; p < SIZE; p++) {
+                cpuResult[(CA + c) * SIZE + p] =
+                    inputB[c * SIZE + p];
+            }
+        }
+
+        let maxError = 0;
+        let mismatchCount = 0;
+
+        for (let i = 0; i < SIZE_OUT; i++) {
+            const error = Math.abs(
+                gpuResult[i] - cpuResult[i]
+            );
+
+            if (error > maxError) {
+                maxError = error;
+            }
+
+            if (error > 0.000001) {
+                mismatchCount++;
+            }
+        }
+
+        log("GPU 与 CPU 结果对比完成");
+        log("输入 A：16 × 16 × 8");
+        log("输入 B：16 × 16 × 8");
+        log("输入 A 元素：" + SIZE_A);
+        log("输入 B 元素：" + SIZE_B);
+        log("输出通道：" + CO);
+        log("输出尺寸：16 × 16 × 16");
+        log("输出元素：" + SIZE_OUT);
+        log("拼接方式：Channel Concatenation");
+        log("最大误差：" + maxError.toFixed(8));
+        log("误差超限元素：" + mismatchCount);
+
+        if (maxError < 0.0001 && mismatchCount === 0) {
+            log("🎉 UNet Skip Connection 测试通过！");
+        } else {
+            log("❌ Skip Connection 结果验证失败");
+        }
+
+    } catch (e) {
+        log("❌ 测试失败：" + e.message);
+
+    } finally {
+        for (const buffer of buffers) {
+            try {
+                buffer.destroy();
+            } catch (e) {}
+        }
+
+        if (device) {
+            device.destroy();
+        }
+    }
+}
+</script>
+
+</body>
+</html>
