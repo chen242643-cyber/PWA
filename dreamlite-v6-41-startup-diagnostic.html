@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.41 启动诊断</title>
+
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;
+ padding:18px;
+ background:#10121a;
+ color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#a78bfa}
+.card{
+ background:#1c2030;
+ border:1px solid #383d50;
+ border-radius:12px;
+ padding:15px;
+ margin:14px 0
+}
+button{
+ display:block;
+ width:100%;
+ padding:15px;
+ margin:10px 0;
+ border:0;
+ border-radius:10px;
+ background:#8b5cf6;
+ color:white;
+ font-size:16px;
+ font-weight:bold
+}
+input{
+ width:100%;
+ margin-top:12px;
+ color:white
+}
+#status{
+ color:#86efac;
+ font-weight:bold
+}
+#log{
+ white-space:pre-wrap;
+ overflow-wrap:anywhere;
+ line-height:1.7;
+ font-size:13px;
+ color:#d1d5db
+}
+.small{
+ color:#aeb4c8;
+ font-size:12px;
+ line-height:1.8
+}
+</style>
+</head>
+
+<body>
+
+<h2>DreamLite V6.41 启动诊断</h2>
+
+<div class="card">
+ <div id="status">页面正在初始化……</div>
+ <div class="small">
+  本页面只检查浏览器、按钮和 GPU 环境，
+  不会加载或运行完整模型。
+ </div>
+</div>
+
+<div class="card">
+ <b>第一步：按钮测试</b>
+ <button id="clickTest" type="button">
+  测试按钮是否正常
+ </button>
+
+ <b>第二步：WebGPU 测试</b>
+ <button id="gpuTest" type="button">
+  检查 WebGPU 和 GPU
+ </button>
+
+ <b>第三步：模型文件测试</b>
+ <input id="modelFile" type="file"
+ accept=".safetensors">
+
+ <button id="fileTest" type="button">
+  检查模型文件
+ </button>
+</div>
+
+<div class="card">
+ <b>诊断报告</b>
+ <div id="log">等待诊断……</div>
+</div>
+
+<div class="card">
+ <button id="copyReport" type="button">
+  复制诊断报告
+ </button>
+</div>
+
+<script>
+"use strict";
+
+(function(){
+
+ const logBox=document.getElementById("log");
+ const statusBox=document.getElementById("status");
+
+ let report=[];
+
+ function output(message){
+
+  const line=
+   new Date().toLocaleTimeString()+"  "+message;
+
+  report.push(line);
+
+  logBox.textContent=report.join("\n");
+
+  console.log(line);
+ }
+
+ function clearReport(){
+  report=[];
+  logBox.textContent="";
+ }
+
+ function errorText(e){
+  return e && e.message ?
+   e.message :
+   String(e);
+ }
+
+ window.addEventListener("error",function(e){
+  output("JavaScript错误："+e.message);
+  output("错误位置："+e.filename+":"+e.lineno);
+ });
+
+ window.addEventListener(
+  "unhandledrejection",
+  function(e){
+   output(
+    "异步错误："+errorText(e.reason)
+   );
+  }
+ );
+
+ function initialize(){
+
+  statusBox.textContent="页面加载成功";
+
+  output("========== 页面启动 ==========");
+  output("HTML：已加载");
+  output("JavaScript：已执行");
+
+  output(
+   "安全上下文："+(window.isSecureContext?"是":"否")
+  );
+
+  output("浏览器："+navigator.userAgent);
+
+  output(
+   "WebGPU API："+(navigator.gpu?"存在":"不存在")
+  );
+
+  output(
+   "当前时间："+new Date().toString()
+  );
+
+  document.getElementById("clickTest")
+   .addEventListener("click",function(){
+
+    output("");
+    output("========== 按钮点击测试 ==========");
+    output("成功：点击事件已经触发");
+    statusBox.textContent="按钮工作正常";
+
+   });
+
+  document.getElementById("gpuTest")
+   .addEventListener("click",async function(){
+
+    output("");
+    output("========== GPU 环境诊断 ==========");
+
+    try{
+
+     if(!window.isSecureContext){
+      throw new Error(
+       "当前页面不是安全上下文，WebGPU无法正常使用"
+      );
+     }
+
+     if(!navigator.gpu){
+      throw new Error(
+       "浏览器没有提供 navigator.gpu，当前环境不支持WebGPU"
+      );
+     }
+
+     output("WebGPU API：存在");
+     output("正在请求 GPU Adapter……");
+
+     const adapter=
+      await navigator.gpu.requestAdapter();
+
+     if(!adapter){
+      throw new Error(
+       "GPU Adapter 获取失败"
+      );
+     }
+
+     output("GPU Adapter：获取成功");
+
+     output(
+      "最大Buffer："+adapter.limits.maxBufferSize
+     );
+
+     output(
+      "最大Storage Buffer："+
+      adapter.limits.maxStorageBufferBindingSize
+     );
+
+     output("正在创建 GPU Device……");
+
+     const device=
+      await adapter.requestDevice();
+
+     output("GPU Device：创建成功");
+
+     device.addEventListener(
+      "uncapturederror",
+      function(e){
+       output(
+        "GPU运行错误："+e.error.message
+       );
+      }
+     );
+
+     output("GPU环境诊断：通过");
+
+     device.destroy();
+
+     statusBox.textContent="GPU环境检查通过";
+
+    }catch(e){
+
+     output("GPU诊断失败："+errorText(e));
+
+     statusBox.textContent="GPU环境检查失败";
+
+    }
+
+   });
+
+  document.getElementById("fileTest")
+   .addEventListener("click",function(){
+
+    output("");
+    output("========== 模型文件诊断 ==========");
+
+    const file=
+     document.getElementById("modelFile").files[0];
+
+    if(!file){
+     output("失败：尚未选择模型文件");
+     return;
+    }
+
+    output("文件名称："+file.name);
+    output("文件大小："+file.size+" bytes");
+
+    if(!file.name.endsWith(".safetensors")){
+     output("警告：文件扩展名不是 safetensors");
+     return;
+    }
+
+    if(file.size<8){
+     output("失败：文件太小");
+     return;
+    }
+
+    output("文件选择：成功");
+    output("文件类型检查：通过");
+
+   });
+
+  document.getElementById("copyReport")
+   .addEventListener("click",async function(){
+
+    try{
+
+     await navigator.clipboard.writeText(
+      report.join("\n")
+     );
+
+     output("诊断报告已复制");
+
+    }catch(e){
+
+     output("复制失败："+errorText(e));
+
+    }
+
+   });
+
+  output("所有按钮事件：已注册");
+  output("启动诊断：准备就绪");
+
+ }
+
+ if(document.readyState==="loading"){
+  document.addEventListener(
+   "DOMContentLoaded",
+   initialize
+  );
+ }else{
+  initialize();
+ }
+
+})();
+</script>
+
+</body>
+</html>
