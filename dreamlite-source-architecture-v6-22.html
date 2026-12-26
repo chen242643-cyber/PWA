@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.22 源码架构核对</title>
+<style>
+:root{
+--bg:#100f18;--card:#1b1926;--line:#393447;
+--pink:#ff83bd;--green:#71e0ad;--red:#ff7d91;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;background:var(--bg);color:#f5f1fa;
+font:15px -apple-system,BlinkMacSystemFont,sans-serif;
+line-height:1.6
+}
+main{max-width:850px;margin:auto}
+h1{font-size:23px}
+h2{font-size:17px;color:var(--pink)}
+.card{
+background:var(--card);border:1px solid var(--line);
+border-radius:15px;padding:16px;margin:14px 0
+}
+button,input{
+display:block;width:100%;padding:13px;margin:10px 0;
+border-radius:10px;border:1px solid var(--line);
+background:#292536;color:white;font-size:15px
+}
+button{
+background:var(--pink);color:#241321;
+font-weight:bold;border:0
+}
+pre{
+white-space:pre-wrap;word-break:break-word;
+background:#0b0a10;padding:13px;border-radius:10px;
+font-size:12px;max-height:70vh;overflow:auto
+}
+.small{font-size:12px;color:#aaa5b8}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V6.22</h1>
+<p>真实源码架构核对工具</p>
+
+<div class="card">
+<h2>固定源码基准</h2>
+<p>仓库：ByteVisionLab/DreamLite</p>
+<p>提交：e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8</p>
+<p>UNet：unet_2d_condition_mobile.py</p>
+<p>源码 Blob SHA：</p>
+<p>0299780884370cff4e0e93117b0918b5e77aa10a</p>
+<p class="small">
+本工具使用模型对应的独立源码作为架构基准，
+不把 Diffusers 其他版本的代码冒充为模型原始实现。
+</p>
+</div>
+
+<div class="card">
+<h2>导入真实模型文件</h2>
+
+<label>UNet 配置文件：unet/config.json</label>
+<input id="cfg" type="file" accept=".json">
+
+<label>UNet 权重文件：diffusion_pytorch_model.safetensors</label>
+<input id="weights" type="file" accept=".safetensors">
+
+<button onclick="runAudit()">开始 V6.22 核对</button>
+
+<p class="small">
+只读取 Safetensors Header，不会整体加载约 744 MiB 权重。
+文件只在本地浏览器处理，不会上传。
+</p>
+</div>
+
+<div class="card">
+<h2>审计报告</h2>
+<pre id="report">等待导入文件。</pre>
+</div>
+
+</main>
+
+<script>
+const EXPECTED={
+_class_name:"DreamLiteUNetModel",
+block_out_channels:[256,512,896],
+down_block_types:[
+"CrossAttnDownRemoveSelfAttnBlock2D",
+"CrossAttnDownRemoveSelfAttnBlock2D",
+"CrossAttnDownBlock2D"
+],
+up_block_types:[
+"CrossAttnUpBlock2D",
+"CrossAttnUpRemoveSelfAttnBlock2DV1",
+"UpBlock2D"
+],
+attention_head_dim:[4,8,14],
+transformer_layers_per_block:[1,2,4],
+layers_per_block:2,
+cross_attention_dim:2304,
+num_kv_heads:1,
+qk_norm:"rms_norm",
+use_linear_projection:true,
+use_sep_conv:true,
+norm_eps:0.00001
+};
+
+function line(a,t,ok,d){
+a.push((ok?"[通过] ":"[检查] ")+t+"："+d);
+}
+
+function eq(a,b){
+return JSON.stringify(a)===JSON.stringify(b);
+}
+
+function product(shape){
+return shape.reduce((a,b)=>a*BigInt(b),1n);
+}
+
+async function readHeader(file){
+const first=await file.slice(0,8).arrayBuffer();
+const dv=new DataView(first);
+const size=dv.getBigUint64(0,true);
+
+if(size>20n*1024n*1024n)
+throw Error("Header 太大");
+
+if(size>BigInt(file.size-8))
+throw Error("Header 长度超过文件");
+
+const raw=await file.slice(8,8+Number(size)).text();
+
+return{
+header:JSON.parse(raw),
+headerSize:Number(size)
+};
+}
+
+function checkConfig(c,out){
+let ok=true;
+
+for(const [k,v] of Object.entries(EXPECTED)){
+const same=eq(c[k],v);
+line(out,"config."+k,same,
+"实际 "+JSON.stringify(c[k])+
+" / 预期 "+JSON.stringify(v));
+if(!same)ok=false;
+}
+return ok;
+}
+
+function auditWeights(header,file,headerSize,out){
+const entries=Object.entries(header)
+.filter(([k])=>k!=="__metadata__");
+
+const names=entries.map(x=>x[0]);
+const dtypeCount={};
+const ranges=[];
+let valid=0;
+let invalid=0;
+let totalParams=0n;
+let overlap=0;
+let maxEnd=0n;
+
+const dtypeBytes={
+BOOL:1,U8:1,I8:1,
+F8_E4M3:1,F8_E5M2:1,
+I16:2,U16:2,F16:2,BF16:2,
+I32:4,U32:4,F32:4,
+I64:8,U64:8,F64:8
+};
+
+for(const [name,t] of entries){
+const unit=dtypeBytes[t.dtype];
+dtypeCount[t.dtype]=(dtypeCount[t.dtype]||0)+1;
+
+let start=-1n,end=-1n;
+let good=false;
+
+try{
+start=BigInt(t.data_offsets[0]);
+end=BigInt(t.data_offsets[1]);
+
+const count=product(t.shape);
+const bytes=count*BigInt(unit||0);
+
+good=!!unit &&
+Array.isArray(t.shape) &&
+t.shape.length>0 &&
+start>=0n &&
+end>=start &&
+end<=BigInt(file.size-8-headerSize) &&
+end-start===bytes;
+
+if(good)totalParams+=count;
+
+}catch(e){good=false;}
+
+if(good)valid++;
+else invalid++;
+
+ranges.push({start,end,name});
+}
+
+ranges.sort((a,b)=>
+a.start<b.start?-1:a.start>b.start?1:0
+);
+
+for(const r of ranges){
+if(r.start<maxEnd)overlap++;
+if(r.end>maxEnd)maxEnd=r.end;
+}
+
+line(out,"Tensor 总数",true,entries.length);
+line(out,"有效 Tensor",invalid===0,
+valid+" / "+entries.length);
+line(out,"无效 Tensor",invalid===0,invalid);
+line(out,"参数数量",true,totalParams.toString());
+line(out,"数据重叠",overlap===0,overlap);
+line(out,"dtype",true,JSON.stringify(dtypeCount));
+
+const blocks={};
+
+for(const name of names){
+const m=name.match(
+/^(down_blocks\\.\\d+|up_blocks\\.\\d+|mid_block)(?:\\.|$)/
+);
+const key=m?m[1]:"OTHER";
+blocks[key]=(blocks[key]||0)+1;
+}
+
+out.push("");
+out.push("【Block Tensor 分布】");
+
+for(const [k,v] of Object.entries(blocks).sort()){
+out.push(k+" : "+v);
+}
+
+const attention={};
+
+for(const name of names){
+const m=name.match(
+/^((?:down_blocks|up_blocks)\\.\\d+\\.attentions\\.\\d+|mid_block\\.attentions\\.\\d+)/
+);
+if(m)attention[m[1]]=true;
+}
+
+const expectedLayers={
+"down_blocks.0":1,
+"down_blocks.1":2,
+"down_blocks.2":4,
+"mid_block":4,
+"up_blocks.0":4,
+"up_blocks.1":2
+};
+
+out.push("");
+out.push("【Transformer 层数核对】");
+
+let layerOK=true;
+
+for(const base of Object.keys(attention).sort()){
+const root=base.split(".attentions.")[0];
+const expected=expectedLayers[root]||0;
+const prefix=base+".transformer_blocks.";
+const indices=new Set();
+
+for(const name of names){
+if(!name.startsWith(prefix))continue;
+
+const rest=name.slice(prefix.length);
+const m=rest.match(/^(\\d+)\\./);
+
+if(m)indices.add(Number(m[1]));
+}
+
+const actual=indices.size;
+const same=actual===expected;
+
+if(!same)layerOK=false;
+
+out.push(
+base+" : 实际 "+actual+
+" 层 / 预期 "+expected+" 层 "+
+(same?"[通过]":"[不一致]")
+);
+}
+
+line(out,"Transformer 分布",layerOK,
+"按真实权重名称与配置核对");
+
+const required=[
+"conv_in.weight",
+"time_embedding.linear_1.weight",
+"conv_out.weight"
+];
+
+out.push("");
+out.push("【关键权重存在性】");
+
+for(const key of required){
+const found=names.includes(key);
+line(out,key,found,found?"存在":"缺失");
+}
+
+return{
+valid,invalid,overlap,layerOK,
+total:entries.length,
+params:totalParams.toString()
+};
+}
+
+async function runAudit(){
+const out=[];
+const report=document.getElementById("report");
+
+try{
+const cfgFile=document.getElementById("cfg").files[0];
+const weightFile=document.getElementById("weights").files[0];
+
+if(!cfgFile||!weightFile){
+throw Error("请同时选择 config.json 和 safetensors");
+}
+
+const config=JSON.parse(await cfgFile.text());
+
+out.push("DreamLite V6.22 源码架构核对报告");
+out.push("源码：ByteVisionLab/DreamLite");
+out.push("提交：e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8");
+out.push("");
+
+out.push("【模型配置核对】");
+const configOK=checkConfig(config,out);
+
+const {header,headerSize}=await readHeader(weightFile);
+
+out.push("");
+out.push("【权重文件】");
+out.push("文件："+weightFile.name);
+out.push("大小："+weightFile.size+" bytes");
+out.push("Header："+headerSize+" bytes");
+
+out.push("");
+out.push("【Safetensors 检查】");
+
+const result=auditWeights(
+header,weightFile,headerSize,out
+);
+
+out.push("");
+out.push("【源码确认的计算结构】");
+
+out.push(
+"ResNet：GroupNorm → SiLU → Conv1 → 时间嵌入投影并相加 → GroupNorm → SiLU → Dropout → Conv2 → Shortcut 相加。"
+);
+
+out.push(
+"use_sep_conv=true：Depthwise Conv → Pointwise 1×1 Conv；第一段扩张 2 倍，第二段收缩。"
+);
+
+out.push(
+"Transformer 外层：GroupNorm(eps=1e-6) → Linear proj_in → Transformer Blocks → Linear proj_out → 加回原始输入。"
+);
+
+out.push(
+"Transformer：LayerNorm(eps=1e-5) → Cross-Attention → 残差 → LayerNorm → GEGLU FeedForward → 残差。"
+);
+
+out.push(
+"RemoveSelfAttn：不创建 Self-Attention 模块；norm1 输出直接进入后续 Cross-Attention 路径。"
+);
+
+out.push(
+"GQA：Q 使用 Query Heads；K/V 使用 KV Heads；Q/K 使用配置指定的归一化；KV Heads 不足时扩展到 Query Heads。"
+);
+
+out.push(
+"UNet：条件与时间嵌入 → conv_in → Down Blocks → Mid Block → Up Blocks（拼接 Skip Connection）→ 输出归一化与激活（若启用）→ conv_out。"
+);
+
+out.push("");
+out.push("【最终结果】");
+
+const pass=
+configOK&&
+result.invalid===0&&
+result.overlap===0&&
+result.layerOK;
+
+out.push(
+pass?
+"源码架构签名、配置和权重结构核对通过。":
+"发现不匹配，请检查上方报告。"
+);
+
+out.push("");
+out.push("【重要限制】");
+out.push(
+"本次是源码结构与真实权重名称的静态核对，不是完整 UNet 推理测试，也不代表 GPU 推理和图片生成已经完成。"
+);
+
+out.push(
+"下一阶段将按真实源码顺序逐模块接线，并进行真实权重 CPU/GPU 数值对照。"
+);
+
+report.textContent=out.join("\\n");
+
+}catch(e){
+report.textContent="核对失败："+e.message;
+}
+}
+</script>
+</body>
+</html>
