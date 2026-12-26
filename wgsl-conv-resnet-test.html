@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite GPU Conv & ResNet Test</title>
+<style>
+body{background:#100f18;color:#eee;font-family:Arial;padding:20px}
+h2{color:#ff83bd}
+button{background:#a78bfa;color:white;border:0;padding:14px 24px;border-radius:10px;font-size:16px}
+#log{white-space:pre-wrap;background:#211e2d;padding:15px;border-radius:10px;margin-top:20px;line-height:1.7}
+</style>
+</head>
+<body>
+<h2>DreamLite GPU 卷积与 ResNet 测试</h2>
+<p>测试 WebGPU 2D 卷积、残差连接及 CPU 结果对比。</p>
+<button id="start">开始测试</button>
+<div id="log">等待检测……</div>
+
+<script>
+const logBox=document.getElementById("log");
+function log(s){logBox.textContent+=s+"\n";}
+
+document.getElementById("start").onclick=async()=>{
+logBox.textContent="开始检测……\n";
+
+if(!navigator.gpu){
+log("❌ 当前浏览器不支持 WebGPU");
+return;
+}
+
+let adapter,device;
+try{
+adapter=await navigator.gpu.requestAdapter();
+if(!adapter)throw Error("无法获取 GPU Adapter");
+device=await adapter.requestDevice();
+log("✅ GPU 设备创建成功");
+}catch(e){log("❌ GPU 初始化失败："+e);return;}
+
+const shader=`
+struct Params {
+ width:u32,
+ height:u32,
+ channels:u32,
+ padding:u32,
+};
+
+@group(0) @binding(0) var<storage,read> inputData:array<f32>;
+@group(0) @binding(1) var<storage,read> weights:array<f32>;
+@group(0) @binding(2) var<storage,read_write> outputData:array<f32>;
+@group(0) @binding(3) var<uniform> params:Params;
+
+@compute @workgroup_size(8,8,1)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+let x=id.x;
+let y=id.y;
+if(x>=params.width || y>=params.height){return;}
+
+let index=y*params.width+x;
+var sum=0.0;
+
+for(var ky:i32=0;ky<3;ky++){
+for(var kx:i32=0;kx<3;kx++){
+let px=i32(x)+kx-1;
+let py=i32(y)+ky-1;
+if(px>=0 && py>=0 &&
+px<i32(params.width) && py<i32(params.height)){
+let p=u32(py)*params.width+u32(px);
+let w=u32(ky*3+kx);
+sum+=inputData[p]*weights[w];
+}
+}
+}
+
+outputData[index]=sum+inputData[index];
+}
+`;
+
+try{
+const module=device.createShaderModule({code:shader});
+const info=await module.getCompilationInfo();
+if(info.messages.some(m=>m.type==="error")){
+throw Error(info.messages.map(m=>m.message).join("\n"));
+}
+log("✅ WGSL 卷积着色器编译通过");
+
+const pipeline=device.createComputePipeline({
+layout:"auto",
+compute:{module,entryPoint:"main"}
+});
+log("✅ GPU 计算管线创建成功");
+
+const width=8,height=8,size=width*height;
+const input=Array.from({length:size},(_,i)=>(i+1)/10);
+const weightsCPU=[0,1,0,1,2,1,0,1,0];
+
+const inputBuffer=device.createBuffer({
+size:size*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+});
+const weightBuffer=device.createBuffer({
+size:36,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+});
+const outputBuffer=device.createBuffer({
+size:size*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+});
+const paramBuffer=device.createBuffer({
+size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+});
+
+device.queue.writeBuffer(inputBuffer,0,new Float32Array(input));
+device.queue.writeBuffer(weightBuffer,0,new Float32Array(weightsCPU));
+device.queue.writeBuffer(paramBuffer,0,new Uint32Array([width,height,1,0]));
+
+const bindGroup=device.createBindGroup({
+layout:pipeline.getBindGroupLayout(0),
+entries:[
+{binding:0,resource:{buffer:inputBuffer}},
+{binding:1,resource:{buffer:weightBuffer}},
+{binding:2,resource:{buffer:outputBuffer}},
+{binding:3,resource:{buffer:paramBuffer}}
+]
+});
+
+const encoder=device.createCommandEncoder();
+const pass=encoder.beginComputePass();
+pass.setPipeline(pipeline);
+pass.setBindGroup(0,bindGroup);
+pass.dispatchWorkgroups(1,1);
+pass.end();
+
+const readBuffer=device.createBuffer({
+size:size*4,
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+});
+encoder.copyBufferToBuffer(outputBuffer,0,readBuffer,0,size*4);
+device.queue.submit([encoder.finish()]);
+await readBuffer.mapAsync(GPUMapMode.READ);
+
+const result=new Float32Array(readBuffer.getMappedRange().slice(0));
+readBuffer.unmap();
+
+let maxError=0;
+for(let y=0;y<height;y++){
+for(let x=0;x<width;x++){
+let sum=0;
+for(let ky=-1;ky<=1;ky++){
+for(let kx=-1;kx<=1;kx++){
+let px=x+kx,py=y+ky;
+if(px>=0&&py>=0&&px<width&&py<height){
+sum+=input[py*width+px]*weightsCPU[(ky+1)*3+kx+1];
+}
+}
+}
+const index=y*width+x;
+const expected=sum+input[index];
+maxError=Math.max(maxError,Math.abs(result[index]-expected));
+}
+}
+
+log("✅ GPU 3×3 卷积计算完成");
+log("✅ ResNet 残差连接计算完成");
+log("GPU 与 CPU 结果对比完成");
+log("最大误差："+maxError.toFixed(8));
+
+if(maxError<0.0001){
+log("🎉 卷积与残差模块测试通过！");
+}else{
+log("❌ 计算结果不一致");
+}
+
+inputBuffer.destroy();
+weightBuffer.destroy();
+outputBuffer.destroy();
+paramBuffer.destroy();
+readBuffer.destroy();
+device.destroy();
+
+}catch(e){
+log("❌ 测试失败："+e.message);
+}
+};
+</script>
+</body>
+</html>
