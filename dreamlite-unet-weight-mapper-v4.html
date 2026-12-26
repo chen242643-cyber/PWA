@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#10121c">
+<title>DreamLite UNet Weight Mapper V4</title>
+<style>
+:root{
+ --bg:#10121c;--panel:#191d2b;--panel2:#22283a;
+ --text:#eef1ff;--muted:#9ba6c2;--pink:#ff83bd;
+ --violet:#a78bfa;--green:#62e6a7;--red:#ff7185;
+ --border:#303950;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:var(--bg);color:var(--text);
+ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif
+}
+.container{max-width:1100px;margin:auto}
+header,.panel{
+ background:var(--panel);border:1px solid var(--border);
+ border-radius:15px;padding:17px;margin-bottom:14px
+}
+header{background:linear-gradient(135deg,#30213e,#191d2b)}
+h1{font-size:22px;margin:0 0 8px}
+h2{font-size:17px;margin:0 0 13px}
+.note,.muted,small{color:var(--muted)}
+.note{font-size:12px;line-height:1.7}
+button,.filelabel{
+ display:inline-block;border:0;border-radius:9px;
+ padding:12px 15px;margin:4px 3px 4px 0;
+ background:linear-gradient(135deg,var(--pink),var(--violet));
+ color:#171321;font-weight:700;font-size:13px
+}
+button:disabled{opacity:.4}
+input[type=file]{display:none}
+input[type=search]{
+ width:100%;padding:12px;background:#111725;color:white;
+ border:1px solid var(--border);border-radius:9px;margin:8px 0
+}
+.stats{
+ display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px
+}
+.stat{background:var(--panel2);padding:12px;border-radius:10px}
+.stat small{display:block;margin-bottom:6px}
+.stat strong{font-size:19px;overflow-wrap:anywhere}
+.status{
+ background:#111725;padding:12px;border-radius:9px;
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ font-size:13px;line-height:1.7
+}
+.row{
+ display:flex;justify-content:space-between;gap:8px;
+ padding:10px;background:var(--panel2);
+ border-radius:9px;margin:6px 0;font-size:13px
+}
+.green{color:var(--green)}
+.red{color:var(--red)}
+.pink{color:var(--pink)}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:750px;font-size:12px}
+td,th{padding:9px;border-bottom:1px solid var(--border);text-align:left}
+th{color:var(--pink)}
+td{overflow-wrap:anywhere}
+.progress{height:9px;background:#303950;border-radius:20px;overflow:hidden;margin:10px 0}
+.progress div{height:100%;width:0;background:linear-gradient(90deg,var(--pink),var(--violet))}
+@media(min-width:700px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<div class="container">
+
+<header>
+<h1>DreamLite · UNet Weight Mapper V4</h1>
+<div class="muted">DreamLite UNet 结构识别 · Tensor 映射检查 · 本地运行</div>
+<p><span class="pink">WEBGPU MODEL STRUCTURE MAPPER V4</span></p>
+</header>
+
+<section class="panel">
+<h2>① 选择 UNet 权重</h2>
+<label class="filelabel" for="modelFile">选择 diffusion_pytorch_model.safetensors</label>
+<input id="modelFile" type="file" accept=".safetensors">
+<div id="fileStatus" class="status">等待选择模型文件……</div>
+<p class="note">只读取 Safetensors 文件头和 Tensor 元数据，不会将整个模型载入内存。</p>
+</section>
+
+<section class="panel">
+<h2>② 模型结构统计</h2>
+<div class="stats">
+<div class="stat"><small>Tensor 总数</small><strong id="total">--</strong></div>
+<div class="stat"><small>参数总量</small><strong id="params">--</strong></div>
+<div class="stat"><small>有效 Tensor</small><strong id="valid">--</strong></div>
+<div class="stat"><small>异常 Tensor</small><strong id="invalid">--</strong></div>
+<div class="stat"><small>Encoder</small><strong id="encoder">--</strong></div>
+<div class="stat"><small>Middle</small><strong id="middle">--</strong></div>
+<div class="stat"><small>Decoder</small><strong id="decoder">--</strong></div>
+<div class="stat"><small>Attention</small><strong id="attention">--</strong></div>
+</div>
+</section>
+
+<section class="panel">
+<h2>③ DreamLite 网络配置参考</h2>
+<div class="status">
+模型类型：DreamLiteUNetModel
+输入通道：4
+输出通道：4
+Block Channels：256 / 512 / 896
+Cross Attention Dimension：2304
+Layers Per Block：2
+Transformer Layers：1 / 2 / 4
+Attention Head Dimension：4 / 8 / 14
+Separate Convolution：true
+Addition Embedding：time
+</div>
+<p class="note">以上是项目已读取的 UNet 配置参考。实际映射仍需结合每个 Tensor 的名称、Shape 和模型实现核对。</p>
+</section>
+
+<section class="panel">
+<h2>④ 开始结构映射检查</h2>
+<button id="analyze" disabled>开始全部 Tensor 映射检查</button>
+<button id="export" disabled>导出映射报告 JSON</button>
+<div class="progress"><div id="progress"></div></div>
+<div id="progressText" class="status">等待模型导入……</div>
+</section>
+
+<section class="panel">
+<h2>⑤ 模块映射统计</h2>
+<div id="moduleStats" class="status">等待分析……</div>
+</section>
+
+<section class="panel">
+<h2>⑥ Tensor 映射明细</h2>
+<input id="search" type="search" placeholder="搜索 Tensor 名称、模块、映射角色">
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th>Tensor 名称</th>
+<th>Shape</th>
+<th>数据类型</th>
+<th>网络模块</th>
+<th>映射角色</th>
+<th>检查状态</th>
+</tr>
+</thead>
+<tbody id="results">
+<tr><td colspan="6">等待导入模型</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="panel">
+<h2>⑦ 映射检查结果</h2>
+<div id="finalStatus" class="status">尚未开始检查。</div>
+</section>
+
+<section class="panel">
+<h2>⑧ 下一阶段说明</h2>
+<div class="note">
+V4 用于建立 Tensor 名称与网络模块之间的结构映射清单。
+名称分类成功不等于权重已经加载进 UNet，也不等于完成 GPU 推理。
+下一阶段将基于映射清单建立真实 GPU 权重绑定与算子执行流程。
+</div>
+</section>
+
+</div>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+const TYPE_SIZE = {
+ BF16:2,F16:2,F32:4,F64:8,
+ I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1
+};
+
+let file = null;
+let tensors = [];
+let report = null;
+
+function fmt(n){
+ return Number(n).toLocaleString("en-US");
+}
+
+function formatBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1024**2)return (n/1024).toFixed(2)+" KB";
+ if(n<1024**3)return (n/1024**2).toFixed(2)+" MB";
+ return (n/1024**3).toFixed(2)+" GB";
+}
+
+function classifyModule(name){
+ const n=name.toLowerCase();
+
+ if(n.startsWith("down_blocks.")){
+  const m=n.match(/^down_blocks\.(\d+)/);
+  if(n.includes(".attentions."))return {
+   group:"Encoder",module:"Encoder Attention",
+   block:m?m[1]:"?"
+  };
+  if(n.includes(".resnets."))return {
+   group:"Encoder",module:"Encoder ResBlock",
+   block:m?m[1]:"?"
+  };
+  if(n.includes(".downsamplers."))return {
+   group:"Encoder",module:"Downsample",
+   block:m?m[1]:"?"
+  };
+  return {group:"Encoder",module:"Encoder Other",block:m?m[1]:"?"};
+ }
+
+ if(n.startsWith("up_blocks.")){
+  const m=n.match(/^up_blocks\.(\d+)/);
+  if(n.includes(".attentions."))return {
+   group:"Decoder",module:"Decoder Attention",
+   block:m?m[1]:"?"
+  };
+  if(n.includes(".resnets."))return {
+   group:"Decoder",module:"Decoder ResBlock",
+   block:m?m[1]:"?"
+  };
+  if(n.includes(".upsamplers."))return {
+   group:"Decoder",module:"Upsample",
+   block:m?m[1]:"?"
+  };
+  return {group:"Decoder",module:"Decoder Other",block:m?m[1]:"?"};
+ }
+
+ if(n.startsWith("mid_block.")){
+  if(n.includes(".attentions."))return {
+   group:"Middle",module:"Middle Attention",block:"middle"
+  };
+  if(n.includes(".resnets."))return {
+   group:"Middle",module:"Middle ResBlock",block:"middle"
+  };
+  return {group:"Middle",module:"Middle Other",block:"middle"};
+ }
+
+ if(n.startsWith("time_embedding."))return {
+  group:"Embedding",module:"Time Embedding",block:"global"
+ };
+
+ if(n.startsWith("add_embedding."))return {
+  group:"Embedding",module:"Addition Embedding",block:"global"
+ };
+
+ if(n.startsWith("encoder_hid_proj."))return {
+  group:"Text",module:"Text Projection",block:"global"
+ };
+
+ if(n.startsWith("conv_in."))return {
+  group:"Input",module:"Input Convolution",block:"global"
+ };
+
+ if(n.startsWith("conv_out."))return {
+  group:"Output",module:"Output Convolution",block:"global"
+ };
+
+ if(n.startsWith("conv_norm_out."))return {
+  group:"Output",module:"Output Normalization",block:"global"
+ };
+
+ return {group:"Other",module:"Unclassified",block:"unknown"};
+}
+
+function classifyRole(name,shape){
+ const n=name.toLowerCase();
+
+ if(n.endsWith(".bias"))return "Bias";
+ if(n.endsWith(".weight")){
+  if(n.includes("norm") || n.includes("groupnorm") ||
+     n.includes("layer_norm") || n.includes("layernorm"))
+   return "Normalization Weight";
+
+  if(n.includes("to_q") || n.includes("q_proj"))return "Query Projection";
+  if(n.includes("to_k") || n.includes("k_proj"))return "Key Projection";
+  if(n.includes("to_v") || n.includes("v_proj"))return "Value Projection";
+  if(n.includes("to_out") || n.includes("out_proj"))return "Attention Output";
+  if(n.includes("conv"))return "Convolution Weight";
+  return "Linear / Layer Weight";
+ }
+
+ if(n.includes("norm"))return "Normalization Parameter";
+ if(n.includes("to_q"))return "Query";
+ if(n.includes("to_k"))return "Key";
+ if(n.includes("to_v"))return "Value";
+ if(n.includes("to_out"))return "Attention Output";
+
+ if(shape.length===1)return "Vector / Scale";
+ if(shape.length===2)return "Matrix";
+ if(shape.length===4)return "4D Kernel";
+ return "Other Parameter";
+}
+
+async function parseSafetensors(f){
+ const first=await f.slice(0,8).arrayBuffer();
+
+ if(first.byteLength!==8)throw new Error("文件不足 8 字节");
+
+ const headerLength=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerLength) ||
+    headerLength<2 || headerLength>64*1024*1024)
+  throw new Error("Header 长度异常");
+
+ const dataStart=8+headerLength;
+ if(dataStart>f.size)throw new Error("Header 超出文件大小");
+
+ const raw=await f.slice(8,dataStart).arrayBuffer();
+ const header=JSON.parse(new TextDecoder().decode(raw));
+
+ const list=[];
+ let params=0;
+
+ for(const [name,item] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+
+  const shape=Array.isArray(item.shape)?item.shape.map(Number):[];
+  const dtype=String(item.dtype||"UNKNOWN");
+  const offsets=item.data_offsets;
+
+  let count=1;
+  let valid=true;
+  let error="";
+
+  for(const d of shape){
+   if(!Number.isSafeInteger(d)||d<0){
+    valid=false;
+    error="Shape 异常";
+    break;
+   }
+   count*=d;
+   if(!Number.isSafeInteger(count)){
+    valid=false;
+    error="参数数量溢出";
+    break;
+   }
+  }
+
+  const unit=TYPE_SIZE[dtype];
+  let start=-1,end=-1;
+
+  if(!Array.isArray(offsets)||offsets.length!==2){
+   valid=false;
+   error="偏移格式错误";
+  }else{
+   start=Number(offsets[0]);
+   end=Number(offsets[1]);
+
+   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||
+      start<0||end<start||dataStart+end>f.size){
+    valid=false;
+    error="数据偏移非法";
+   }
+  }
+
+  if(!unit){
+   valid=false;
+   error="未知数据类型："+dtype;
+  }else if(valid&&end-start!==count*unit){
+   valid=false;
+   error="Shape 与字节数不一致";
+  }
+
+  if(Number.isSafeInteger(count))params+=count;
+
+  const module=classifyModule(name);
+
+  list.push({
+   name,shape,dtype,params:count,start,end,
+   bytes:valid?end-start:0,
+   valid,error,
+   group:module.group,
+   module:module.module,
+   block:module.block,
+   role:classifyRole(name,shape),
+   status:valid?"待检查":"异常"
+  });
+ }
+
+ const sorted=list.filter(t=>t.valid)
+  .slice().sort((a,b)=>a.start-b.start);
+
+ let lastEnd=0;
+
+ for(const t of sorted){
+  if(t.start<lastEnd){
+   t.valid=false;
+   t.status="异常";
+   t.error="数据区间重叠";
+   t.bytes=0;
+  }else{
+   lastEnd=t.end;
+  }
+ }
+
+ return {
+  tensors:list,
+  params,
+  dataStart,
+  headerBytes:dataStart,
+  valid:list.filter(t=>t.valid).length,
+  invalid:list.filter(t=>!t.valid).length
+ };
+}
+
+function renderStats(){
+ const count={
+  Encoder:0,Middle:0,Decoder:0,Attention:0
+ };
+
+ for(const t of tensors){
+  if(count[t.group]!==undefined)count[t.group]++;
+  if(t.module.includes("Attention"))count.Attention++;
+ }
+
+ $("total").textContent=fmt(tensors.length);
+ $("params").textContent=fmt(report.params);
+ $("valid").textContent=fmt(report.valid);
+ $("invalid").textContent=fmt(report.invalid);
+ $("encoder").textContent=fmt(count.Encoder);
+ $("middle").textContent=fmt(count.Middle);
+ $("decoder").textContent=fmt(count.Decoder);
+ $("attention").textContent=fmt(count.Attention);
+}
+
+function renderModules(){
+ const map={};
+
+ for(const t of tensors){
+  map[t.module]=(map[t.module]||0)+1;
+ }
+
+ const box=$("moduleStats");
+ box.innerHTML="";
+
+ Object.entries(map).sort((a,b)=>b[1]-a[1])
+ .forEach(([name,count])=>{
+  const row=document.createElement("div");
+  row.className="row";
+
+  const left=document.createElement("span");
+  left.textContent=name;
+
+  const right=document.createElement("strong");
+  right.textContent=fmt(count)+" Tensor";
+  right.className="green";
+
+  row.append(left,right);
+  box.appendChild(row);
+ });
+}
+
+function renderTable(){
+ const q=$("search").value.trim().toLowerCase();
+ const body=$("results");
+ body.innerHTML="";
+
+ const list=tensors.filter(t=>
+  (t.name+" "+t.module+" "+t.role+" "+t.dtype)
+  .toLowerCase().includes(q)
+ );
+
+ for(const t of list.slice(0,500)){
+  const tr=document.createElement("tr");
+
+  const values=[
+   t.name,
+   "["+t.shape.join(",")+"]",
+   t.dtype,
+   t.module,
+   t.role,
+   t.status
+  ];
+
+  values.forEach((value,index)=>{
+   const td=document.createElement("td");
+   td.textContent=value;
+
+   if(index===5){
+    td.className=t.valid?"green":"red";
+   }
+
+   tr.appendChild(td);
+  });
+
+  body.appendChild(tr);
+ }
+
+ if(!list.length){
+  body.innerHTML='<tr><td colspan="6">没有匹配记录</td></tr>';
+ }
+}
+
+function analyze(){
+ if(!tensors.length)return;
+
+ const valid=tensors.filter(t=>t.valid);
+ const unknown=tensors.filter(t=>t.module==="Unclassified");
+ const attention=tensors.filter(t=>t.module.includes("Attention"));
+
+ const reportData={
+  tool:"DreamLite UNet Weight Mapper V4",
+  createdAt:new Date().toISOString(),
+  model:{
+   className:"DreamLiteUNetModel",
+   inChannels:4,
+   outChannels:4,
+   blockOutChannels:[256,512,896],
+   crossAttentionDim:2304,
+   layersPerBlock:2,
+   transformerLayers:[1,2,4],
+   attentionHeadDim:[4,8,14]
+  },
+  summary:{
+   total:tensors.length,
+   valid:valid.length,
+   invalid:tensors.length-valid.length,
+   parameters:report.params,
+   encoder:tensors.filter(t=>t.group==="Encoder").length,
+   middle:tensors.filter(t=>t.group==="Middle").length,
+   decoder:tensors.filter(t=>t.group==="Decoder").length,
+   attention:attention.length,
+   unclassified:unknown.length
+  },
+  mappingMethod:"Tensor name and metadata based classification",
+  tensors:tensors.map(t=>({
+   name:t.name,
+   shape:t.shape,
+   dtype:t.dtype,
+   dataOffsets:[t.start,t.end],
+   bytes:t.bytes,
+   module:t.module,
+   group:t.group,
+   block:t.block,
+   role:t.role,
+   valid:t.valid,
+   error:t.error
+  })),
+  limitations:[
+   "This is metadata and name based structural classification.",
+   "It does not prove compatibility with the model implementation.",
+   "It does not load the weights into UNet GPU compute pipelines.",
+   "Shape-level architecture validation and inference are separate stages."
+  ]
+ };
+
+ window.mappingReport=reportData;
+
+ $("progress").style.width="100%";
+ $("progressText").textContent=
+  "映射检查完成\n"+
+  "有效 Tensor："+valid.length+"\n"+
+  "异常 Tensor："+(tensors.length-valid.length)+"\n"+
+  "未分类 Tensor："+unknown.length+"\n"+
+  "Attention Tensor："+attention.length;
+
+ $("finalStatus").textContent=
+  "🎉 Tensor 结构映射检查完成！\n"+
+  "有效 Tensor："+valid.length+"\n"+
+  "异常 Tensor："+(tensors.length-valid.length)+"\n"+
+  "Encoder："+reportData.summary.encoder+"\n"+
+  "Middle："+reportData.summary.middle+"\n"+
+  "Decoder："+reportData.summary.decoder+"\n"+
+  "Attention："+attention.length+"\n"+
+  "未分类："+unknown.length+
+  "\n\n注意：这是基于名称和元数据的结构分类，不代表权重已加载或推理通过。";
+
+ $("export").disabled=false;
+}
+
+$("modelFile").addEventListener("change",async e=>{
+ const f=e.target.files[0];
+ if(!f)return;
+
+ file=f;
+ tensors=[];
+ report=null;
+ $("analyze").disabled=true;
+ $("export").disabled=true;
+
+ $("fileStatus").textContent="正在读取 Safetensors 文件头……";
+
+ try{
+  report=await parseSafetensors(f);
+  tensors=report.tensors;
+
+  $("fileStatus").textContent=
+   "模型解析成功！\n"+
+   "文件："+f.name+"\n"+
+   "大小："+formatBytes(f.size)+"\n"+
+   "Header："+formatBytes(report.headerBytes)+"\n"+
+   "Tensor："+fmt(tensors.length)+"\n"+
+   "有效："+fmt(report.valid)+"\n"+
+   "异常："+fmt(report.invalid);
+
+  renderStats();
+  renderModules();
+  renderTable();
+
+  $("analyze").disabled=false;
+
+  $("progressText").textContent="文件解析完成，等待开始映射检查。";
+
+ }catch(err){
+  $("fileStatus").textContent="解析失败："+err.message;
+ }
+});
+
+$("analyze").addEventListener("click",analyze);
+
+$("export").addEventListener("click",()=>{
+ if(!window.mappingReport)return;
+
+ const blob=new Blob(
+  [JSON.stringify(window.mappingReport,null,2)],
+  {type:"application/json"}
+ );
+
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download="dreamlite-unet-v4-mapping-report.json";
+ a.click();
+
+ setTimeout(()=>URL.revokeObjectURL(url),2000);
+});
+
+$("search").addEventListener("input",renderTable);
+</script>
+</body>
+</html>
