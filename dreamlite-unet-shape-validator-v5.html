@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#10121c">
+<title>DreamLite Shape Validator V5</title>
+<style>
+:root{
+--bg:#10121c;--panel:#191d2b;--panel2:#22283a;
+--text:#eef1ff;--muted:#9ba6c2;--pink:#ff83bd;
+--violet:#a78bfa;--green:#62e6a7;--red:#ff7185;
+--border:#303950
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:16px;background:var(--bg);color:var(--text);
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif
+}
+.container{max-width:1100px;margin:auto}
+header,.panel{
+background:var(--panel);border:1px solid var(--border);
+border-radius:15px;padding:17px;margin-bottom:14px
+}
+header{background:linear-gradient(135deg,#30213e,#191d2b)}
+h1{font-size:22px;margin:0 0 8px}
+h2{font-size:17px;margin:0 0 13px}
+.note,.muted,small{color:var(--muted)}
+.note{font-size:12px;line-height:1.7}
+button,.filelabel{
+display:inline-block;border:0;border-radius:9px;
+padding:12px 15px;margin:4px 3px 4px 0;
+background:linear-gradient(135deg,var(--pink),var(--violet));
+color:#171321;font-weight:700;font-size:13px
+}
+button:disabled{opacity:.4}
+input[type=file]{display:none}
+input[type=search]{
+width:100%;padding:12px;background:#111725;color:white;
+border:1px solid var(--border);border-radius:9px;margin:8px 0
+}
+.stats{
+display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px
+}
+.stat{background:var(--panel2);padding:12px;border-radius:10px}
+.stat small{display:block;margin-bottom:6px}
+.stat strong{font-size:19px;overflow-wrap:anywhere}
+.status{
+background:#111725;padding:12px;border-radius:9px;
+white-space:pre-wrap;overflow-wrap:anywhere;
+font-size:13px;line-height:1.7
+}
+.row{
+display:flex;justify-content:space-between;gap:8px;
+padding:10px;background:var(--panel2);
+border-radius:9px;margin:6px 0;font-size:13px
+}
+.green{color:var(--green)}
+.red{color:var(--red)}
+.yellow{color:#ffd479}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:850px;font-size:12px}
+td,th{padding:9px;border-bottom:1px solid var(--border);text-align:left}
+th{color:var(--pink)}
+.progress{height:9px;background:#303950;border-radius:20px;overflow:hidden;margin:10px 0}
+.progress div{height:100%;width:0;background:linear-gradient(90deg,var(--pink),var(--violet))}
+@media(min-width:700px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<div class="container">
+
+<header>
+<h1>DreamLite · UNet Shape Validator V5</h1>
+<div class="muted">Safetensors 维度检查 · Weight/Bias 配对 · Attention 结构检查</div>
+<p style="color:#ff83bd">MODEL SHAPE COMPATIBILITY VALIDATOR</p>
+</header>
+
+<section class="panel">
+<h2>① 选择 UNet 权重</h2>
+<label class="filelabel" for="modelFile">选择 diffusion_pytorch_model.safetensors</label>
+<input id="modelFile" type="file" accept=".safetensors">
+<div id="fileStatus" class="status">等待选择文件……</div>
+<p class="note">本工具只读取 Safetensors 文件头，不会把整个 744MB 模型载入内存。</p>
+</section>
+
+<section class="panel">
+<h2>② 检查统计</h2>
+<div class="stats">
+<div class="stat"><small>Tensor 总数</small><strong id="total">--</strong></div>
+<div class="stat"><small>元数据有效</small><strong id="valid">--</strong></div>
+<div class="stat"><small>Shape 异常</small><strong id="bad">--</strong></div>
+<div class="stat"><small>参数总量</small><strong id="params">--</strong></div>
+<div class="stat"><small>Weight/Bias 配对</small><strong id="pairs">--</strong></div>
+<div class="stat"><small>配对异常</small><strong id="pairBad">--</strong></div>
+<div class="stat"><small>Attention 检查</small><strong id="attn">--</strong></div>
+<div class="stat"><small>卷积检查</small><strong id="conv">--</strong></div>
+</div>
+</section>
+
+<section class="panel">
+<h2>③ 检查项目</h2>
+<div class="status">
+A. Safetensors 数据偏移和字节数
+B. Tensor Shape 合法性
+C. Weight 与 Bias 输出维度配对
+D. Conv2D 四维权重结构
+E. Linear 二维权重结构
+F. GroupNorm / LayerNorm 参数维度
+G. Attention Q / K / V 输入输出维度
+H. Encoder / Middle / Decoder 模块归属
+</div>
+</section>
+
+<section class="panel">
+<h2>④ 执行检查</h2>
+<button id="run" disabled>开始 V5 Shape 兼容性检查</button>
+<button id="export" disabled>导出 V5 JSON 报告</button>
+<div class="progress"><div id="bar"></div></div>
+<div id="runStatus" class="status">等待模型导入……</div>
+</section>
+
+<section class="panel">
+<h2>⑤ 检查明细</h2>
+<input id="search" type="search" placeholder="搜索 Tensor 名称或检查结果">
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th>Tensor</th><th>Shape</th><th>类型</th>
+<th>模块</th><th>检查结果</th><th>说明</th>
+</tr>
+</thead>
+<tbody id="results">
+<tr><td colspan="6">等待导入</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section class="panel">
+<h2>⑥ 最终检查报告</h2>
+<div id="final" class="status">尚未执行检查。</div>
+</section>
+
+<section class="panel">
+<h2>检查范围说明</h2>
+<div class="note">
+V5 检查的是权重文件内部的结构一致性和部分层间维度关系。
+它不能单独证明所有维度都符合 DreamLite 的实际 Python 模型实现。
+完整架构兼容性仍需要模型源码中的具体层定义、卷积 groups、
+Attention head 配置及参数绑定规则进行核对。
+本页面不会执行 UNet 推理。
+</div>
+</section>
+
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+const SIZES={
+F64:8,F32:4,F16:2,BF16:2,
+I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1
+};
+
+let tensors=[];
+let result=null;
+let finalReport=null;
+
+function fmt(n){
+return Number(n).toLocaleString("en-US");
+}
+
+function moduleOf(name){
+const n=name.toLowerCase();
+
+if(n.startsWith("down_blocks."))return "Encoder";
+if(n.startsWith("up_blocks."))return "Decoder";
+if(n.startsWith("mid_block."))return "Middle";
+if(n.startsWith("time_embedding."))return "Time Embedding";
+if(n.startsWith("add_embedding."))return "Addition Embedding";
+if(n.startsWith("encoder_hid_proj."))return "Text Projection";
+if(n.startsWith("conv_in."))return "Input";
+if(n.startsWith("conv_out."))return "Output";
+if(n.startsWith("conv_norm_out."))return "Output Normalization";
+
+return "Other";
+}
+
+function parseFile(file){
+return new Promise(async(resolve,reject)=>{
+try{
+const first=await file.slice(0,8).arrayBuffer();
+if(first.byteLength!==8)throw Error("文件头不足8字节");
+
+const headerLength=Number(new DataView(first).getBigUint64(0,true));
+
+if(!Number.isSafeInteger(headerLength)||
+headerLength<2||headerLength>64*1024*1024)
+throw Error("Header长度异常");
+
+const dataStart=8+headerLength;
+if(dataStart>file.size)throw Error("Header超过文件大小");
+
+const raw=await file.slice(8,dataStart).arrayBuffer();
+const header=JSON.parse(new TextDecoder().decode(raw));
+
+const list=[];
+let params=0;
+
+for(const [name,item] of Object.entries(header)){
+if(name==="__metadata__")continue;
+
+const shape=Array.isArray(item.shape)?item.shape.map(Number):[];
+const dtype=String(item.dtype||"UNKNOWN");
+const offsets=item.data_offsets;
+
+let count=1;
+let error="";
+
+if(!shape.length)error="Shape 缺失";
+
+for(const d of shape){
+if(!Number.isSafeInteger(d)||d<=0){
+error="Shape 维度非法";
+break;
+}
+count*=d;
+if(!Number.isSafeInteger(count)){
+error="参数数量超出安全范围";
+break;
+}
+}
+
+const unit=SIZES[dtype];
+let start=-1,end=-1;
+
+if(!unit)error="未知数据类型："+dtype;
+
+if(!Array.isArray(offsets)||offsets.length!==2){
+error="数据偏移格式错误";
+}else{
+start=Number(offsets[0]);
+end=Number(offsets[1]);
+
+if(!Number.isSafeInteger(start)||
+!Number.isSafeInteger(end)||
+start<0||end<start||dataStart+end>file.size){
+error="数据偏移越界";
+}else if(unit&&end-start!==count*unit){
+error="Shape 与字节数不一致";
+}
+}
+
+params+=Number.isSafeInteger(count)?count:0;
+
+list.push({
+name,shape,dtype,count,start,end,
+valid:!error,
+error,
+module:moduleOf(name),
+status:error?"异常":"待检查",
+detail:error||"元数据正常"
+});
+}
+
+const sorted=list.filter(t=>t.valid)
+.sort((a,b)=>a.start-b.start);
+
+let lastEnd=0;
+
+for(const t of sorted){
+if(t.start<lastEnd){
+t.valid=false;
+t.error="Tensor 数据区间重叠";
+t.status="异常";
+t.detail=t.error;
+}else{
+lastEnd=t.end;
+}
+}
+
+resolve({
+list,params,dataStart,
+valid:list.filter(t=>t.valid).length
+});
+
+}catch(e){reject(e);}
+});
+}
+
+function pairChecks(list){
+const map=new Map();
+
+for(const t of list){
+const suffix=t.name.endsWith(".weight")?".weight":
+t.name.endsWith(".bias")?".bias":null;
+
+if(!suffix)continue;
+
+const base=t.name.slice(0,-suffix.length);
+
+if(!map.has(base))map.set(base,{});
+map.get(base)[suffix]=t;
+}
+
+let pairs=0;
+let bad=0;
+const messages=[];
+
+for(const [base,p] of map){
+if(!p[".weight"]||!p[".bias"])continue;
+
+const w=p[".weight"];
+const b=p[".bias"];
+pairs++;
+
+if(!w.valid||!b.valid)continue;
+
+let expected=null;
+
+if(w.shape.length===2||w.shape.length===4){
+expected=w.shape[0];
+}else if(w.shape.length===1){
+expected=w.shape[0];
+}
+
+if(expected!==null&&b.shape.length===1&&b.shape[0]!==expected){
+bad++;
+messages.push({
+name:base,
+status:"异常",
+detail:"Bias 长度 "+b.shape[0]+"，预期 "+expected
+});
+}
+}
+
+return {pairs,bad,messages};
+}
+
+function attentionChecks(list){
+const groups=new Map();
+
+for(const t of list){
+const n=t.name.toLowerCase();
+
+let kind=null;
+if(n.includes("to_q")||n.includes("q_proj"))kind="q";
+if(n.includes("to_k")||n.includes("k_proj"))kind="k";
+if(n.includes("to_v")||n.includes("v_proj"))kind="v";
+
+if(!kind)continue;
+
+const base=t.name.replace(/(to_q|to_k|to_v|q_proj|k_proj|v_proj)/i,"PROJECTION");
+
+if(!groups.has(base))groups.set(base,{});
+groups.get(base)[kind]=t;
+}
+
+let checked=0;
+let bad=0;
+const messages=[];
+
+for(const [base,g] of groups){
+if(!g.q||!g.k||!g.v)continue;
+if(!g.q.valid||!g.k.valid||!g.v.valid)continue;
+
+checked++;
+
+const q=g.q.shape;
+const k=g.k.shape;
+const v=g.v.shape;
+
+if(q.length===2&&k.length===2&&v.length===2){
+if(q[1]!==k[1]||k[1]!==v[1]){
+bad++;
+messages.push({
+name:base,
+status:"异常",
+detail:"Q/K/V 输入维度不一致"
+});
+}
+}else{
+messages.push({
+name:base,
+status:"需核对",
+detail:"Q/K/V 不是标准二维 Linear 权重，需结合模型实现检查"
+});
+}
+}
+
+return {checked,bad,messages};
+}
+
+function validate(){
+const list=tensors;
+
+const pair=pairChecks(list);
+const attention=attentionChecks(list);
+
+let conv=0;
+let convBad=0;
+let linear=0;
+let norm=0;
+let shapeBad=0;
+
+const messages=[];
+
+for(const t of list){
+if(!t.valid){
+shapeBad++;
+messages.push({
+name:t.name,status:"异常",detail:t.error
+});
+continue;
+}
+
+const n=t.name.toLowerCase();
+const s=t.shape;
+
+if(n.includes("conv")&&n.endsWith(".weight")){
+if(s.length!==4){
+messages.push({
+name:t.name,status:"需核对",
+detail:"卷积权重名称对应的 Shape 不是四维"
+});
+}else{
+conv++;
+}
+}
+
+if((n.includes("to_q")||n.includes("to_k")||
+n.includes("to_v")||n.includes("to_out")||
+n.includes("q_proj")||n.includes("k_proj")||
+n.includes("v_proj")||n.includes("out_proj"))&&
+n.endsWith(".weight")){
+if(s.length===2)linear++;
+else messages.push({
+name:t.name,status:"需核对",
+detail:"Attention 权重不是二维矩阵"
+});
+}
+
+if((n.includes("norm")||n.includes("groupnorm")||
+n.includes("layer_norm")||n.includes("layernorm"))&&
+n.endsWith(".weight")){
+if(s.length===1)norm++;
+else messages.push({
+name:t.name,status:"需核对",
+detail:"归一化权重不是一维向量"
+});
+}
+}
+
+convBad=messages.filter(x=>
+x.detail.includes("卷积权重")).length;
+
+return {
+total:list.length,
+valid:list.filter(t=>t.valid).length,
+shapeBad,
+pairs:pair.pairs,
+pairBad:pair.bad,
+attention,
+conv,
+convBad,
+linear,
+norm,
+messages:[...messages,...pair.messages,...attention.messages]
+};
+}
+
+function render(){
+const q=$("search").value.toLowerCase().trim();
+const body=$("results");
+body.innerHTML="";
+
+const rows=tensors.filter(t=>
+(t.name+" "+t.module+" "+t.status+" "+t.detail)
+.toLowerCase().includes(q)
+);
+
+for(const t of rows.slice(0,500)){
+const tr=document.createElement("tr");
+const vals=[
+t.name,
+"["+t.shape.join(", ")+"]",
+t.dtype,
+t.module,
+t.valid?"元数据正常":"异常",
+t.error||"等待结构配对检查"
+];
+
+vals.forEach((v,i)=>{
+const td=document.createElement("td");
+td.textContent=v;
+if(i===4)td.className=t.valid?"green":"red";
+tr.appendChild(td);
+});
+body.appendChild(tr);
+}
+
+if(!rows.length){
+body.innerHTML='<tr><td colspan="6">没有匹配记录</td></tr>';
+}
+}
+
+$("modelFile").addEventListener("change",async e=>{
+const file=e.target.files[0];
+if(!file)return;
+
+$("run").disabled=true;
+$("export").disabled=true;
+$("fileStatus").textContent="正在解析模型文件头……";
+
+try{
+result=await parseFile(file);
+tensors=result.list;
+
+$("fileStatus").textContent=
+"Safetensors 解析成功！\n"+
+"文件："+file.name+"\n"+
+"大小："+(file.size/1024/1024).toFixed(2)+" MB\n"+
+"Tensor："+fmt(tensors.length)+"\n"+
+"有效："+fmt(result.valid)+"\n"+
+"异常："+fmt(tensors.length-result.valid);
+
+$("total").textContent=fmt(tensors.length);
+$("valid").textContent=fmt(result.valid);
+$("bad").textContent=fmt(tensors.length-result.valid);
+$("params").textContent=fmt(result.params);
+
+render();
+$("run").disabled=false;
+$("runStatus").textContent="解析完成，等待执行 V5 检查。";
+
+}catch(err){
+$("fileStatus").textContent="解析失败："+err.message;
+}
+});
+
+$("run").addEventListener("click",()=>{
+if(!tensors.length)return;
+
+$("runStatus").textContent="正在检查 Tensor Shape、Weight/Bias 和 Attention……";
+
+const r=validate();
+finalReport={
+tool:"DreamLite UNet Shape Validator V5",
+createdAt:new Date().toISOString(),
+summary:r,
+tensors:tensors.map(t=>({
+name:t.name,
+shape:t.shape,
+dtype:t.dtype,
+module:t.module,
+valid:t.valid,
+error:t.error
+})),
+limitations:[
+"Metadata and dimensional consistency checks only.",
+"Not a full validation against the model source implementation.",
+"Does not bind weights to GPU UNet layers.",
+"Does not execute UNet inference."
+]
+};
+
+$("valid").textContent=fmt(r.valid);
+$("bad").textContent=fmt(r.shapeBad);
+$("pairs").textContent=fmt(r.pairs);
+$("pairBad").textContent=fmt(r.pairBad);
+$("attn").textContent=fmt(r.attention.checked)+" / "+fmt(r.attention.bad)+"异常";
+$("conv").textContent=fmt(r.conv)+" / "+fmt(r.convBad)+"异常";
+
+$("bar").style.width="100%";
+
+$("runStatus").textContent=
+"V5 检查完成！\n"+
+"有效 Tensor："+r.valid+"\n"+
+"Shape 异常："+r.shapeBad+"\n"+
+"Weight/Bias 配对："+r.pairs+"\n"+
+"配对异常："+r.pairBad+"\n"+
+"Attention 配对检查："+r.attention.checked+"\n"+
+"Attention 维度异常："+r.attention.bad+"\n"+
+"四维卷积权重："+r.conv+"\n"+
+"卷积结构异常："+r.convBad+"\n"+
+"二维 Attention Linear："+r.linear+"\n"+
+"一维归一化权重："+r.norm;
+
+$("final").textContent=
+"🎉 V5 维度检查完成！\n\n"+
+"元数据有效："+r.valid+"\n"+
+"Shape 异常："+r.shapeBad+"\n"+
+"Weight/Bias 配对："+r.pairs+"\n"+
+"配对异常："+r.pairBad+"\n"+
+"Attention 配对检查："+r.attention.checked+"\n"+
+"Attention 异常："+r.attention.bad+"\n"+
+"卷积四维权重："+r.conv+"\n"+
+"卷积结构异常："+r.convBad+"\n\n"+
+"说明：未报告异常不等于已经证明与 DreamLite 模型源码完全兼容。";
+
+$("export").disabled=false;
+});
+
+$("export").addEventListener("click",()=>{
+if(!finalReport)return;
+
+const blob=new Blob(
+[JSON.stringify(finalReport,null,2)],
+{type:"application/json"}
+);
+const url=URL.createObjectURL(blob);
+const a=document.createElement("a");
+a.href=url;
+a.download="dreamlite-unet-v5-shape-report.json";
+a.click();
+setTimeout(()=>URL.revokeObjectURL(url),2000);
+});
+
+$("search").addEventListener("input",render);
+</script>
+</body>
+</html>
