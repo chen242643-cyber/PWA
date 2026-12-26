@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.8.1 权重名称扫描</title>
+<style>
+body{background:#10111b;color:#eee;font-family:Arial;padding:16px}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;font-weight:bold}
+input{display:block;margin:14px 0;max-width:100%}
+pre,textarea{width:100%;box-sizing:border-box;background:#10111b;color:#eee;border:1px solid #555;padding:12px;white-space:pre-wrap;word-break:break-word;font-size:12px}
+textarea{height:300px}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.8.1 · 真实权重名称扫描</h2>
+<div class="card">
+<p>选择原来的 UNet Safetensors 文件</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">扫描真实权重名称</button>
+<p id="status">等待选择文件</p>
+</div>
+<div class="card">
+<h3>扫描结果</h3>
+<textarea id="result" readonly></textarea>
+<button id="copy">复制扫描结果</button>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+
+$("run").onclick=async()=>{
+ const f=$("file").files[0];
+ if(!f){$("status").textContent="请先选择Safetensors";return}
+ $("run").disabled=true;
+ try{
+  $("status").textContent="正在读取真实Header……";
+  const first=await f.slice(0,8).arrayBuffer();
+  const len=Number(new DataView(first).getBigUint64(0,true));
+  if(!Number.isSafeInteger(len)||len<=0||len>f.size-8)
+   throw Error("Header长度异常");
+
+  const H=JSON.parse(new TextDecoder().decode(
+   await f.slice(8,8+len).arrayBuffer()
+  ));
+
+  const keys=Object.keys(H).filter(k=>k!=="__metadata__");
+  const selected=keys.filter(k=>
+   /down_blocks\.0|resnet|conv1|norm1|time_emb_proj|conv_shortcut/i.test(k)
+  );
+
+  const lines=[
+   "DreamLite V6.8.1 真实权重名称扫描报告",
+   "文件："+f.name,
+   "文件大小："+f.size,
+   "Tensor总数："+keys.length,
+   "匹配项目："+selected.length,
+   "",
+   "【真实Tensor名称与Shape】",
+   ...selected.map(k=>{
+    const t=H[k];
+    return k+" | "+t.dtype+" | ["+t.shape.join(",")+"]";
+   }),
+   "",
+   "说明：以上名称直接来自Safetensors真实Header。"
+  ];
+
+  $("result").value=lines.join("\n");
+  $("status").textContent="扫描完成！";
+ }catch(e){
+  $("status").textContent="扫描失败："+e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ const t=$("result");
+ t.focus();t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按复制";
+ }
+};
+</script>
+</body>
+</html>
