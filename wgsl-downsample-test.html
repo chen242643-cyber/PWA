@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite UNet Downsample Test</title>
+<style>
+body {
+    background:#100f18;
+    color:#eee;
+    font-family:Arial,sans-serif;
+    padding:20px;
+}
+h2 { color:#ff83bd; }
+button {
+    background:#ff83bd;
+    color:#100f18;
+    border:0;
+    border-radius:8px;
+    padding:14px 22px;
+    font-weight:bold;
+}
+pre {
+    background:#201d2b;
+    padding:15px;
+    border-radius:10px;
+    white-space:pre-wrap;
+    line-height:1.6;
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite UNet Downsample</h2>
+<p>Conv2D | Stride 2 | Padding 1</p>
+<p>Input: 8 × 16 × 16 → Output: 8 × 8 × 8</p>
+
+<button onclick="runTest()">开始检测</button>
+<pre id="log">等待测试...</pre>
+
+<script>
+const output = document.getElementById("log");
+
+function log(s) {
+    output.textContent += "\n" + s;
+}
+
+async function runTest() {
+    output.textContent = "开始检测……";
+
+    let device = null;
+    const buffers = [];
+
+    try {
+        if (!navigator.gpu) {
+            throw new Error("浏览器不支持 WebGPU");
+        }
+
+        const adapter = await navigator.gpu.requestAdapter({
+            powerPreference: "high-performance"
+        });
+
+        if (!adapter) {
+            throw new Error("GPU 适配器创建失败");
+        }
+
+        device = await adapter.requestDevice();
+        log("✅ GPU 设备创建成功");
+
+        // =========================
+        // 参数
+        // =========================
+
+        const W = 16;
+        const H = 16;
+        const IC = 8;
+        const OC = 8;
+        const K = 3;
+        const STRIDE = 2;
+        const PAD = 1;
+
+        const OUT_W = Math.floor(
+            (W + 2 * PAD - K) / STRIDE
+        ) + 1;
+
+        const OUT_H = Math.floor(
+            (H + 2 * PAD - K) / STRIDE
+        ) + 1;
+
+        const INPUT_SIZE = IC * H * W;
+        const OUTPUT_SIZE = OC * OUT_H * OUT_W;
+
+        const input = new Float32Array(INPUT_SIZE);
+        const weights = new Float32Array(OC * IC * K * K);
+        const bias = new Float32Array(OC);
+
+        for (let i = 0; i < INPUT_SIZE; i++) {
+            input[i] =
+                Math.sin(i * 0.071) * 0.5 +
+                Math.cos(i * 0.023) * 0.3;
+        }
+
+        for (let i = 0; i < weights.length; i++) {
+            weights[i] = Math.sin(i * 0.13) * 0.035;
+        }
+
+        for (let i = 0; i < OC; i++) {
+            bias[i] = i * 0.01 - 0.035;
+        }
+
+        // =========================
+        // WGSL Shader
+        // =========================
+
+        const shader = `
+
+struct Params {
+    inputWidth: u32,
+    inputHeight: u32,
+    inputChannels: u32,
+    outputWidth: u32,
+    outputHeight: u32,
+    outputChannels: u32,
+    stride: u32,
+    padding: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> inputData: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read> weights: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read> bias: array<f32>;
+
+@group(0) @binding(3)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(4)
+var<uniform> params: Params;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>
+) {
+    let ox = id.x;
+    let oy = id.y;
+    let oc = id.z;
+
+    if (
+        ox >= params.outputWidth ||
+        oy >= params.outputHeight ||
+        oc >= params.outputChannels
+    ) {
+        return;
+    }
+
+    var sum = bias[oc];
+
+    for (var ic = 0u; ic < params.inputChannels; ic++) {
+        for (var ky = 0u; ky < 3u; ky++) {
+            for (var kx = 0u; kx < 3u; kx++) {
+
+                let ix =
+                    i32(ox * params.stride) +
+                    i32(kx) -
+                    i32(params.padding);
+
+                let iy =
+                    i32(oy * params.stride) +
+                    i32(ky) -
+                    i32(params.padding);
+
+                if (
+                    ix >= 0 &&
+                    iy >= 0 &&
+                    ix < i32(params.inputWidth) &&
+                    iy < i32(params.inputHeight)
+                ) {
+                    let inputIndex =
+                        (ic * params.inputHeight + u32(iy))
+                        * params.inputWidth + u32(ix);
+
+                    let weightIndex =
+                        ((oc * params.inputChannels + ic) * 3u + ky)
+                        * 3u + kx;
+
+                    sum +=
+                        inputData[inputIndex] *
+                        weights[weightIndex];
+                }
+            }
+        }
+    }
+
+    let outputIndex =
+        (oc * params.outputHeight + oy)
+        * params.outputWidth + ox;
+
+    outputData[outputIndex] = sum;
+}
+`;
+
+        const module = device.createShaderModule({
+            code: shader
+        });
+
+        const compilation = await module.getCompilationInfo();
+
+        const errors = compilation.messages.filter(
+            m => m.type === "error"
+        );
+
+        if (errors.length > 0) {
+            throw new Error(
+                errors.map(m => m.message).join("\n")
+            );
+        }
+
+        log("✅ WGSL Downsample Conv2D 着色器编译通过");
+
+        // =========================
+        // Pipeline
+        // =========================
+
+        const pipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ GPU 计算管线创建成功");
+
+        // =========================
+        // Buffers
+        // =========================
+
+        function createBuffer(data, usage) {
+            const buffer = device.createBuffer({
+                size: Math.max(4, data.byteLength),
+                usage
+            });
+
+            buffers.push(buffer);
+            device.queue.writeBuffer(buffer, 0, data);
+            return buffer;
+        }
+
+        const inputBuffer = createBuffer(
+            input,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const weightBuffer = createBuffer(
+            weights,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const biasBuffer = createBuffer(
+            bias,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const outputBuffer = device.createBuffer({
+            size: OUTPUT_SIZE * 4,
+            usage:
+                GPUBufferUsage.STORAGE |
+                GPUBufferUsage.COPY_SRC
+        });
+
+        buffers.push(outputBuffer);
+
+        const params = new Uint32Array([
+            W, H, IC,
+            OUT_W, OUT_H, OC,
+            STRIDE, PAD
+        ]);
+
+        const paramsBuffer = createBuffer(
+            params,
+            GPUBufferUsage.UNIFORM |
+            GPUBufferUsage.COPY_DST
+        );
+
+        // =========================
+        // Bind Group
+        // =========================
+
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+                {
+                    binding: 0,
+                    resource: { buffer: inputBuffer }
+                },
+                {
+                    binding: 1,
+                    resource: { buffer: weightBuffer }
+                },
+                {
+                    binding: 2,
+                    resource: { buffer: biasBuffer }
+                },
+                {
+                    binding: 3,
+                    resource: { buffer: outputBuffer }
+                },
+                {
+                    binding: 4,
+                    resource: { buffer: paramsBuffer }
+                }
+            ]
+        });
+
+        // =========================
+        // Readback
+        // =========================
+
+        const readBuffer = device.createBuffer({
+            size: OUTPUT_SIZE * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        buffers.push(readBuffer);
+
+        // =========================
+        // GPU Execution
+        // =========================
+
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+
+        pass.dispatchWorkgroups(
+            Math.ceil(OUT_W / 8),
+            Math.ceil(OUT_H / 8),
+            OC
+        );
+
+        pass.end();
+
+        encoder.copyBufferToBuffer(
+            outputBuffer,
+            0,
+            readBuffer,
+            0,
+            OUTPUT_SIZE * 4
+        );
+
+        device.queue.submit([encoder.finish()]);
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+
+        const gpuResult = new Float32Array(
+            readBuffer.getMappedRange().slice(0)
+        );
+
+        readBuffer.unmap();
+
+        log("✅ GPU Downsample Conv2D 计算完成");
+
+        // =========================
+        // CPU Reference
+        // =========================
+
+        const cpuResult = new Float32Array(OUTPUT_SIZE);
+
+        for (let oc = 0; oc < OC; oc++) {
+            for (let oy = 0; oy < OUT_H; oy++) {
+                for (let ox = 0; ox < OUT_W; ox++) {
+
+                    let sum = bias[oc];
+
+                    for (let ic = 0; ic < IC; ic++) {
+                        for (let ky = 0; ky < K; ky++) {
+                            for (let kx = 0; kx < K; kx++) {
+
+                                const ix =
+                                    ox * STRIDE + kx - PAD;
+
+                                const iy =
+                                    oy * STRIDE + ky - PAD;
+
+                                if (
+                                    ix >= 0 &&
+                                    iy >= 0 &&
+                                    ix < W &&
+                                    iy < H
+                                ) {
+                                    const inputIndex =
+                                        (ic * H + iy) * W + ix;
+
+                                    const weightIndex =
+                                        ((oc * IC + ic) * K + ky)
+                                        * K + kx;
+
+                                    sum +=
+                                        input[inputIndex] *
+                                        weights[weightIndex];
+                                }
+                            }
+                        }
+                    }
+
+                    const outputIndex =
+                        (oc * OUT_H + oy) * OUT_W + ox;
+
+                    cpuResult[outputIndex] = sum;
+                }
+            }
+        }
+
+        // =========================
+        // Compare
+        // =========================
+
+        let maxError = 0;
+
+        for (let i = 0; i < OUTPUT_SIZE; i++) {
+            const error = Math.abs(
+                cpuResult[i] - gpuResult[i]
+            );
+
+            maxError = Math.max(maxError, error);
+        }
+
+        log("GPU 与 CPU 结果对比完成");
+
+        log("输入尺寸：" + W + " × " + H);
+        log("输入通道：" + IC);
+        log("输出通道：" + OC);
+        log("卷积核：3 × 3");
+        log("Stride：" + STRIDE);
+        log("Padding：" + PAD);
+        log("输出尺寸：" + OUT_W + " × " + OUT_H);
+        log("输出数据量：" + OUTPUT_SIZE);
+        log("最大误差：" + maxError.toFixed(8));
+
+        if (
+            Number.isFinite(maxError) &&
+            maxError < 0.0001
+        ) {
+            log("🎉 DreamLite UNet Downsample 测试通过！");
+        } else {
+            log("❌ Downsample 结果验证失败");
+        }
+
+    } catch (e) {
+        log("❌ 测试失败：" + e.message);
+
+    } finally {
+        for (const buffer of buffers) {
+            try {
+                buffer.destroy();
+            } catch (e) {}
+        }
+
+        if (device) {
+            device.destroy();
+        }
+    }
+}
+
+</script>
+</body>
+</html>
