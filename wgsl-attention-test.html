@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite Attention GPU 测试</title>
+<style>
+body {
+  background:#101018;
+  color:#eee;
+  font-family:Arial,sans-serif;
+  padding:20px;
+}
+h2 { color:#ff83bd; }
+button {
+  background:#a78bfa;
+  color:#fff;
+  border:0;
+  padding:14px 24px;
+  border-radius:10px;
+  font-size:16px;
+}
+#result {
+  white-space:pre-wrap;
+  background:#20202c;
+  padding:15px;
+  border-radius:10px;
+  margin-top:20px;
+  line-height:1.7;
+}
+</style>
+</head>
+<body>
+<h2>DreamLite Attention 算子测试</h2>
+<p>测试 iPhone WebGPU 的注意力计算能力。</p>
+<button id="start">开始测试</button>
+<div id="result">等待测试……</div>
+
+<script>
+const result = document.getElementById("result");
+const button = document.getElementById("start");
+
+function log(message) {
+  result.textContent += "\n" + message;
+}
+
+button.onclick = async () => {
+  button.disabled = true;
+  result.textContent = "开始检测……";
+
+  let device;
+
+  try {
+    if (!navigator.gpu) {
+      throw new Error("当前浏览器不支持 WebGPU");
+    }
+
+    const adapter = await navigator.gpu.requestAdapter({
+      powerPreference: "high-performance"
+    });
+
+    if (!adapter) throw new Error("无法创建 GPU Adapter");
+
+    device = await adapter.requestDevice();
+    log("✅ GPU 设备创建成功");
+
+    const shader = `
+      @group(0) @binding(0)
+      var<storage, read> Q: array<f32>;
+      @group(0) @binding(1)
+      var<storage, read> K: array<f32>;
+      @group(0) @binding(2)
+      var<storage, read> V: array<f32>;
+      @group(0) @binding(3)
+      var<storage, read_write> Output: array<f32>;
+
+      @compute @workgroup_size(4, 4)
+      fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+        let qi = id.x;
+        let di = id.y;
+
+        if (qi >= 4u || di >= 4u) {
+          return;
+        }
+
+        var scores: array<f32, 4>;
+        var maxScore = -100000.0;
+
+        for (var ki = 0u; ki < 4u; ki++) {
+          var dot = 0.0;
+
+          for (var j = 0u; j < 4u; j++) {
+            dot += Q[qi * 4u + j] * K[ki * 4u + j];
+          }
+
+          let score = dot / sqrt(4.0);
+          scores[ki] = score;
+          maxScore = max(maxScore, score);
+        }
+
+        var weights: array<f32, 4>;
+        var total = 0.0;
+
+        for (var ki = 0u; ki < 4u; ki++) {
+          let value = exp(scores[ki] - maxScore);
+          weights[ki] = value;
+          total += value;
+        }
+
+        var outputValue = 0.0;
+
+        for (var ki = 0u; ki < 4u; ki++) {
+          outputValue +=
+            (weights[ki] / total) * V[ki * 4u + di];
+        }
+
+        Output[qi * 4u + di] = outputValue;
+      }
+    `;
+
+    const module = device.createShaderModule({ code: shader });
+    const compilation = await module.getCompilationInfo();
+    const errors = compilation.messages.filter(
+      item => item.type === "error"
+    );
+
+    if (errors.length) {
+      throw new Error(errors.map(e => e.message).join("\n"));
+    }
+
+    log("✅ WGSL 着色器编译通过");
+
+    const pipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: { module, entryPoint: "main" }
+    });
+
+    log("✅ GPU 计算管线创建成功");
+
+    const Q = new Float32Array([
+      1,0,1,0, 0,1,0,1,
+      1,1,0,0, 0,0,1,1
+    ]);
+
+    const K = new Float32Array([
+      1,0,0,1, 0,1,1,0,
+      1,1,0,0, 0,0,1,1
+    ]);
+
+    const V = new Float32Array([
+      1,2,3,4, 5,6,7,8,
+      2,4,6,8, 8,6,4,2
+    ]);
+
+    function makeBuffer(data) {
+      const buffer = device.createBuffer({
+        size: data.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+      });
+      device.queue.writeBuffer(buffer, 0, data);
+      return buffer;
+    }
+
+    const qBuffer = makeBuffer(Q);
+    const kBuffer = makeBuffer(K);
+    const vBuffer = makeBuffer(V);
+
+    const outputBuffer = device.createBuffer({
+      size: 64,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
+    });
+
+    const readBuffer = device.createBuffer({
+      size: 64,
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
+    });
+
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: qBuffer } },
+        { binding: 1, resource: { buffer: kBuffer } },
+        { binding: 2, resource: { buffer: vBuffer } },
+        { binding: 3, resource: { buffer: outputBuffer } }
+      ]
+    });
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(1, 1, 1);
+    pass.end();
+
+    encoder.copyBufferToBuffer(outputBuffer, 0, readBuffer, 0, 64);
+    device.queue.submit([encoder.finish()]);
+
+    log("✅ GPU Attention 计算完成");
+
+    await readBuffer.mapAsync(GPUMapMode.READ);
+    const gpuResult = new Float32Array(
+      readBuffer.getMappedRange().slice(0)
+    );
+    readBuffer.unmap();
+
+    const cpuResult = new Float32Array(16);
+
+    for (let qi = 0; qi < 4; qi++) {
+      const scores = [];
+
+      for (let ki = 0; ki < 4; ki++) {
+        let dot = 0;
+        for (let j = 0; j < 4; j++) {
+          dot += Q[qi * 4 + j] * K[ki * 4 + j];
+        }
+        scores.push(dot / Math.sqrt(4));
+      }
+
+      const maxScore = Math.max(...scores);
+      const weights = scores.map(x => Math.exp(x - maxScore));
+      const total = weights.reduce((a,b) => a+b, 0);
+
+      for (let di = 0; di < 4; di++) {
+        let sum = 0;
+        for (let ki = 0; ki < 4; ki++) {
+          sum += weights[ki] / total * V[ki * 4 + di];
+        }
+        cpuResult[qi * 4 + di] = sum;
+      }
+    }
+
+    let maxError = 0;
+    for (let i = 0; i < 16; i++) {
+      maxError = Math.max(
+        maxError,
+        Math.abs(gpuResult[i] - cpuResult[i])
+      );
+    }
+
+    log("GPU 与 CPU 结果对比完成");
+    log("最大误差：" + maxError.toFixed(8));
+
+    if (maxError < 0.001) {
+      log("✅ Scaled Dot-Product Attention 验证通过");
+      log("🎉 Attention 算子测试通过！");
+    } else {
+      log("❌ Attention 结果误差超出范围");
+    }
+
+    qBuffer.destroy();
+    kBuffer.destroy();
+    vBuffer.destroy();
+    outputBuffer.destroy();
+    readBuffer.destroy();
+
+  } catch (error) {
+    log("❌ 测试失败：" + error.message);
+  } finally {
+    if (device) device.destroy();
+    button.disabled = false;
+  }
+};
+</script>
+</body>
+</html>
