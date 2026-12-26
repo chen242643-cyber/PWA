@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V5.6</title>
+<style>
+*{box-sizing:border-box}
+body{background:#10111b;color:#eee;font-family:Arial,sans-serif;padding:16px}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px 3px;font-weight:bold}
+input{display:block;margin:12px 0;max-width:100%}
+pre,textarea{width:100%;background:#10111b;color:#eee;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px}
+textarea{height:180px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V5.6 · GPU 权重绑定</h2>
+<p class="small">读取真实配置与 Safetensors Header，生成 JSON 权重映射清单。不会上传模型，也不会执行完整推理。</p>
+
+<div class="card">
+<h3>① UNet 配置</h3>
+<input id="config" type="file" accept=".json">
+</div>
+
+<div class="card">
+<h3>② UNet 权重</h3>
+<input id="weights" type="file" accept=".safetensors">
+<button id="run">生成 GPU 权重清单</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="card">
+<h3>③ 结构检查</h3>
+<pre id="stats">等待分析</pre>
+</div>
+
+<div class="card">
+<h3>④ 映射报告</h3>
+<textarea id="report" readonly></textarea>
+<button id="copy">复制报告</button>
+<button id="download" disabled>下载 JSON 权重清单</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+let manifest=null;
+
+function category(n,shape){
+ const x=n.toLowerCase();
+
+ if(/norm|rms_norm|group_norm|layer_norm/.test(x))
+  return "NORM";
+
+ if(/attn|attention|to_q|to_k|to_v|to_out|q_proj|k_proj|v_proj/.test(x))
+  return "ATTENTION";
+
+ if(/time_emb_proj|linear|proj|fc[0-9]?/.test(x)&&shape.length===2)
+  return "LINEAR";
+
+ if(shape.length===4)
+  return "CONV2D_CANDIDATE";
+
+ if(shape.length===2)
+  return "LINEAR_CANDIDATE";
+
+ if(shape.length===1)
+  return "VECTOR_OR_BIAS";
+
+ return "OTHER";
+}
+
+function stage(n){
+ const m=n.match(/(down_blocks|up_blocks)\.(\d+)/);
+ if(m)return m[1]+"."+m[2];
+ if(n.includes("mid_block"))return "mid_block";
+ if(n.includes("conv_in"))return "input";
+ if(n.includes("conv_out"))return "output";
+ return "other";
+}
+
+function attnProjection(n){
+ const x=n.toLowerCase();
+
+ if(/\.to_q\.(weight|bias)$|\.q_proj\.(weight|bias)$/.test(x))return "Q";
+ if(/\.to_k\.(weight|bias)$|\.k_proj\.(weight|bias)$/.test(x))return "K";
+ if(/\.to_v\.(weight|bias)$|\.v_proj\.(weight|bias)$/.test(x))return "V";
+ if(/\.to_out\.\d+\.(weight|bias)$|\.out_proj\.(weight|bias)$|\.o_proj\.(weight|bias)$/.test(x))return "OUT";
+
+ return null;
+}
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ if(first.byteLength!==8)throw Error("无法读取 Safetensors 文件头");
+
+ const len=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)
+  throw Error("Safetensors Header 长度异常");
+
+ const raw=await file.slice(8,8+len).arrayBuffer();
+ return {
+  len,
+  header:JSON.parse(new TextDecoder().decode(raw))
+ };
+}
+
+function validateConfig(c){
+ if(c._class_name!=="DreamLiteUNetModel")
+  throw Error("配置不是 DreamLiteUNetModel");
+
+ if(!Array.isArray(c.block_out_channels))
+  throw Error("缺少 block_out_channels");
+
+ if(!Array.isArray(c.attention_head_dim))
+  throw Error("缺少 attention_head_dim");
+
+ return true;
+}
+
+$("run").onclick=async()=>{
+ const cf=$("config").files[0];
+ const wf=$("weights").files[0];
+
+ if(!cf||!wf){
+  $("status").textContent="请同时选择 config.json 和 Safetensors";
+  return;
+ }
+
+ $("run").disabled=true;
+ $("status").textContent="正在生成映射清单……";
+
+ try{
+  const config=JSON.parse(await cf.text());
+  validateConfig(config);
+
+  const parsed=await readHeader(wf);
+  const h=parsed.header;
+
+  const sizes={
+   F64:8,F32:4,F16:2,BF16:2,
+   I64:8,I32:4,I16:2,I8:1,
+   U8:1,BOOL:1,F8_E4M3:1,F8_E5M2:1
+  };
+
+  const tensors=[];
+  const ranges=[];
+  const counts={};
+  const stages={};
+  const attentionGroups={};
+
+  let params=0;
+  let offsetErrors=0;
+  let byteErrors=0;
+
+  for(const [name,v] of Object.entries(h)){
+   if(name==="__metadata__"||!v||!Array.isArray(v.shape))continue;
+
+   const shape=v.shape;
+   const dtype=v.dtype||"UNKNOWN";
+   const elements=shape.reduce((a,b)=>a*b,1);
+   const expected=sizes[dtype]?elements*sizes[dtype]:null;
+   const offsets=v.data_offsets;
+
+   const valid=Array.isArray(offsets)&&
+    offsets.length===2&&
+    Number.isSafeInteger(offsets[0])&&
+    Number.isSafeInteger(offsets[1])&&
+    offsets[0]>=0&&
+    offsets[1]>=offsets[0]&&
+    offsets[1]<=wf.size-8-parsed.len;
+
+   if(!valid)offsetErrors++;
+
+   const actual=valid?offsets[1]-offsets[0]:null;
+   const byteValid=expected===null?null:actual===expected;
+
+   if(byteValid===false)byteErrors++;
+
+   if(valid)ranges.push({start:offsets[0],end:offsets[1],name});
+
+   const op=category(name,shape);
+   const st=stage(name);
+   const proj=attnProjection(name);
+
+   counts[op]=(counts[op]||0)+1;
+   stages[st]=(stages[st]||0)+1;
+   params+=elements;
+
+   if(proj){
+    const parent=name.replace(
+     /\.(to_q|to_k|to_v|q_proj|k_proj|v_proj|to_out\.\d+|out_proj|o_proj)\.(weight|bias)$/i,
+     ""
+    );
+    if(!attentionGroups[parent])attentionGroups[parent]={};
+    attentionGroups[parent][proj]={
+     name,shape,dtype,offset:offsets
+    };
+   }
+
+   tensors.push({
+    name,
+    shape,
+    dtype,
+    elements,
+    category:op,
+    stage:st,
+    projection:proj,
+    data_offsets:offsets,
+    offset_valid:valid,
+    byte_length:actual,
+    expected_byte_length:expected,
+    byte_length_valid:byteValid
+   });
+  }
+
+  ranges.sort((a,b)=>a.start-b.start);
+  let overlaps=0;
+  for(let i=1;i<ranges.length;i++){
+   if(ranges[i].start<ranges[i-1].end)overlaps++;
+  }
+
+  const groups=Object.entries(attentionGroups);
+  const complete=groups.filter(([n,g])=>g.Q&&g.K&&g.V).length;
+
+  const binding={
+   format:"DreamLite-GPU-Weight-Binding",
+   version:"5.6",
+   created_at:new Date().toISOString(),
+   source:{
+    config_file:cf.name,
+    weights_file:wf.name,
+    weights_size:wf.size,
+    header_size:parsed.len
+   },
+   config:{
+    class_name:config._class_name,
+    diffusers_version:config._diffusers_version,
+    in_channels:config.in_channels,
+    out_channels:config.out_channels,
+    block_out_channels:config.block_out_channels,
+    attention_head_dim:config.attention_head_dim,
+    num_kv_heads:config.num_kv_heads,
+    cross_attention_dim:config.cross_attention_dim,
+    encoder_hid_dim:config.encoder_hid_dim,
+    layers_per_block:config.layers_per_block,
+    transformer_layers_per_block:config.transformer_layers_per_block,
+    down_block_types:config.down_block_types,
+    mid_block_type:config.mid_block_type,
+    up_block_types:config.up_block_types,
+    use_linear_projection:config.use_linear_projection,
+    use_sep_conv:config.use_sep_conv,
+    qk_norm:config.qk_norm
+   },
+   validation:{
+    tensor_count:tensors.length,
+    parameter_count:params,
+    offset_errors:offsetErrors,
+    byte_length_errors:byteErrors,
+    data_overlaps:overlaps,
+    attention_projection_groups:groups.length,
+    complete_qkv_groups:complete,
+    incomplete_qkv_groups:groups.length-complete
+   },
+   category_counts:counts,
+   stage_counts:stages,
+   attention_groups:attentionGroups,
+   tensors
+  };
+
+  manifest=binding;
+
+  const summary=`DreamLite V5.6 完成
+
+Tensor：${tensors.length}
+参数：${params.toLocaleString()}
+偏移异常：${offsetErrors}
+字节长度异常：${byteErrors}
+数据重叠：${overlaps}
+
+Attention 投影组：${groups.length}
+完整 QKV 组：${complete}
+
+算子分类：
+${Object.entries(counts).map(([k,v])=>k+"："+v).join("\n")}
+
+网络阶段：
+${Object.entries(stages).map(([k,v])=>k+"："+v).join("\n")}
+
+配置通道：
+${config.block_out_channels.join(" / ")}
+
+注意：本清单记录权重元数据和偏移，不包含权重数据本身，也不代表 GPU 推理已完成。`;
+
+  $("stats").textContent=summary;
+  $("report").value=summary;
+  $("download").disabled=false;
+  $("status").textContent="V5.6 清单生成成功！";
+
+ }catch(e){
+  $("status").textContent="失败："+e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("download").onclick=()=>{
+ if(!manifest)return;
+ const blob=new Blob(
+  [JSON.stringify(manifest,null,2)],
+  {type:"application/json"}
+ );
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download="dreamlite-v5.6-gpu-weight-binding.json";
+ a.click();
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+};
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();
+ t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按文字复制";
+ }
+};
+</script>
+</body>
+</html>
