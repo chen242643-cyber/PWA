@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.34 Mid Block GPU</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font:15px -apple-system,BlinkMacSystemFont,Arial;line-height:1.6}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#211e2d;padding:16px;border-radius:12px;margin:14px 0}
+button,input{display:block;width:100%;padding:13px;margin:12px 0;border-radius:9px}
+button{background:#ff83bd;color:#241321;border:0;font-weight:bold}
+button:disabled{opacity:.5}
+input{background:#171521;color:white;border:1px solid #555}
+textarea{width:100%;height:390px;background:#171521;color:#eee;border:1px solid #555;padding:12px;font-size:12px}
+#status{color:#71e0ad;overflow-wrap:anywhere}
+.small{font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.34 · Mid Block GPU</h2>
+
+<div class="box">
+<p>选择真实 UNet Safetensors 权重：</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="start">开始 V6.34 GPU 测试</button>
+<p id="status">等待模型文件</p>
+<p class="small">
+测试真实 BF16 权重矩阵向量运算。需要支持 WebGPU 的浏览器。
+</p>
+</div>
+
+<div class="box">
+<h3>GPU 测试报告</h3>
+<textarea id="report" readonly>等待测试</textarea>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const COMMIT="e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8";
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function f32(n){
+ return new Float32Array(n);
+}
+
+function bf16ToFloat(x){
+ const b=new ArrayBuffer(4);
+ const d=new DataView(b);
+ d.setUint16(2,x,true);
+ return d.getFloat32(0,true);
+}
+
+function makeInput(n,seed){
+ const a=new Float32Array(n);
+ let x=seed|0;
+ for(let i=0;i<n;i++){
+  x=(Math.imul(x,1664525)+1013904223)|0;
+  a[i]=(((x>>>8)/16777216)-0.5)*0.2;
+ }
+ return a;
+}
+
+function shaderSource(nIn,nOut,hasBias){
+ return `
+struct Data { values: array<f32> };
+@group(0) @binding(0) var<storage,read> W:Data;
+@group(0) @binding(1) var<storage,read> X:Data;
+@group(0) @binding(2) var<storage,read> B:Data;
+@group(0) @binding(3) var<storage,read_write> Y:Data;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let o=gid.x;
+ if(o>=${nOut}u){return;}
+ var sum:f32=0.0;
+ for(var i:u32=0u;i<${nIn}u;i=i+1u){
+  sum=sum+W.values[o*${nIn}u+i]*X.values[i];
+ }
+ ${hasBias?"sum=sum+B.values[o];":""}
+ Y.values[o]=sum;
+}`;
+}
+
+async function readTensor(file,dataStart,t){
+ const a=dataStart+t.data_offsets[0];
+ const b=dataStart+t.data_offsets[1];
+ const raw=await file.slice(a,b).arrayBuffer();
+ const count=product(t.shape);
+
+ if(t.dtype==="BF16"){
+  const dv=new DataView(raw);
+  const out=new Float32Array(count);
+  for(let i=0;i<count;i++){
+   out[i]=bf16ToFloat(dv.getUint16(i*2,true));
+  }
+  return out;
+ }
+
+ if(t.dtype==="F16"){
+  throw Error("当前V6.34不支持F16权重："+t.name);
+ }
+
+ if(t.dtype==="F32"){
+  return new Float32Array(raw);
+ }
+
+ throw Error("不支持的数据类型："+t.dtype);
+}
+
+function tensorInfo(header,name){
+ const t=header[name];
+ if(!t)throw Error("缺少权重："+name);
+ return t;
+}
+
+function addTest(list,weight,bias,label){
+ list.push({weight,bias,label});
+}
+
+function buildTests(header){
+ const list=[];
+
+ for(let r=0;r<2;r++){
+  const p=`mid_block.resnets.${r}.`;
+
+  addTest(list,p+"conv1.pointwise.weight",null,
+   `ResNet ${r} Conv1 Pointwise`);
+
+  addTest(list,p+"conv2.pointwise.weight",null,
+   `ResNet ${r} Conv2 Pointwise`);
+
+  addTest(list,p+"time_emb_proj.weight",
+   p+"time_emb_proj.bias",
+   `ResNet ${r} Time Embedding`);
+ }
+
+ for(let layer=0;layer<4;layer++){
+  const p=`mid_block.attentions.0.transformer_blocks.${layer}.`;
+
+  for(const attn of ["attn1","attn2"]){
+   for(const proj of ["to_q","to_k","to_v"]){
+    addTest(list,
+     p+attn+"."+proj+".weight",
+     null,
+     `Transformer ${layer} ${attn} ${proj}`);
+   }
+
+   addTest(list,
+    p+attn+".to_out.0.weight",
+    p+attn+".to_out.0.bias",
+    `Transformer ${layer} ${attn} Output`);
+  }
+
+  addTest(list,
+   p+"ff.net.0.proj.weight",
+   p+"ff.net.0.proj.bias",
+   `Transformer ${layer} FFN Input`);
+
+  addTest(list,
+   p+"ff.net.2.weight",
+   p+"ff.net.2.bias",
+   `Transformer ${layer} FFN Output`);
+ }
+
+ return list;
+}
+
+async function run(){
+ const file=$("file").files[0];
+ if(!file){
+  $("status").textContent="请先选择模型文件";
+  return;
+ }
+
+ const report=[];
+ const button=$("start");
+ button.disabled=true;
+
+ let device=null;
+
+ try{
+  if(!navigator.gpu){
+   throw Error("当前浏览器不支持 WebGPU");
+  }
+
+  $("status").textContent="正在初始化 GPU...";
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter)throw Error("无法取得 GPU Adapter");
+
+  device=await adapter.requestDevice();
+
+  report.push(
+   "DreamLite V6.34 Mid Block GPU 报告",
+   "",
+   "模型：DreamLiteUNetModel",
+   "源码 Commit："+COMMIT,
+   "权重文件："+file.name,
+   "文件大小："+file.size+" bytes",
+   "GPU："+(adapter.info?.description||"WebGPU Adapter"),
+   ""
+  );
+
+  $("status").textContent="解析 Safetensors Header...";
+
+  const first=await file.slice(0,8).arrayBuffer();
+  const headerSize=Number(
+   new DataView(first).getBigUint64(0,true)
+  );
+
+  if(!Number.isSafeInteger(headerSize)||
+     headerSize<=0||
+     headerSize>file.size-8||
+     headerSize>100*1024*1024){
+   throw Error("Header 长度异常");
+  }
+
+  const dataStart=8+headerSize;
+
+  const header=JSON.parse(
+   new TextDecoder().decode(
+    await file.slice(8,dataStart).arrayBuffer()
+   )
+  );
+
+  const tests=buildTests(header);
+  let passed=0;
+  let failed=0;
+  let maxError=0;
+  let maxRelative=0;
+  let totalBytes=0;
+
+  report.push("测试项目："+tests.length);
+  report.push("计算方式：真实 BF16 权重 × 合成输入");
+  report.push("CPU/GPU：独立计算");
+  report.push("");
+
+  for(let ti=0;ti<tests.length;ti++){
+   const item=tests[ti];
+
+   $("status").textContent=
+    `GPU 测试 ${ti+1}/${tests.length}：${item.label}`;
+
+   const wt=tensorInfo(header,item.weight);
+   const shape=wt.shape;
+
+   if(wt.dtype!=="BF16"){
+    throw Error("权重不是 BF16："+item.weight);
+   }
+
+   if(shape.length!==2&&shape.length!==4){
+    throw Error("不支持的矩阵 Shape："+item.weight);
+   }
+
+   const nOut=shape[0];
+   const nIn=product(shape.slice(1));
+
+   if(!Number.isSafeInteger(nIn*nOut)||
+      nIn*nOut>10000000){
+    throw Error("矩阵尺寸超出安全限制："+item.weight);
+   }
+
+   const weights=await readTensor(file,dataStart,wt);
+   totalBytes+=weights.byteLength;
+
+   let bias=new Float32Array(nOut);
+   let hasBias=false;
+
+   if(item.bias){
+    const bt=tensorInfo(header,item.bias);
+    bias=await readTensor(file,dataStart,bt);
+    if(bias.length!==nOut){
+     throw Error("Bias Shape 不匹配："+item.bias);
+    }
+    hasBias=true;
+   }
+
+   const input=makeInput(nIn,ti+17);
+
+   // CPU 独立计算
+   const cpu=new Float32Array(nOut);
+
+   for(let o=0;o<nOut;o++){
+    let sum=hasBias?bias[o]:0;
+    const base=o*nIn;
+    for(let i=0;i<nIn;i++){
+     sum+=weights[base+i]*input[i];
+    }
+    cpu[o]=sum;
+   }
+
+   // GPU 独立计算
+   const output=new Float32Array(nOut);
+
+   const wBuffer=device.createBuffer({
+    size:weights.byteLength,
+    usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+   });
+
+   const xBuffer=device.createBuffer({
+    size:input.byteLength,
+    usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+   });
+
+   const bBuffer=device.createBuffer({
+    size:bias.byteLength,
+    usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+   });
+
+   const yBuffer=device.createBuffer({
+    size:output.byteLength,
+    usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+   });
+
+   const readBuffer=device.createBuffer({
+    size:output.byteLength,
+    usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+   });
+
+   device.queue.writeBuffer(wBuffer,0,weights);
+   device.queue.writeBuffer(xBuffer,0,input);
+   device.queue.writeBuffer(bBuffer,0,bias);
+
+   const module=device.createShaderModule({
+    code:shaderSource(nIn,nOut,hasBias)
+   });
+
+   const pipeline=device.createComputePipeline({
+    layout:"auto",
+    compute:{module,entryPoint:"main"}
+   });
+
+   const bind=device.createBindGroup({
+    layout:pipeline.getBindGroupLayout(0),
+    entries:[
+     {binding:0,resource:{buffer:wBuffer}},
+     {binding:1,resource:{buffer:xBuffer}},
+     {binding:2,resource:{buffer:bBuffer}},
+     {binding:3,resource:{buffer:yBuffer}}
+    ]
+   });
+
+   const encoder=device.createCommandEncoder();
+   const pass=encoder.beginComputePass();
+   pass.setPipeline(pipeline);
+   pass.setBindGroup(0,bind);
+   pass.dispatchWorkgroups(Math.ceil(nOut/64));
+   pass.end();
+
+   encoder.copyBufferToBuffer(
+    yBuffer,0,readBuffer,0,output.byteLength
+   );
+
+   device.queue.submit([encoder.finish()]);
+
+   await readBuffer.mapAsync(GPUMapMode.READ);
+   output.set(new Float32Array(readBuffer.getMappedRange()));
+   readBuffer.unmap();
+
+   let localMax=0;
+   let localRelative=0;
+   let bad=0;
+
+   for(let i=0;i<nOut;i++){
+    const e=Math.abs(cpu[i]-output[i]);
+    const rel=e/Math.max(1,Math.abs(cpu[i]));
+
+    if(e>localMax)localMax=e;
+    if(rel>localRelative)localRelative=rel;
+
+    if(!Number.isFinite(output[i])||e>0.0001)bad++;
+   }
+
+   if(localMax>maxError)maxError=localMax;
+   if(localRelative>maxRelative)maxRelative=localRelative;
+
+   if(bad===0){
+    passed++;
+   }else{
+    failed++;
+   }
+
+   report.push(
+    `[${bad===0?"通过":"失败"}] ${item.label}`,
+    `Shape：[${shape.join(",")}]`,
+    `输入长度：${nIn}`,
+    `输出长度：${nOut}`,
+    `最大误差：${localMax}`,
+    `超限元素：${bad}`,
+    ""
+   );
+
+   wBuffer.destroy();
+   xBuffer.destroy();
+   bBuffer.destroy();
+   yBuffer.destroy();
+   readBuffer.destroy();
+  }
+
+  report.push(
+   "【最终统计】",
+   "总测试数："+tests.length,
+   "通过："+passed,
+   "失败："+failed,
+   "真实权重读取："+tests.length+" 项",
+   "权重读取数据："+(totalBytes/1024/1024).toFixed(2)+" MiB",
+   "CPU/GPU 最大误差："+maxError,
+   "最大相对误差："+maxRelative,
+   "",
+   failed===0?
+    "结果：全部 GPU 矩阵运算探针通过":
+    "结果：存在 GPU 运算误差",
+   "",
+   "【限制】",
+   "本测试使用真实 BF16 权重和合成输入。",
+   "每个矩阵独立测试，不代表完整 ResNet 或 Transformer。",
+   "尚未完成真实 GroupNorm、卷积空间运算、Softmax 和注意力串联。",
+   "尚未完成 Mid Block 连续 GPU 推理。"
+  );
+
+  $("status").textContent=
+   `完成：${passed} 通过，${failed} 失败`;
+
+ }catch(e){
+  report.push(
+   "",
+   "【测试中止】",
+   e.stack||e.message
+  );
+  $("status").textContent="测试失败："+e.message;
+ }finally{
+  if(device)device.destroy();
+  $("report").value=report.join("\n");
+  button.disabled=false;
+ }
+}
+
+$("start").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText($("report").value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  $("report").select();
+  document.execCommand("copy");
+  $("status").textContent="请长按报告复制";
+ }
+});
+</script>
+</body>
+</html>
