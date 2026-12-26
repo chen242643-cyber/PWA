@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite Conv2D Bias SiLU Test</title>
+
+<style>
+body {
+    background:#100f18;
+    color:#eee;
+    font-family:Arial,sans-serif;
+    padding:20px;
+}
+h2 {
+    color:#ff83bd;
+}
+button {
+    background:#ff83bd;
+    color:#100f18;
+    border:0;
+    border-radius:8px;
+    padding:14px 22px;
+    font-weight:bold;
+}
+pre {
+    background:#201d2b;
+    padding:15px;
+    border-radius:10px;
+    white-space:pre-wrap;
+    line-height:1.6;
+}
+</style>
+</head>
+
+<body>
+
+<h2>DreamLite Conv2D + Bias + SiLU</h2>
+
+<p>16×16 | 8 → 16 Channels | 3×3</p>
+<p>Bias：开启 | SiLU：开启</p>
+
+<button onclick="runTest()">开始检测</button>
+
+<pre id="log">等待测试...</pre>
+
+<script>
+
+const output = document.getElementById("log");
+
+function log(s) {
+    output.textContent += "\n" + s;
+}
+
+async function runTest() {
+
+    output.textContent = "开始检测……";
+
+    let device;
+    const buffers = [];
+
+    try {
+
+        if (!navigator.gpu) {
+            throw new Error("浏览器不支持 WebGPU");
+        }
+
+        const adapter = await navigator.gpu.requestAdapter({
+            powerPreference: "high-performance"
+        });
+
+        if (!adapter) {
+            throw new Error("GPU 适配器创建失败");
+        }
+
+        device = await adapter.requestDevice();
+
+        log("✅ GPU 设备创建成功");
+
+        // =========================
+        // 参数设置
+        // =========================
+
+        const W = 16;
+        const H = 16;
+        const IC = 8;
+        const OC = 16;
+        const K = 3;
+        const PAD = 1;
+
+        const input = new Float32Array(W * H * IC);
+        const weights = new Float32Array(OC * IC * K * K);
+        const bias = new Float32Array(OC);
+
+        for (let i = 0; i < input.length; i++) {
+            input[i] = Math.sin(i * 0.13) * 0.5;
+        }
+
+        for (let i = 0; i < weights.length; i++) {
+            weights[i] = Math.cos(i * 0.07) * 0.1;
+        }
+
+        for (let i = 0; i < bias.length; i++) {
+            bias[i] = i * 0.01 - 0.08;
+        }
+
+        // =========================
+        // WGSL GPU Shader
+        // =========================
+
+        const shader = `
+
+struct Params {
+    width: u32,
+    height: u32,
+    inChannels: u32,
+    outChannels: u32,
+    padding: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> input: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read> weights: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read> bias: array<f32>;
+
+@group(0) @binding(3)
+var<storage, read_write> output: array<f32>;
+
+@group(0) @binding(4)
+var<uniform> params: Params;
+
+// SiLU = x / (1 + exp(-x))
+
+fn silu(x: f32) -> f32 {
+    return x / (1.0 + exp(-x));
+}
+
+@compute @workgroup_size(8, 8, 1)
+
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>
+) {
+
+    let x = id.x;
+    let y = id.y;
+    let oc = id.z;
+
+    if (
+        x >= params.width ||
+        y >= params.height ||
+        oc >= params.outChannels
+    ) {
+        return;
+    }
+
+    // Bias initialization
+    var sum = bias[oc];
+
+    // Conv2D
+    for (var ic = 0u; ic < params.inChannels; ic++) {
+
+        for (var ky = 0u; ky < 3u; ky++) {
+
+            for (var kx = 0u; kx < 3u; kx++) {
+
+                let ix =
+                    i32(x) +
+                    i32(kx) -
+                    i32(params.padding);
+
+                let iy =
+                    i32(y) +
+                    i32(ky) -
+                    i32(params.padding);
+
+                if (
+                    ix >= 0 &&
+                    iy >= 0 &&
+                    ix < i32(params.width) &&
+                    iy < i32(params.height)
+                ) {
+
+                    let inputIndex =
+                        (ic * params.height + u32(iy))
+                        * params.width + u32(ix);
+
+                    let weightIndex =
+                        ((oc * params.inChannels + ic) * 3u + ky)
+                        * 3u + kx;
+
+                    sum +=
+                        input[inputIndex] *
+                        weights[weightIndex];
+                }
+            }
+        }
+    }
+
+    // SiLU activation
+    let activated = silu(sum);
+
+    // Output
+    let outputIndex =
+        (oc * params.height + y)
+        * params.width + x;
+
+    output[outputIndex] = activated;
+}
+
+`;
+
+        const module = device.createShaderModule({
+            code: shader
+        });
+
+        const compilation = await module.getCompilationInfo();
+
+        if (compilation.messages.some(m => m.type === "error")) {
+            throw new Error(
+                compilation.messages
+                    .map(m => m.message)
+                    .join("\n")
+            );
+        }
+
+        log("✅ WGSL Conv2D Bias SiLU 着色器编译通过");
+
+        // =========================
+        // GPU Pipeline
+        // =========================
+
+        const pipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ GPU 计算管线创建成功");
+
+        // =========================
+        // GPU Buffers
+        // =========================
+
+        function makeBuffer(data, usage) {
+
+            const buffer = device.createBuffer({
+                size: Math.max(4, data.byteLength),
+                usage: usage
+            });
+
+            buffers.push(buffer);
+
+            device.queue.writeBuffer(buffer, 0, data);
+
+            return buffer;
+        }
+
+        const storage = GPUBufferUsage.STORAGE;
+
+        const inputBuffer = makeBuffer(
+            input,
+            storage | GPUBufferUsage.COPY_DST
+        );
+
+        const weightBuffer = makeBuffer(
+            weights,
+            storage | GPUBufferUsage.COPY_DST
+        );
+
+        const biasBuffer = makeBuffer(
+            bias,
+            storage | GPUBufferUsage.COPY_DST
+        );
+
+        const outputSize = W * H * OC;
+
+        const outputBuffer = device.createBuffer({
+            size: outputSize * 4,
+            usage:
+                GPUBufferUsage.STORAGE |
+                GPUBufferUsage.COPY_SRC
+        });
+
+        buffers.push(outputBuffer);
+
+        const params = new Uint32Array([
+            W,
+            H,
+            IC,
+            OC,
+            PAD
+        ]);
+
+        const paramsBuffer = makeBuffer(
+            params,
+            GPUBufferUsage.UNIFORM |
+            GPUBufferUsage.COPY_DST
+        );
+
+        // =========================
+        // Bind Group
+        // =========================
+
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+
+            entries: [
+                {
+                    binding: 0,
+                    resource: { buffer: inputBuffer }
+                },
+                {
+                    binding: 1,
+                    resource: { buffer: weightBuffer }
+                },
+                {
+                    binding: 2,
+                    resource: { buffer: biasBuffer }
+                },
+                {
+                    binding: 3,
+                    resource: { buffer: outputBuffer }
+                },
+                {
+                    binding: 4,
+                    resource: { buffer: paramsBuffer }
+                }
+            ]
+        });
+
+        // =========================
+        // Readback Buffer
+        // =========================
+
+        const readBuffer = device.createBuffer({
+            size: outputSize * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        buffers.push(readBuffer);
+
+        // =========================
+        // GPU Execution
+        // =========================
+
+        const encoder = device.createCommandEncoder();
+
+        const pass = encoder.beginComputePass();
+
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+
+        pass.dispatchWorkgroups(
+            Math.ceil(W / 8),
+            Math.ceil(H / 8),
+            OC
+        );
+
+        pass.end();
+
+        encoder.copyBufferToBuffer(
+            outputBuffer,
+            0,
+            readBuffer,
+            0,
+            outputSize * 4
+        );
+
+        device.queue.submit([
+            encoder.finish()
+        ]);
+
+        await readBuffer.mapAsync(
+            GPUMapMode.READ
+        );
+
+        const gpuResult = new Float32Array(
+            readBuffer.getMappedRange().slice(0)
+        );
+
+        readBuffer.unmap();
+
+        log("✅ GPU Conv2D + Bias + SiLU 计算完成");
+
+        // =========================
+        // CPU Reference
+        // =========================
+
+        function siluCPU(x) {
+            return x / (1 + Math.exp(-x));
+        }
+
+        let maxError = 0;
+        let positiveCount = 0;
+        let negativeCount = 0;
+
+        for (let oc = 0; oc < OC; oc++) {
+
+            for (let y = 0; y < H; y++) {
+
+                for (let x = 0; x < W; x++) {
+
+                    let cpu = bias[oc];
+
+                    for (let ic = 0; ic < IC; ic++) {
+
+                        for (let ky = 0; ky < K; ky++) {
+
+                            for (let kx = 0; kx < K; kx++) {
+
+                                const ix = x + kx - PAD;
+                                const iy = y + ky - PAD;
+
+                                if (
+                                    ix >= 0 &&
+                                    ix < W &&
+                                    iy >= 0 &&
+                                    iy < H
+                                ) {
+
+                                    const inputIndex =
+                                        (ic * H + iy) * W + ix;
+
+                                    const weightIndex =
+                                        ((oc * IC + ic) * K + ky)
+                                        * K + kx;
+
+                                    cpu +=
+                                        input[inputIndex] *
+                                        weights[weightIndex];
+                                }
+                            }
+                        }
+                    }
+
+                    // CPU SiLU
+                    cpu = siluCPU(cpu);
+
+                    const outputIndex =
+                        (oc * H + y) * W + x;
+
+                    const actual = gpuResult[outputIndex];
+
+                    maxError = Math.max(
+                        maxError,
+                        Math.abs(cpu - actual)
+                    );
+
+                    if (actual > 0) {
+                        positiveCount++;
+                    } else if (actual < 0) {
+                        negativeCount++;
+                    }
+                }
+            }
+        }
+
+        // =========================
+        // Results
+        // =========================
+
+        log("GPU 与 CPU 结果对比完成");
+
+        log("输入尺寸：" + W + " × " + H);
+        log("输入通道：" + IC);
+        log("输出通道：" + OC);
+        log("卷积核：3 × 3");
+        log("Padding：" + PAD);
+        log("Bias：开启");
+        log("SiLU：开启");
+
+        log("输出数据量：" + outputSize);
+
+        log("正数数量：" + positiveCount);
+        log("负数数量：" + negativeCount);
+
+        log("最大误差：" + maxError.toFixed(8));
+
+        if (maxError < 0.0001) {
+
+            log("🎉 Conv2D + Bias + SiLU 算子测试通过！");
+
+        } else {
+
+            log("❌ 计算结果验证失败");
+
+        }
+
+    } catch (e) {
+
+        log("❌ 测试失败：" + e.message);
+
+    } finally {
+
+        if (device) {
+
+            for (const buffer of buffers) {
+                try {
+                    buffer.destroy();
+                } catch (e) {}
+            }
+
+            device.destroy();
+        }
+    }
+}
+
+</script>
+
+</body>
+</html>
