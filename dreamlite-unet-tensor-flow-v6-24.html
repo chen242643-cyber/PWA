@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.24 Tensor Flow Audit</title>
+<style>
+:root{
+--bg:#100f18;
+--card:#1b1926;
+--line:#393447;
+--pink:#ff83bd;
+--green:#71e0ad;
+--red:#ff7d91;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;background:var(--bg);
+color:#f5f1fa;
+font:15px -apple-system,BlinkMacSystemFont,sans-serif;
+line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h1{font-size:23px}
+h2{font-size:17px;color:var(--pink)}
+.card{
+background:var(--card);
+border:1px solid var(--line);
+border-radius:15px;
+padding:16px;margin:14px 0
+}
+button,input{
+display:block;width:100%;
+padding:13px;margin:10px 0;
+border-radius:10px;
+border:1px solid var(--line);
+background:#292536;color:white;
+font-size:15px
+}
+button{
+background:var(--pink);
+color:#241321;
+font-weight:bold;border:0
+}
+button:disabled{opacity:.5}
+pre{
+white-space:pre-wrap;
+word-break:break-word;
+background:#0b0a10;
+padding:13px;border-radius:10px;
+font-size:12px;
+max-height:75vh;overflow:auto
+}
+.small{font-size:12px;color:#aaa5b8}
+a{color:var(--pink);word-break:break-all}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V6.24</h1>
+<p>真实 UNet Tensor Flow / Skip Connection 通道审计</p>
+
+<div class="card">
+<h2>源码参考</h2>
+<p>Repository: ByteVisionLab/DreamLite</p>
+<p>Commit: e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8</p>
+<a target="_blank" href="https://github.com/ByteVisionLab/DreamLite/blob/e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8/dreamlite/models/unets/unet_2d_condition_mobile.py">
+UNet 主源码
+</a>
+<p class="small">
+本页面从真实权重名称和 Shape 提取通道信息。
+模块连接关系按照固定源码规则进行静态对照。
+不会将推导值冒充真实运行结果。
+</p>
+</div>
+
+<div class="card">
+<h2>导入模型</h2>
+
+<label>UNet config.json</label>
+<input id="cfg" type="file" accept=".json">
+
+<label>diffusion_pytorch_model.safetensors</label>
+<input id="weights" type="file" accept=".safetensors">
+
+<button id="run">开始 V6.24 审计</button>
+
+<p class="small">
+只读取 Safetensors Header，不加载完整权重。
+文件在本地浏览器中处理。
+</p>
+</div>
+
+<div class="card">
+<h2>Tensor Flow 审计报告</h2>
+<pre id="report">等待导入文件。</pre>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+const DTYPE={
+BOOL:1,U8:1,I8:1,
+F8_E4M3:1,F8_E5M2:1,
+I16:2,U16:2,F16:2,BF16:2,
+I32:4,U32:4,F32:4,
+I64:8,U64:8,F64:8
+};
+
+function log(a,s){a.push(s)}
+
+function pass(a,name,ok,detail){
+a.push((ok?"[通过] ":"[失败] ")+name+"："+detail);
+}
+
+function info(a,name,detail){
+a.push("[信息] "+name+"："+detail);
+}
+
+function unique(a){
+return [...new Set(a)].sort((x,y)=>x-y);
+}
+
+function idxList(names,re){
+const a=[];
+for(const n of names){
+const m=n.match(re);
+if(m)a.push(Number(m[1]));
+}
+return unique(a);
+}
+
+function contiguous(a){
+return a.length>0&&a.every((x,i)=>x===i);
+}
+
+function escapeRE(s){
+return s.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+}
+
+async function loadHeader(file){
+if(file.size<8)throw Error("Safetensors 文件无效");
+
+const first=await file.slice(0,8).arrayBuffer();
+const size=new DataView(first).getBigUint64(0,true);
+
+if(size>20n*1024n*1024n)throw Error("Header 超过20MiB");
+if(size>BigInt(file.size-8))throw Error("Header 超出文件大小");
+
+const n=Number(size);
+const raw=await file.slice(8,8+n).text();
+
+let header;
+try{header=JSON.parse(raw)}
+catch(e){throw Error("Header JSON解析失败："+e.message)}
+
+return{header,headerSize:n};
+}
+
+function checkIntegrity(header,file,headerSize,out){
+const entries=Object.entries(header)
+.filter(([k])=>k!=="__metadata__");
+
+const dataSize=BigInt(file.size-8-headerSize);
+const ranges=[];
+
+let valid=0,invalid=0,overlap=0;
+let params=0n,maxEnd=0n;
+
+for(const [name,t] of entries){
+let good=true;
+let start=0n,end=0n,count=0n;
+
+try{
+if(!t||typeof t!=="object")throw Error();
+if(!DTYPE[t.dtype])throw Error();
+if(!Array.isArray(t.shape))throw Error();
+if(!Array.isArray(t.data_offsets)||
+t.data_offsets.length!==2)throw Error();
+
+count=1n;
+
+for(const x of t.shape){
+if(!Number.isSafeInteger(x)||x<0)throw Error();
+count*=BigInt(x);
+}
+
+start=BigInt(t.data_offsets[0]);
+end=BigInt(t.data_offsets[1]);
+
+if(start<0n||end<start||end>dataSize)throw Error();
+
+if(end-start!==count*BigInt(DTYPE[t.dtype])){
+throw Error();
+}
+}catch(e){good=false}
+
+if(good){
+valid++;
+params+=count;
+}else invalid++;
+
+ranges.push({start,end,good,name});
+}
+
+ranges.sort((a,b)=>a.start<b.start?-1:a.start>b.start?1:0);
+
+for(const r of ranges){
+if(!r.good)continue;
+if(r.start<maxEnd)overlap++;
+if(r.end>maxEnd)maxEnd=r.end;
+}
+
+out.push("");
+out.push("【Safetensors 完整性】");
+
+info(out,"文件大小",file.size+" bytes");
+info(out,"Header",headerSize+" bytes");
+pass(out,"Tensor总数",entries.length===1075,entries.length);
+pass(out,"有效Tensor",valid===entries.length,valid+"/"+entries.length);
+pass(out,"无效Tensor",invalid===0,invalid);
+pass(out,"参数数量",params===389968388n,params.toString());
+pass(out,"数据重叠",overlap===0,overlap);
+
+return{
+names:entries.map(x=>x[0]),
+valid:invalid===0&&overlap===0,
+count:entries.length
+};
+}
+
+function shapeMap(header){
+const m={};
+for(const [name,t] of Object.entries(header)){
+if(name==="__metadata__")continue;
+if(t&&Array.isArray(t.shape))m[name]=t.shape;
+}
+return m;
+}
+
+function blockIds(names,block,kind){
+const re=new RegExp(
+"^"+escapeRE(block)+"\\."+kind+"\\.(\\d+)\\."
+);
+return idxList(names,re);
+}
+
+function findShape(map,prefix,suffix){
+const keys=Object.keys(map).filter(k=>
+k.startsWith(prefix)&&k.endsWith(suffix)
+);
+return keys.length?map[keys[0]]:null;
+}
+
+function formatShape(s){
+return s?"["+s.join(",")+"]":"未找到";
+}
+
+function convOutputChannels(map,prefix){
+const s=findShape(map,prefix,".weight");
+if(!s)return null;
+return s.length>=1?s[0]:null;
+}
+
+function auditConfig(c,out){
+out.push("");
+out.push("【一、模型配置】");
+
+const expected={
+_class_name:"DreamLiteUNetModel",
+block_out_channels:[256,512,896],
+layers_per_block:2,
+cross_attention_dim:2304,
+use_sep_conv:true,
+use_linear_projection:true
+};
+
+let ok=true;
+
+for(const [k,v] of Object.entries(expected)){
+const same=JSON.stringify(c[k])===JSON.stringify(v);
+if(!same)ok=false;
+pass(out,k,same,
+"实际 "+JSON.stringify(c[k])+
+" / 预期 "+JSON.stringify(v));
+}
+
+return ok;
+}
+
+function auditDown(names,map,c,out){
+out.push("");
+out.push("【二、Down Block Tensor 流】");
+
+let ok=true;
+let saved=1;
+const downChannels=[];
+
+for(let i=0;i<3;i++){
+const root="down_blocks."+i;
+const res=blockIds(names,root,"resnets");
+const att=blockIds(names,root,"attentions");
+const channels=c.block_out_channels[i];
+
+const resOK=res.length===2&&contiguous(res);
+const attExpected=i<2?2:2;
+const attOK=att.length===attExpected&&contiguous(att);
+
+if(!resOK||!attOK)ok=false;
+
+pass(out,root+" ResNet",resOK,
+res.length+" 个 / 预期2个");
+
+pass(out,root+" Attention",attOK,
+att.length+" 个 / 预期"+attExpected+"个");
+
+info(out,root+" 配置通道",channels);
+
+for(const r of res){
+const prefix=root+".resnets."+r;
+const dw=findShape(map,prefix+".conv1.depthwise",".weight");
+const pw=findShape(map,prefix+".conv1.pointwise",".weight");
+const conv=findShape(map,prefix+".conv1",".weight");
+
+info(out,prefix+" Depthwise",
+formatShape(dw));
+
+info(out,prefix+" Pointwise",
+formatShape(pw));
+
+if(pw&&pw.length===4){
+info(out,prefix+" Pointwise输出通道",pw[0]);
+}
+if(conv&&conv.length===4){
+info(out,prefix+" Conv输出通道",conv[0]);
+}
+}
+
+const hasDown=names.some(n=>
+n.startsWith(root+".downsamplers.")
+);
+
+const expectedDown=i<2;
+
+pass(out,root+" Downsampler",
+hasDown===expectedDown,
+hasDown?"存在":"不存在");
+
+saved+=res.length;
+if(hasDown)saved++;
+
+downChannels.push(channels);
+}
+
+info(out,"Down 阶段 Skip 保存数",saved);
+return{ok,saved,channels:downChannels};
+}
+
+function auditMid(names,map,out){
+out.push("");
+out.push("【三、Mid Block Tensor 流】");
+
+const res=blockIds(names,"mid_block","resnets");
+const att=blockIds(names,"mid_block","attentions");
+
+const resOK=res.length===2&&contiguous(res);
+const attOK=att.length===1&&contiguous(att);
+
+pass(out,"Mid ResNet",resOK,res.length+" 个");
+pass(out,"Mid Attention",attOK,att.length+" 个");
+
+for(const r of res){
+const prefix="mid_block.resnets."+r;
+const shape=findShape(map,prefix+".conv1.depthwise",".weight");
+info(out,prefix+" Depthwise",formatShape(shape));
+}
+
+return resOK&&attOK;
+}
+
+function auditUp(names,map,c,out){
+out.push("");
+out.push("【四、Up Block Tensor 流】");
+
+let ok=true;
+let popped=0;
+
+const expected=[
+{res:3,att:3,depth:4,up:true},
+{res:3,att:3,depth:2,up:true},
+{res:3,att:0,depth:0,up:false}
+];
+
+for(let i=0;i<3;i++){
+const root="up_blocks."+i;
+const exp=expected[i];
+
+const res=blockIds(names,root,"resnets");
+const att=blockIds(names,root,"attentions");
+
+const resOK=res.length===exp.res&&contiguous(res);
+const attOK=att.length===exp.att&&
+(exp.att===0||contiguous(att));
+
+const hasUp=names.some(n=>
+n.startsWith(root+".upsamplers.")
+);
+
+const upOK=hasUp===exp.up;
+
+if(!resOK||!attOK||!upOK)ok=false;
+
+pass(out,root+" ResNet",resOK,
+res.length+" 个 / 预期"+exp.res);
+
+pass(out,root+" Attention",attOK,
+att.length+" 个 / 预期"+exp.att);
+
+pass(out,root+" Upsampler",upOK,
+hasUp?"存在":"不存在");
+
+for(const r of res){
+const prefix=root+".resnets."+r;
+const dw=findShape(map,prefix+".conv1.depthwise",".weight");
+const pw=findShape(map,prefix+".conv1.pointwise",".weight");
+
+info(out,prefix+" Depthwise",formatShape(dw));
+info(out,prefix+" Pointwise",formatShape(pw));
+}
+
+for(const a of att){
+const base=root+".attentions."+a;
+const re=new RegExp(
+"^"+escapeRE(base)+
+"\\.transformer_blocks\\.(\\d+)\\."
+);
+const ti=idxList(names,re);
+
+const depthOK=ti.length===exp.depth&&contiguous(ti);
+
+if(!depthOK)ok=false;
+
+pass(out,base+" Transformer",depthOK,
+ti.length+" 层 / 预期"+exp.depth);
+}
+
+popped+=res.length;
+}
+
+return{ok,popped};
+}
+
+function auditSkip(down,up,out){
+out.push("");
+out.push("【五、Skip Connection 数量核对】");
+
+const saved=down.saved;
+const popped=up.popped;
+
+pass(out,"Down 保存",saved===9,saved+" 个");
+pass(out,"Up 弹出",popped===9,popped+" 个");
+pass(out,"数量平衡",saved===popped,
+"保存 "+saved+" / 弹出 "+popped);
+
+info(out,"注意",
+"数量平衡不代表每个Skip的真实弹出顺序与通道已经验证。");
+
+return saved===popped&&saved===9;
+}
+
+function auditOutput(names,map,out){
+out.push("");
+out.push("【六、输入输出通道】");
+
+const input=map["conv_in.weight"];
+const output=map["conv_out.weight"];
+
+const inputOK=!!input&&input.length===4&&input[1]===4;
+const outputOK=!!output&&output.length===4&&output[0]===4;
+
+pass(out,"conv_in.weight",inputOK,formatShape(input));
+pass(out,"conv_out.weight",outputOK,formatShape(output));
+
+const normW=!!map["conv_norm_out.weight"];
+const normB=!!map["conv_norm_out.bias"];
+
+pass(out,"conv_norm_out",normW&&normB,
+"Weight "+normW+" / Bias "+normB);
+
+return inputOK&&outputOK&&normW&&normB;
+}
+
+async function run(){
+const report=$("report");
+const button=$("run");
+
+button.disabled=true;
+button.textContent="正在审计...";
+
+try{
+const cf=$("cfg").files[0];
+const wf=$("weights").files[0];
+
+if(!cf||!wf){
+throw Error("请同时选择 config.json 和 safetensors");
+}
+
+const c=JSON.parse(await cf.text());
+const {header,headerSize}=await loadHeader(wf);
+
+const out=[];
+log(out,"DreamLite V6.24 Tensor Flow Audit");
+log(out,"源码 Commit: e82c28a300a7adbe0f8c3b96ac7ce299651e9bb8");
+
+const cfgOK=auditConfig(c,out);
+
+const integrity=checkIntegrity(
+header,wf,headerSize,out
+);
+
+const map=shapeMap(header);
+const names=integrity.names;
+
+const down=auditDown(names,map,c,out);
+const midOK=auditMid(names,map,out);
+const up=auditUp(names,map,c,out);
+const skipOK=auditSkip(down,up,out);
+const outputOK=auditOutput(names,map,out);
+
+const finalOK=
+cfgOK&&integrity.valid&&
+down.ok&&midOK&&up.ok&&skipOK&&outputOK;
+
+out.push("");
+out.push("【V6.24 最终结果】");
+
+pass(out,"配置",cfgOK,cfgOK?"通过":"失败");
+pass(out,"权重完整性",integrity.valid,
+integrity.valid?"通过":"失败");
+pass(out,"Down Block",down.ok,down.ok?"通过":"失败");
+pass(out,"Mid Block",midOK,midOK?"通过":"失败");
+pass(out,"Up Block",up.ok,up.ok?"通过":"失败");
+pass(out,"Skip 数量",skipOK,skipOK?"通过":"失败");
+pass(out,"输入输出",outputOK,outputOK?"通过":"失败");
+
+out.push("");
+out.push(finalOK?
+"静态 Tensor Flow 项目全部通过。":
+"存在未通过项目，请检查上方报告。");
+
+out.push("");
+out.push("【尚未验证】");
+out.push("1. 每个 Skip Tensor 的真实运行时空间尺寸。");
+out.push("2. 每个 Up ResNet 拼接前的真实通道顺序。");
+out.push("3. 完整 PyTorch forward 数值。");
+out.push("4. 完整 WebGPU UNet 前向推理。");
+out.push("5. 最终图片生成。");
+
+out.push("");
+out.push("本报告使用真实权重 Header Shape 和名称进行静态检查。");
+out.push("不代表完整模型已经执行。");
+
+report.textContent=out.join("\n");
+
+}catch(e){
+report.textContent="审计失败："+e.message;
+}finally{
+button.disabled=false;
+button.textContent="开始 V6.24 审计";
+}
+}
+
+$("run").addEventListener("click",run);
+</script>
+</body>
+</html>
