@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WGSL Conv2D Test</title>
+<style>
+body{background:#100f18;color:#fff;font-family:Arial;padding:20px}
+button{background:#a78bfa;color:#100f18;border:0;padding:14px 22px;border-radius:10px;font-size:16px}
+pre{background:#201d2b;padding:15px;border-radius:10px;white-space:pre-wrap;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>WGSL Conv2D 多通道卷积测试</h2>
+<p>测试 GPU 多输入通道、多输出通道二维卷积。</p>
+<button onclick="runTest()">开始检测</button>
+<pre id="output">等待检测……</pre>
+
+<script>
+const output=document.getElementById("output");
+
+function log(s){
+  output.textContent+="\n"+s;
+}
+
+async function runTest(){
+  output.textContent="开始检测……";
+
+  let device;
+  const buffers=[];
+
+  try{
+    if(!navigator.gpu){
+      throw new Error("当前浏览器不支持 WebGPU");
+    }
+
+    const adapter=await navigator.gpu.requestAdapter({
+      powerPreference:"high-performance"
+    });
+
+    if(!adapter){
+      throw new Error("GPU Adapter 创建失败");
+    }
+
+    device=await adapter.requestDevice();
+    log("✅ GPU 设备创建成功");
+
+    // 测试参数
+    const B=1;
+    const IC=2;
+    const OC=3;
+    const H=4;
+    const W=4;
+    const K=3;
+    const P=1;
+    const OH=4;
+    const OW=4;
+
+    const INPUT_SIZE=B*IC*H*W;
+    const WEIGHT_SIZE=OC*IC*K*K;
+    const OUTPUT_SIZE=B*OC*OH*OW;
+
+    const shader=`
+      const B:u32=1u;
+      const IC:u32=2u;
+      const OC:u32=3u;
+      const H:u32=4u;
+      const W:u32=4u;
+      const K:u32=3u;
+      const P:i32=1;
+
+      const OH:u32=4u;
+      const OW:u32=4u;
+
+      @group(0) @binding(0)
+      var<storage,read> inputData:array<f32>;
+
+      @group(0) @binding(1)
+      var<storage,read> weights:array<f32>;
+
+      @group(0) @binding(2)
+      var<storage,read> bias:array<f32>;
+
+      @group(0) @binding(3)
+      var<storage,read_write> outputData:array<f32>;
+
+      @compute @workgroup_size(64)
+      fn main(
+        @builtin(global_invocation_id) id:vec3<u32>
+      ){
+        let index=id.x;
+        let total=B*OC*OH*OW;
+
+        if(index>=total){
+          return;
+        }
+
+        let ox=index%OW;
+        let oy=(index/OW)%OH;
+        let oc=(index/(OW*OH))%OC;
+        let batch=index/(OW*OH*OC);
+
+        var sum=bias[oc];
+
+        for(var ic=0u;ic<IC;ic++){
+          for(var ky=0u;ky<K;ky++){
+            for(var kx=0u;kx<K;kx++){
+
+              let iy=i32(oy)+i32(ky)-P;
+              let ix=i32(ox)+i32(kx)-P;
+
+              if(iy>=0 && iy<i32(H) &&
+                 ix>=0 && ix<i32(W)){
+
+                let inputIndex=
+                  batch*IC*H*W+
+                  ic*H*W+
+                  u32(iy)*W+
+                  u32(ix);
+
+                let weightIndex=
+                  oc*IC*K*K+
+                  ic*K*K+
+                  ky*K+
+                  kx;
+
+                sum+=inputData[inputIndex]*
+                     weights[weightIndex];
+              }
+            }
+          }
+        }
+
+        outputData[index]=sum;
+      }
+    `;
+
+    const module=device.createShaderModule({
+      code:shader
+    });
+
+    const info=await module.getCompilationInfo();
+
+    const errors=info.messages.filter(
+      m=>m.type==="error"
+    );
+
+    if(errors.length){
+      throw new Error(
+        errors.map(e=>e.message).join("\n")
+      );
+    }
+
+    log("✅ WGSL Conv2D 着色器编译通过");
+
+    const pipeline=device.createComputePipeline({
+      layout:"auto",
+      compute:{
+        module,
+        entryPoint:"main"
+      }
+    });
+
+    log("✅ GPU 计算管线创建成功");
+
+    // 输入数据
+    const input=new Float32Array(INPUT_SIZE);
+
+    for(let i=0;i<INPUT_SIZE;i++){
+      input[i]=Math.sin(i*0.3)*0.5;
+    }
+
+    // 卷积权重
+    const weight=new Float32Array(WEIGHT_SIZE);
+
+    for(let i=0;i<WEIGHT_SIZE;i++){
+      weight[i]=Math.cos(i*0.2)*0.2;
+    }
+
+    // 偏置
+    const biasData=new Float32Array([
+      0.1,-0.2,0.3
+    ]);
+
+    function createBuffer(data,usage){
+      const buffer=device.createBuffer({
+        size:data.byteLength,
+        usage:GPUBufferUsage.STORAGE|
+              GPUBufferUsage.COPY_DST|
+              usage
+      });
+
+      device.queue.writeBuffer(buffer,0,data);
+      buffers.push(buffer);
+      return buffer;
+    }
+
+    const inputBuffer=createBuffer(input,0);
+    const weightBuffer=createBuffer(weight,0);
+    const biasBuffer=createBuffer(biasData,0);
+
+    const outputBuffer=device.createBuffer({
+      size:OUTPUT_SIZE*4,
+      usage:GPUBufferUsage.STORAGE|
+            GPUBufferUsage.COPY_SRC
+    });
+    buffers.push(outputBuffer);
+
+    const readBuffer=device.createBuffer({
+      size:OUTPUT_SIZE*4,
+      usage:GPUBufferUsage.MAP_READ|
+            GPUBufferUsage.COPY_DST
+    });
+    buffers.push(readBuffer);
+
+    const bindGroup=device.createBindGroup({
+      layout:pipeline.getBindGroupLayout(0),
+      entries:[
+        {
+          binding:0,
+          resource:{buffer:inputBuffer}
+        },
+        {
+          binding:1,
+          resource:{buffer:weightBuffer}
+        },
+        {
+          binding:2,
+          resource:{buffer:biasBuffer}
+        },
+        {
+          binding:3,
+          resource:{buffer:outputBuffer}
+        }
+      ]
+    });
+
+    const encoder=device.createCommandEncoder();
+    const pass=encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0,bindGroup);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+      outputBuffer,0,
+      readBuffer,0,
+      OUTPUT_SIZE*4
+    );
+
+    device.queue.submit([encoder.finish()]);
+
+    await readBuffer.mapAsync(GPUMapMode.READ);
+
+    const gpuResult=new Float32Array(
+      readBuffer.getMappedRange().slice(0)
+    );
+
+    readBuffer.unmap();
+
+    log("✅ GPU Conv2D 多通道卷积计算完成");
+
+    // CPU 参考计算
+    const cpuResult=new Float32Array(OUTPUT_SIZE);
+
+    for(let b=0;b<B;b++){
+      for(let oc=0;oc<OC;oc++){
+        for(let oy=0;oy<OH;oy++){
+          for(let ox=0;ox<OW;ox++){
+
+            let sum=biasData[oc];
+
+            for(let ic=0;ic<IC;ic++){
+              for(let ky=0;ky<K;ky++){
+                for(let kx=0;kx<K;kx++){
+
+                  const iy=oy+ky-P;
+                  const ix=ox+kx-P;
+
+                  if(iy>=0 && iy<H &&
+                     ix>=0 && ix<W){
+
+                    const inputIndex=
+                      b*IC*H*W+
+                      ic*H*W+
+                      iy*W+
+                      ix;
+
+                    const weightIndex=
+                      oc*IC*K*K+
+                      ic*K*K+
+                      ky*K+
+                      kx;
+
+                    sum+=input[inputIndex]*
+                         weight[weightIndex];
+                  }
+                }
+              }
+            }
+
+            const index=
+              b*OC*OH*OW+
+              oc*OH*OW+
+              oy*OW+
+              ox;
+
+            cpuResult[index]=sum;
+          }
+        }
+      }
+    }
+
+    let maxError=0;
+
+    for(let i=0;i<OUTPUT_SIZE;i++){
+      const error=Math.abs(
+        gpuResult[i]-cpuResult[i]
+      );
+
+      maxError=Math.max(maxError,error);
+    }
+
+    log("GPU 与 CPU 结果对比完成");
+    log("Batch Size："+B);
+    log("Input Channels："+IC);
+    log("Output Channels："+OC);
+    log("Kernel Size："+K+" × "+K);
+    log("Output Size："+OH+" × "+OW);
+    log("最大误差："+maxError.toFixed(8));
+
+    if(maxError<0.0001){
+      log("🎉 Conv2D 多通道卷积测试通过！");
+    }else{
+      log("❌ 卷积结果误差超出阈值");
+    }
+
+  }catch(error){
+    log("❌ 测试失败："+error.message);
+  }finally{
+    for(const buffer of buffers){
+      try{buffer.destroy();}catch(e){}
+    }
+
+    if(device){
+      device.destroy();
+    }
+  }
+}
+</script>
+
+</body>
+</html>
