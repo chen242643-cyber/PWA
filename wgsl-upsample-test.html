@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite Upsample GPU Test</title>
+<style>
+body{background:#100f18;color:#eee;font-family:Arial;padding:20px}
+button{background:#a78bfa;color:#100f18;border:0;padding:14px 24px;border-radius:10px;font-size:16px}
+pre{white-space:pre-wrap;background:#211e2c;padding:15px;border-radius:10px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>DreamLite · Upsample GPU 测试</h2>
+<p>测试 WebGPU 最近邻 2 倍上采样及 CPU 对比。</p>
+<button id="start">开始检测</button>
+<pre id="log">等待检测……</pre>
+
+<script>
+const logEl=document.getElementById("log");
+function log(s){logEl.textContent+=s+"\n";}
+
+document.getElementById("start").onclick=async()=>{
+logEl.textContent="开始检测……\n";
+
+try{
+if(!navigator.gpu)throw new Error("当前浏览器不支持 WebGPU");
+
+const adapter=await navigator.gpu.requestAdapter();
+if(!adapter)throw new Error("无法创建 GPU Adapter");
+
+const device=await adapter.requestDevice();
+log("✅ GPU 设备创建成功");
+
+const C=4,H=4,W=4;
+const OH=H*2,OW=W*2;
+const N=C*H*W,ON=C*OH*OW;
+
+const input=Float32Array.from(
+{length:N},(_,i)=>Math.sin(i*0.17)*2
+);
+const output=new Float32Array(ON);
+
+const shader=`
+struct Params{
+ channels:u32,
+ height:u32,
+ width:u32,
+ outHeight:u32,
+ outWidth:u32,
+};
+
+@group(0) @binding(0)
+var<storage,read> inputData:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read_write> outputData:array<f32>;
+
+@group(0) @binding(2)
+var<uniform> p:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let index=gid.x;
+ let total=p.channels*p.outHeight*p.outWidth;
+ if(index>=total){return;}
+
+ let x=index%p.outWidth;
+ let y=(index/p.outWidth)%p.outHeight;
+ let c=index/(p.outWidth*p.outHeight);
+
+ let srcX=x/2u;
+ let srcY=y/2u;
+
+ let srcIndex=c*p.height*p.width
+             +srcY*p.width+srcX;
+
+ outputData[index]=inputData[srcIndex];
+}`;
+
+const module=device.createShaderModule({code:shader});
+const info=await module.getCompilationInfo();
+
+if(info.messages.some(m=>m.type==="error"))
+throw new Error(info.messages.map(m=>m.message).join("\n"));
+
+log("✅ WGSL Upsample 着色器编译通过");
+
+const pipeline=device.createComputePipeline({
+layout:"auto",
+compute:{module,entryPoint:"main"}
+});
+
+log("✅ GPU 计算管线创建成功");
+
+function createBuffer(data,usage){
+const b=device.createBuffer({
+size:Math.max(16,data.byteLength),
+usage,
+mappedAtCreation:true
+});
+new Uint8Array(b.getMappedRange()).set(
+new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
+);
+b.unmap();
+return b;
+}
+
+const inputBuffer=createBuffer(input,GPUBufferUsage.STORAGE);
+
+const outputBuffer=device.createBuffer({
+size:ON*4,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+});
+
+const params=new Uint32Array([C,H,W,OH,OW]);
+const paramBuffer=createBuffer(params,GPUBufferUsage.UNIFORM);
+
+const readBuffer=device.createBuffer({
+size:ON*4,
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+});
+
+const bind=device.createBindGroup({
+layout:pipeline.getBindGroupLayout(0),
+entries:[
+{binding:0,resource:{buffer:inputBuffer}},
+{binding:1,resource:{buffer:outputBuffer}},
+{binding:2,resource:{buffer:paramBuffer}}
+]});
+
+const encoder=device.createCommandEncoder();
+const pass=encoder.beginComputePass();
+
+pass.setPipeline(pipeline);
+pass.setBindGroup(0,bind);
+pass.dispatchWorkgroups(Math.ceil(ON/64));
+pass.end();
+
+encoder.copyBufferToBuffer(
+outputBuffer,0,readBuffer,0,ON*4
+);
+
+device.queue.submit([encoder.finish()]);
+
+await readBuffer.mapAsync(GPUMapMode.READ);
+
+output.set(new Float32Array(readBuffer.getMappedRange().slice(0)));
+readBuffer.unmap();
+
+log("✅ GPU 2 倍上采样计算完成");
+
+let maxError=0;
+
+for(let c=0;c<C;c++){
+for(let y=0;y<OH;y++){
+for(let x=0;x<OW;x++){
+
+const srcX=Math.floor(x/2);
+const srcY=Math.floor(y/2);
+
+const srcIndex=c*H*W+srcY*W+srcX;
+const dstIndex=c*OH*OW+y*OW+x;
+
+const expected=input[srcIndex];
+
+maxError=Math.max(
+maxError,
+Math.abs(expected-output[dstIndex])
+);
+}
+}
+}
+
+log("GPU 与 CPU 结果对比完成");
+log("最大误差："+maxError.toFixed(8));
+
+if(maxError<0.000001){
+log("🎉 Upsample 算子测试通过！");
+}else{
+log("❌ Upsample 结果验证失败！");
+}
+
+}catch(e){
+log("❌ 测试失败："+e.message);
+}
+};
+</script>
+</body>
+</html>
