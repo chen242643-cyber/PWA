@@ -1,0 +1,896 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite UNet ResBlock Test</title>
+<style>
+body {
+    background:#100f18;
+    color:#eee;
+    font-family:Arial,sans-serif;
+    padding:20px;
+}
+h2 { color:#ff83bd; }
+button {
+    background:#ff83bd;
+    color:#100f18;
+    border:0;
+    border-radius:8px;
+    padding:14px 22px;
+    font-weight:bold;
+}
+pre {
+    background:#201d2b;
+    padding:15px;
+    border-radius:10px;
+    white-space:pre-wrap;
+    line-height:1.6;
+}
+</style>
+</head>
+
+<body>
+
+<h2>DreamLite UNet ResBlock</h2>
+<p>Conv2D → GroupNorm → SiLU → Conv2D → Residual Add</p>
+<p>Channels：8 | Resolution：16 × 16</p>
+
+<button onclick="runTest()">开始检测</button>
+<pre id="log">等待测试...</pre>
+
+<script>
+
+const output = document.getElementById("log");
+
+function log(s) {
+    output.textContent += "\n" + s;
+}
+
+async function runTest() {
+
+    output.textContent = "开始检测……";
+
+    let device = null;
+    const buffers = [];
+
+    try {
+
+        if (!navigator.gpu) {
+            throw new Error("浏览器不支持 WebGPU");
+        }
+
+        const adapter = await navigator.gpu.requestAdapter({
+            powerPreference: "high-performance"
+        });
+
+        if (!adapter) {
+            throw new Error("GPU 适配器创建失败");
+        }
+
+        device = await adapter.requestDevice();
+
+        log("✅ GPU 设备创建成功");
+
+        // ==================================
+        // 参数
+        // ==================================
+
+        const W = 16;
+        const H = 16;
+        const C = 8;
+        const K = 3;
+        const GROUPS = 4;
+        const PAD = 1;
+        const EPSILON = 0.00001;
+
+        const TOTAL = C * H * W;
+        const GROUP_SIZE = TOTAL / GROUPS;
+
+        const input = new Float32Array(TOTAL);
+
+        const weights1 = new Float32Array(C*C*K*K);
+        const weights2 = new Float32Array(C*C*K*K);
+
+        const bias1 = new Float32Array(C);
+        const bias2 = new Float32Array(C);
+
+        for (let i = 0; i < TOTAL; i++) {
+            input[i] =
+                Math.sin(i * 0.071) * 0.5 +
+                Math.cos(i * 0.023) * 0.3;
+        }
+
+        for (let i = 0; i < weights1.length; i++) {
+            weights1[i] = Math.sin(i * 0.13) * 0.035;
+            weights2[i] = Math.cos(i * 0.11) * 0.035;
+        }
+
+        for (let i = 0; i < C; i++) {
+            bias1[i] = i * 0.01 - 0.035;
+            bias2[i] = i * 0.008 - 0.025;
+        }
+
+        // ==================================
+        // Buffer 工具
+        // ==================================
+
+        function createBuffer(data, usage) {
+
+            const buffer = device.createBuffer({
+                size: Math.max(4, data.byteLength),
+                usage
+            });
+
+            buffers.push(buffer);
+
+            device.queue.writeBuffer(buffer, 0, data);
+
+            return buffer;
+        }
+
+        function createOutputBuffer() {
+
+            const buffer = device.createBuffer({
+                size: TOTAL * 4,
+                usage:
+                    GPUBufferUsage.STORAGE |
+                    GPUBufferUsage.COPY_SRC
+            });
+
+            buffers.push(buffer);
+
+            return buffer;
+        }
+
+        // 统一参数结构：32 bytes
+        const paramsData = new Uint32Array([
+            W, H, C, GROUPS, PAD, 0, 0, 0
+        ]);
+
+        const paramsBuffer = createBuffer(
+            paramsData,
+            GPUBufferUsage.UNIFORM |
+            GPUBufferUsage.COPY_DST
+        );
+
+        // ==================================
+        // GPU Buffers
+        // ==================================
+
+        const inputBuffer = createBuffer(
+            input,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const weights1Buffer = createBuffer(
+            weights1,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const weights2Buffer = createBuffer(
+            weights2,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const bias1Buffer = createBuffer(
+            bias1,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const bias2Buffer = createBuffer(
+            bias2,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const conv1Buffer = createOutputBuffer();
+        const normBuffer = createOutputBuffer();
+        const conv2Buffer = createOutputBuffer();
+        const finalBuffer = createOutputBuffer();
+
+        // ==================================
+        // Conv2D Shader
+        // ==================================
+
+        const convShader = `
+
+struct Params {
+    width: u32,
+    height: u32,
+    channels: u32,
+    groups: u32,
+    padding: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> inputData: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read> weights: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read> bias: array<f32>;
+
+@group(0) @binding(3)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(4)
+var<uniform> params: Params;
+
+@compute @workgroup_size(8, 8, 1)
+
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>
+) {
+
+    let x = id.x;
+    let y = id.y;
+    let oc = id.z;
+
+    if (
+        x >= params.width ||
+        y >= params.height ||
+        oc >= params.channels
+    ) {
+        return;
+    }
+
+    var sum = bias[oc];
+
+    for (var ic = 0u; ic < params.channels; ic++) {
+
+        for (var ky = 0u; ky < 3u; ky++) {
+
+            for (var kx = 0u; kx < 3u; kx++) {
+
+                let ix =
+                    i32(x) + i32(kx) - i32(params.padding);
+
+                let iy =
+                    i32(y) + i32(ky) - i32(params.padding);
+
+                if (
+                    ix >= 0 &&
+                    iy >= 0 &&
+                    ix < i32(params.width) &&
+                    iy < i32(params.height)
+                ) {
+
+                    let inputIndex =
+                        (ic * params.height + u32(iy))
+                        * params.width + u32(ix);
+
+                    let weightIndex =
+                        ((oc * params.channels + ic) * 3u + ky)
+                        * 3u + kx;
+
+                    sum +=
+                        inputData[inputIndex] *
+                        weights[weightIndex];
+                }
+            }
+        }
+    }
+
+    let index =
+        (oc * params.height + y) * params.width + x;
+
+    outputData[index] = sum;
+}
+
+`;
+
+        const convModule = device.createShaderModule({
+            code: convShader
+        });
+
+        const convInfo = await convModule.getCompilationInfo();
+
+        if (convInfo.messages.some(m => m.type === "error")) {
+            throw new Error(
+                convInfo.messages
+                    .filter(m => m.type === "error")
+                    .map(m => m.message)
+                    .join("\n")
+            );
+        }
+
+        log("✅ WGSL Conv2D 着色器编译通过");
+
+        const convPipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module: convModule,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ Conv2D GPU 管线创建成功");
+
+        // ==================================
+        // GroupNorm + SiLU Shader
+        // ==================================
+
+        const normShader = `
+
+struct Params {
+    width: u32,
+    height: u32,
+    channels: u32,
+    groups: u32,
+    padding: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> inputData: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(2)
+var<uniform> params: Params;
+
+fn silu(x: f32) -> f32 {
+    return x / (1.0 + exp(-x));
+}
+
+@compute @workgroup_size(1)
+
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>
+) {
+
+    let group = id.x;
+
+    if (group >= params.groups) {
+        return;
+    }
+
+    let channelsPerGroup =
+        params.channels / params.groups;
+
+    let spatial =
+        params.width * params.height;
+
+    let count =
+        channelsPerGroup * spatial;
+
+    let start =
+        group * count;
+
+    // Mean
+    var sum = 0.0;
+
+    for (var i = 0u; i < count; i++) {
+        sum += inputData[start + i];
+    }
+
+    let mean = sum / f32(count);
+
+    // Variance
+    var varianceSum = 0.0;
+
+    for (var i = 0u; i < count; i++) {
+
+        let diff =
+            inputData[start + i] - mean;
+
+        varianceSum += diff * diff;
+    }
+
+    let variance =
+        varianceSum / f32(count);
+
+    let invStd =
+        inverseSqrt(variance + 0.00001);
+
+    // GroupNorm + SiLU
+    for (var i = 0u; i < count; i++) {
+
+        let normalized =
+            (inputData[start + i] - mean) * invStd;
+
+        outputData[start + i] = silu(normalized);
+    }
+}
+
+`;
+
+        const normModule = device.createShaderModule({
+            code: normShader
+        });
+
+        const normInfo = await normModule.getCompilationInfo();
+
+        if (normInfo.messages.some(m => m.type === "error")) {
+            throw new Error(
+                normInfo.messages
+                    .filter(m => m.type === "error")
+                    .map(m => m.message)
+                    .join("\n")
+            );
+        }
+
+        log("✅ WGSL GroupNorm + SiLU 着色器编译通过");
+
+        const normPipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module: normModule,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ GroupNorm GPU 管线创建成功");
+
+        // ==================================
+        // Residual Add Shader
+        // ==================================
+
+        const addShader = `
+
+struct Params {
+    width: u32,
+    height: u32,
+    channels: u32,
+    groups: u32,
+    padding: u32,
+    p1: u32,
+    p2: u32,
+    p3: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> convData: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read> residualData: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(3)
+var<uniform> params: Params;
+
+@compute @workgroup_size(64)
+
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>
+) {
+
+    let index = id.x;
+
+    let total =
+        params.width *
+        params.height *
+        params.channels;
+
+    if (index >= total) {
+        return;
+    }
+
+    outputData[index] =
+        convData[index] + residualData[index];
+}
+
+`;
+
+        const addModule = device.createShaderModule({
+            code: addShader
+        });
+
+        const addInfo = await addModule.getCompilationInfo();
+
+        if (addInfo.messages.some(m => m.type === "error")) {
+            throw new Error(
+                addInfo.messages
+                    .filter(m => m.type === "error")
+                    .map(m => m.message)
+                    .join("\n")
+            );
+        }
+
+        log("✅ WGSL Residual Add 着色器编译通过");
+
+        const addPipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module: addModule,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ Residual Add GPU 管线创建成功");
+
+        // ==================================
+        // Bind Groups
+        // ==================================
+
+        function makeConvBind(inputBuf, weightBuf, biasBuf, outBuf) {
+
+            return device.createBindGroup({
+                layout: convPipeline.getBindGroupLayout(0),
+                entries: [
+                    {
+                        binding: 0,
+                        resource: { buffer: inputBuf }
+                    },
+                    {
+                        binding: 1,
+                        resource: { buffer: weightBuf }
+                    },
+                    {
+                        binding: 2,
+                        resource: { buffer: biasBuf }
+                    },
+                    {
+                        binding: 3,
+                        resource: { buffer: outBuf }
+                    },
+                    {
+                        binding: 4,
+                        resource: { buffer: paramsBuffer }
+                    }
+                ]
+            });
+        }
+
+        const conv1Bind = makeConvBind(
+            inputBuffer,
+            weights1Buffer,
+            bias1Buffer,
+            conv1Buffer
+        );
+
+        const normBind = device.createBindGroup({
+            layout: normPipeline.getBindGroupLayout(0),
+            entries: [
+                {
+                    binding: 0,
+                    resource: { buffer: conv1Buffer }
+                },
+                {
+                    binding: 1,
+                    resource: { buffer: normBuffer }
+                },
+                {
+                    binding: 2,
+                    resource: { buffer: paramsBuffer }
+                }
+            ]
+        });
+
+        const conv2Bind = makeConvBind(
+            normBuffer,
+            weights2Buffer,
+            bias2Buffer,
+            conv2Buffer
+        );
+
+        const addBind = device.createBindGroup({
+            layout: addPipeline.getBindGroupLayout(0),
+            entries: [
+                {
+                    binding: 0,
+                    resource: { buffer: conv2Buffer }
+                },
+                {
+                    binding: 1,
+                    resource: { buffer: inputBuffer }
+                },
+                {
+                    binding: 2,
+                    resource: { buffer: finalBuffer }
+                },
+                {
+                    binding: 3,
+                    resource: { buffer: paramsBuffer }
+                }
+            ]
+        });
+
+        // ==================================
+        // Readback
+        // ==================================
+
+        const readBuffer = device.createBuffer({
+            size: TOTAL * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        buffers.push(readBuffer);
+
+        // ==================================
+        // GPU Execution
+        // ==================================
+
+        const encoder = device.createCommandEncoder();
+
+        // Stage 1: Conv1
+        {
+            const pass = encoder.beginComputePass();
+
+            pass.setPipeline(convPipeline);
+            pass.setBindGroup(0, conv1Bind);
+
+            pass.dispatchWorkgroups(
+                Math.ceil(W / 8),
+                Math.ceil(H / 8),
+                C
+            );
+
+            pass.end();
+        }
+
+        // Stage 2: GroupNorm + SiLU
+        {
+            const pass = encoder.beginComputePass();
+
+            pass.setPipeline(normPipeline);
+            pass.setBindGroup(0, normBind);
+
+            pass.dispatchWorkgroups(GROUPS, 1, 1);
+
+            pass.end();
+        }
+
+        // Stage 3: Conv2
+        {
+            const pass = encoder.beginComputePass();
+
+            pass.setPipeline(convPipeline);
+            pass.setBindGroup(0, conv2Bind);
+
+            pass.dispatchWorkgroups(
+                Math.ceil(W / 8),
+                Math.ceil(H / 8),
+                C
+            );
+
+            pass.end();
+        }
+
+        // Stage 4: Residual Add
+        {
+            const pass = encoder.beginComputePass();
+
+            pass.setPipeline(addPipeline);
+            pass.setBindGroup(0, addBind);
+
+            pass.dispatchWorkgroups(
+                Math.ceil(TOTAL / 64),
+                1,
+                1
+            );
+
+            pass.end();
+        }
+
+        encoder.copyBufferToBuffer(
+            finalBuffer,
+            0,
+            readBuffer,
+            0,
+            TOTAL * 4
+        );
+
+        device.queue.submit([
+            encoder.finish()
+        ]);
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+
+        const gpuResult = new Float32Array(
+            readBuffer.getMappedRange().slice(0)
+        );
+
+        readBuffer.unmap();
+
+        log("✅ GPU ResBlock 全流程计算完成");
+
+        // ==================================
+        // CPU Reference
+        // ==================================
+
+        function cpuConv(src, weights, bias) {
+
+            const dst = new Float32Array(TOTAL);
+
+            for (let oc = 0; oc < C; oc++) {
+
+                for (let y = 0; y < H; y++) {
+
+                    for (let x = 0; x < W; x++) {
+
+                        let sum = bias[oc];
+
+                        for (let ic = 0; ic < C; ic++) {
+
+                            for (let ky = 0; ky < K; ky++) {
+
+                                for (let kx = 0; kx < K; kx++) {
+
+                                    const ix = x + kx - PAD;
+                                    const iy = y + ky - PAD;
+
+                                    if (
+                                        ix >= 0 &&
+                                        ix < W &&
+                                        iy >= 0 &&
+                                        iy < H
+                                    ) {
+
+                                        const inputIndex =
+                                            (ic * H + iy) * W + ix;
+
+                                        const weightIndex =
+                                            ((oc * C + ic) * K + ky)
+                                            * K + kx;
+
+                                        sum +=
+                                            src[inputIndex] *
+                                            weights[weightIndex];
+                                    }
+                                }
+                            }
+                        }
+
+                        dst[(oc * H + y) * W + x] = sum;
+                    }
+                }
+            }
+
+            return dst;
+        }
+
+        function cpuGroupNormSiLU(src) {
+
+            const dst = new Float32Array(TOTAL);
+
+            for (let g = 0; g < GROUPS; g++) {
+
+                const start = g * GROUP_SIZE;
+
+                let sum = 0;
+
+                for (let i = 0; i < GROUP_SIZE; i++) {
+                    sum += src[start + i];
+                }
+
+                const mean = sum / GROUP_SIZE;
+
+                let varianceSum = 0;
+
+                for (let i = 0; i < GROUP_SIZE; i++) {
+
+                    const diff = src[start + i] - mean;
+
+                    varianceSum += diff * diff;
+                }
+
+                const variance =
+                    varianceSum / GROUP_SIZE;
+
+                const invStd =
+                    1 / Math.sqrt(variance + EPSILON);
+
+                for (let i = 0; i < GROUP_SIZE; i++) {
+
+                    const normalized =
+                        (src[start + i] - mean) * invStd;
+
+                    const activated =
+                        normalized /
+                        (1 + Math.exp(-normalized));
+
+                    dst[start + i] = activated;
+                }
+            }
+
+            return dst;
+        }
+
+        const cpuConv1 = cpuConv(
+            input,
+            weights1,
+            bias1
+        );
+
+        const cpuNorm = cpuGroupNormSiLU(cpuConv1);
+
+        const cpuConv2 = cpuConv(
+            cpuNorm,
+            weights2,
+            bias2
+        );
+
+        const cpuFinal = new Float32Array(TOTAL);
+
+        for (let i = 0; i < TOTAL; i++) {
+            cpuFinal[i] = cpuConv2[i] + input[i];
+        }
+
+        // ==================================
+        // Compare
+        // ==================================
+
+        let maxError = 0;
+        let positiveCount = 0;
+        let negativeCount = 0;
+
+        for (let i = 0; i < TOTAL; i++) {
+
+            const error = Math.abs(
+                cpuFinal[i] - gpuResult[i]
+            );
+
+            maxError = Math.max(maxError, error);
+
+            if (gpuResult[i] > 0) {
+                positiveCount++;
+            } else if (gpuResult[i] < 0) {
+                negativeCount++;
+            }
+        }
+
+        log("GPU 与 CPU 结果对比完成");
+
+        log("输入尺寸：" + W + " × " + H);
+        log("输入通道：" + C);
+        log("Group 数量：" + GROUPS);
+        log("卷积核：3 × 3");
+        log("Conv2D 层数：2");
+        log("Bias：开启");
+        log("GroupNorm：开启");
+        log("SiLU：开启");
+        log("Residual Add：开启");
+
+        log("输出数据量：" + TOTAL);
+        log("正数数量：" + positiveCount);
+        log("负数数量：" + negativeCount);
+        log("最大误差：" + maxError.toFixed(8));
+
+        if (
+            Number.isFinite(maxError) &&
+            maxError < 0.0001
+        ) {
+            log("🎉 DreamLite UNet ResBlock 测试通过！");
+        } else {
+            log("❌ ResBlock 计算结果验证失败");
+        }
+
+    } catch (e) {
+
+        log("❌ 测试失败：" + e.message);
+
+    } finally {
+
+        for (const buffer of buffers) {
+            try {
+                buffer.destroy();
+            } catch (e) {}
+        }
+
+        if (device) {
+            device.destroy();
+        }
+    }
+}
+
+</script>
+
+</body>
+</html>
