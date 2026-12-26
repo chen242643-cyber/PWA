@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.3 Real GPU Conv2D</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px 3px;font-weight:bold}
+button:disabled{opacity:.4}
+input{display:block;margin:12px 0;max-width:100%}
+pre,textarea{width:100%;background:#10111b;color:#eee;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+textarea{height:190px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.3 · 真实权重 GPU Conv2D</h2>
+<p class="small">
+使用真实Safetensors BF16卷积权重的一部分，
+执行WebGPU Conv2D，并与CPU参考结果比较。
+这是小规模真实权重计算验证，不是完整UNet推理。
+</p>
+
+<div class="card">
+<h3>① 选择三个文件</h3>
+<p>V6.0 JSON权重绑定清单</p>
+<input id="manifest" type="file" accept=".json">
+<p>原始 UNet config.json</p>
+<input id="config" type="file" accept=".json">
+<p>真实 UNet Safetensors</p>
+<input id="weights" type="file" accept=".safetensors">
+<button id="run">开始真实 GPU Conv2D</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="card">
+<h3>② GPU计算结果</h3>
+<pre id="stats">等待测试</pre>
+</div>
+
+<div class="card">
+<h3>③ 测试报告</h3>
+<textarea id="report" readonly></textarea>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+
+function bf16ToFloat(v){
+ const b=new ArrayBuffer(4);
+ const d=new DataView(b);
+ d.setUint32(0,v<<16,true);
+ return d.getFloat32(0,true);
+}
+
+function makeInput(c,h,w){
+ const a=new Float32Array(c*h*w);
+ for(let i=0;i<a.length;i++){
+  a[i]=Math.sin(i*0.17)*0.5;
+ }
+ return a;
+}
+
+function cpuConv(input,weight,p){
+ const out=new Float32Array(p.cout*p.oh*p.ow);
+
+ for(let oc=0;oc<p.cout;oc++){
+  for(let y=0;y<p.oh;y++){
+   for(let x=0;x<p.ow;x++){
+    let sum=0;
+
+    for(let ic=0;ic<p.cin;ic++){
+     for(let ky=0;ky<p.kh;ky++){
+      for(let kx=0;kx<p.kw;kx++){
+       const ix=x+kx;
+       const iy=y+ky;
+
+       const ii=(ic*p.ih+iy)*p.iw+ix;
+       const wi=((oc*p.cin+ic)*p.kh+ky)*p.kw+kx;
+
+       sum+=input[ii]*weight[wi];
+      }
+     }
+    }
+
+    out[(oc*p.oh+y)*p.ow+x]=sum;
+   }
+  }
+ }
+ return out;
+}
+
+async function gpuConv(input,weight,p){
+ if(!navigator.gpu)throw Error("当前Safari没有提供WebGPU，请检查系统和浏览器支持");
+
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("无法创建GPU Adapter");
+
+ const device=await adapter.requestDevice();
+
+ const shader=`
+struct Params {
+ cin:u32,
+ cout:u32,
+ kh:u32,
+ kw:u32,
+ ih:u32,
+ iw:u32,
+ oh:u32,
+ ow:u32
+};
+
+@group(0) @binding(0) var<storage,read> inputData:array<f32>;
+@group(0) @binding(1) var<storage,read> weightData:array<f32>;
+@group(0) @binding(2) var<storage,read_write> outputData:array<f32>;
+@group(0) @binding(3) var<uniform> p:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let index=gid.x;
+ let total=p.cout*p.oh*p.ow;
+ if(index>=total){return;}
+
+ let x=index%p.ow;
+ let y=(index/p.ow)%p.oh;
+ let oc=index/(p.ow*p.oh);
+
+ var sum=0.0;
+
+ for(var ic=0u;ic<p.cin;ic++){
+  for(var ky=0u;ky<p.kh;ky++){
+   for(var kx=0u;kx<p.kw;kx++){
+    let ix=x+kx;
+    let iy=y+ky;
+    let ii=(ic*p.ih+iy)*p.iw+ix;
+    let wi=((oc*p.cin+ic)*p.kh+ky)*p.kw+kx;
+    sum+=inputData[ii]*weightData[wi];
+   }
+  }
+ }
+
+ outputData[index]=sum;
+}`;
+
+ const module=device.createShaderModule({code:shader});
+ const info=await module.getCompilationInfo();
+ const errors=info.messages.filter(x=>x.type==="error");
+ if(errors.length)throw Error("WGSL编译失败："+errors.map(x=>x.message).join("; "));
+
+ const pipeline=device.createComputePipeline({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+
+ function buffer(data,usage){
+  const b=device.createBuffer({
+   size:Math.max(4,Math.ceil(data.byteLength/4)*4),
+   usage,
+   mappedAtCreation:true
+  });
+  new Uint8Array(b.getMappedRange()).set(
+   new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
+  );
+  b.unmap();
+  return b;
+ }
+
+ const inputBuffer=buffer(input,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+ const weightBuffer=buffer(weight,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+
+ const outputSize=p.cout*p.oh*p.ow*4;
+ const outputBuffer=device.createBuffer({
+  size:outputSize,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ const readBuffer=device.createBuffer({
+  size:outputSize,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+
+ const params=new Uint32Array([
+  p.cin,p.cout,p.kh,p.kw,p.ih,p.iw,p.oh,p.ow
+ ]);
+
+ const paramBuffer=device.createBuffer({
+  size:params.byteLength,
+  usage:GPUBufferUsage.UNIFORM,
+  mappedAtCreation:true
+ });
+ new Uint32Array(paramBuffer.getMappedRange()).set(params);
+ paramBuffer.unmap();
+
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:inputBuffer}},
+   {binding:1,resource:{buffer:weightBuffer}},
+   {binding:2,resource:{buffer:outputBuffer}},
+   {binding:3,resource:{buffer:paramBuffer}}
+  ]
+ });
+
+ const encoder=device.createCommandEncoder();
+ const pass=encoder.beginComputePass();
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bind);
+ pass.dispatchWorkgroups(Math.ceil(p.cout*p.oh*p.ow/64));
+ pass.end();
+
+ encoder.copyBufferToBuffer(outputBuffer,0,readBuffer,0,outputSize);
+ device.queue.submit([encoder.finish()]);
+
+ await readBuffer.mapAsync(GPUMapMode.READ);
+ const gpuResult=new Float32Array(
+  readBuffer.getMappedRange().slice(0)
+ );
+ readBuffer.unmap();
+
+ inputBuffer.destroy();
+ weightBuffer.destroy();
+ outputBuffer.destroy();
+ readBuffer.destroy();
+ paramBuffer.destroy();
+ device.destroy();
+
+ return gpuResult;
+}
+
+$("run").onclick=async()=>{
+ const mf=$("manifest").files[0];
+ const cf=$("config").files[0];
+ const wf=$("weights").files[0];
+
+ if(!mf||!cf||!wf){
+  $("status").textContent="请先选择三个文件";
+  return;
+ }
+
+ $("run").disabled=true;
+ $("status").textContent="正在读取真实模型权重……";
+
+ try{
+  const manifest=JSON.parse(await mf.text());
+  const config=JSON.parse(await cf.text());
+
+  if(manifest.format!=="DreamLite-UNet-Layer-Binding"||
+     manifest.version!=="6.0"){
+   throw Error("请选择V6.0绑定清单");
+  }
+
+  if(config._class_name!=="DreamLiteUNetModel"){
+   throw Error("UNet配置类型不匹配");
+  }
+
+  if(manifest.source.weights_size!==wf.size){
+   throw Error("Safetensors文件大小与清单不一致");
+  }
+
+  const first=await wf.slice(0,8).arrayBuffer();
+  const headerSize=Number(new DataView(first).getBigUint64(0,true));
+  if(!Number.isSafeInteger(headerSize)||headerSize<=0||
+     headerSize>wf.size-8){
+   throw Error("Safetensors Header长度异常");
+  }
+
+  const header=JSON.parse(
+   new TextDecoder().decode(
+    await wf.slice(8,8+headerSize).arrayBuffer()
+   )
+  );
+
+  const dataStart=8+headerSize;
+
+  const candidates=manifest.tensors.filter(t=>
+   t.role==="CONVOLUTION"&&
+   Array.isArray(t.shape)&&t.shape.length===4&&
+   t.dtype==="BF16"&&
+   t.shape.every(x=>Number.isSafeInteger(x)&&x>0)
+  );
+
+  if(!candidates.length)throw Error("没有找到四维BF16卷积权重");
+
+  let selected=null;
+
+  for(const t of candidates){
+   const h=header[t.name];
+   if(!h||h.dtype!=="BF16")continue;
+   if(JSON.stringify(h.shape)!==JSON.stringify(t.shape))continue;
+   if(!Array.isArray(h.data_offsets))continue;
+   selected={tensor:t,header:h};
+   break;
+  }
+
+  if(!selected)throw Error("找不到匹配的真实BF16卷积Tensor");
+
+  const t=selected.tensor;
+  const h=selected.header;
+  const [outChannels,inChannels,kh,kw]=h.shape;
+
+  const cin=Math.min(4,inChannels);
+  const cout=Math.min(4,outChannels);
+
+  if(cin<1||cout<1)throw Error("卷积通道数量异常");
+
+  const ih=Math.max(5,kh+2);
+  const iw=Math.max(5,kw+2);
+  const oh=ih-kh+1;
+  const ow=iw-kw+1;
+
+  const count=cout*cin*kh*kw;
+  const byteStart=dataStart+h.data_offsets[0];
+  const byteLength=count*2;
+
+  if(byteStart+byteLength>wf.size){
+   throw Error("卷积权重数据超出文件范围");
+  }
+
+  $("status").textContent="正在转换真实BF16卷积权重……";
+
+  const raw=await wf.slice(byteStart,byteStart+byteLength).arrayBuffer();
+  const view=new DataView(raw);
+  const weight=new Float32Array(count);
+
+  for(let i=0;i<count;i++){
+   weight[i]=bf16ToFloat(view.getUint16(i*2,true));
+  }
+
+  const input=makeInput(cin,ih,iw);
+  const p={cin,cout,kh,kw,ih,iw,oh,ow};
+
+  $("status").textContent="CPU参考计算中……";
+  const cpu=cpuConv(input,weight,p);
+
+  $("status").textContent="WebGPU真实权重卷积计算中……";
+  const gpu=await gpuConv(input,weight,p);
+
+  let maxError=0;
+  let failed=0;
+
+  for(let i=0;i<cpu.length;i++){
+   const error=Math.abs(cpu[i]-gpu[i]);
+   maxError=Math.max(maxError,error);
+   if(error>0.01)failed++;
+  }
+
+  const passed=failed===0;
+
+  const report=[
+   "DreamLite V6.3 真实权重 GPU Conv2D 报告",
+   "",
+   "结果："+(passed?"GPU卷积计算通过":"GPU与CPU结果不一致"),
+   "真实Tensor："+t.name,
+   "原始Shape："+JSON.stringify(h.shape),
+   "数据类型："+h.dtype,
+   "",
+   "测试通道：",
+   "输入通道："+cin+"/"+inChannels,
+   "输出通道："+cout+"/"+outChannels,
+   "卷积核："+kh+"×"+kw,
+   "输入尺寸："+ih+"×"+iw,
+   "输出尺寸："+oh+"×"+ow,
+   "",
+   "输出元素："+cpu.length,
+   "最大误差："+maxError.toExponential(6),
+   "误差超限："+failed,
+   "",
+   "BF16权重转换：通过",
+   "GPU Conv2D计算："+(passed?"通过":"未通过"),
+   "",
+   "注意：",
+   "本测试使用真实模型卷积权重的局部通道块。",
+   "输入数据是测试输入，不是完整UNet上一层的输出。",
+   "尚未执行完整卷积层、Attention或完整UNet推理。"
+  ].join("\n");
+
+  $("stats").textContent=report;
+  $("report").value=report;
+  $("status").textContent=passed?
+   "V6.3真实权重GPU卷积测试通过！":
+   "计算完成，请检查误差报告。";
+
+ }catch(e){
+  $("status").textContent="失败："+e.message;
+  $("stats").textContent=e.stack||e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告文字复制";
+ }
+};
+</script>
+</body>
+</html>
