@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.40 GPU Chain Repair</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:#10121a;color:#e8eaf2;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#a78bfa}
+.card{
+ background:#1b1e2b;border:1px solid #34384c;
+ border-radius:14px;padding:15px;margin:12px 0
+}
+button{
+ width:100%;padding:14px;border:0;border-radius:10px;
+ background:#8b5cf6;color:white;font-size:15px;font-weight:600
+}
+button:disabled{opacity:.5}
+input{
+ width:100%;padding:12px;background:#282c3d;
+ color:white;border-radius:8px
+}
+.small{font-size:12px;color:#aeb4c8;line-height:1.8}
+#log{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ font-size:12px;line-height:1.7;color:#cbd5e1
+}
+progress{width:100%;height:18px}
+.pass{color:#86efac}
+.fail{color:#fca5a5}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.40</h2>
+
+<div class="small">
+GPU 四阶段数据链路修复与逐级验证<br>
+真实 BF16 权重 · WebGPU · 独立回读 · CPU/GPU比较
+</div>
+
+<div class="card">
+<b>选择模型权重</b>
+<p class="small">diffusion_pytorch_model.safetensors</p>
+<input id="file" type="file" accept=".safetensors">
+<br><br>
+<button id="run">开始 V6.40 测试</button>
+</div>
+
+<div class="card">
+<b>测试进度</b>
+<progress id="progress" value="0" max="100"></progress>
+<div id="percent" class="small">0%</div>
+</div>
+
+<div class="card">
+<b>测试报告</b>
+<div id="log">等待模型文件……</div>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const log=$("log");
+
+const PREFIX="mid_block.attentions.0.transformer_blocks.";
+
+const DIM=896;
+const QDIM=896;
+const KVDIM=64;
+const CONTEXT=2304;
+const HEAD_DIM=64;
+const FF_IN=5376;
+const FF_OUT=2688;
+
+let device=null;
+let buffers=[];
+let busy=false;
+
+function say(s){
+ log.textContent+=s+"\n";
+ log.scrollTop=log.scrollHeight;
+}
+
+function fail(s){
+ throw new Error(s);
+}
+
+function progress(v){
+ $("progress").value=v;
+ $("percent").textContent=v.toFixed(1)+"%";
+}
+
+function shape(a){
+ return "["+a.join(",")+"]";
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function align4(n){
+ return Math.ceil(n/4)*4;
+}
+
+function fmt(n){
+ return (n/1048576).toFixed(2)+" MiB";
+}
+
+function createBuffer(size,usage){
+ const b=device.createBuffer({
+  size:align4(size),
+  usage
+ });
+ buffers.push(b);
+ return b;
+}
+
+/* 明确使用 ArrayBuffer + byteOffset 上传 */
+function uploadBuffer(data,usage){
+ const b=createBuffer(data.byteLength,usage);
+
+ device.queue.writeBuffer(
+  b,
+  0,
+  data.buffer,
+  data.byteOffset,
+  data.byteLength
+ );
+
+ return b;
+}
+
+function checkShape(header,name,expected){
+
+ const t=header[name];
+
+ if(!t)fail("缺少Tensor："+name);
+
+ if(shape(t.shape)!==shape(expected)){
+  fail(
+   "Shape错误："+name+
+   "\n实际："+shape(t.shape)+
+   "\n预期："+shape(expected)
+  );
+ }
+
+ if(t.dtype!=="BF16"){
+  fail("非BF16 Tensor："+name);
+ }
+
+ const bytes=t.data_offsets[1]-t.data_offsets[0];
+
+ if(bytes!==product(expected)*2){
+  fail("Tensor字节长度错误："+name);
+ }
+
+ return t;
+}
+
+function readRawTensor(file,base,t){
+
+ const start=base+Number(t.data_offsets[0]);
+ const end=base+Number(t.data_offsets[1]);
+
+ if(start<0||end>file.byteLength||end<start){
+  fail("Tensor偏移越界");
+ }
+
+ return new Uint8Array(file.slice(start,end));
+}
+
+function specsForLayer(i){
+
+ const p=PREFIX+i+".";
+
+ return [
+  ["norm1.weight",[DIM]],
+  ["norm1.bias",[DIM]],
+
+  ["attn1.to_q.weight",[QDIM,QDIM]],
+  ["attn1.to_k.weight",[KVDIM,QDIM]],
+  ["attn1.to_v.weight",[KVDIM,QDIM]],
+  ["attn1.to_out.0.weight",[QDIM,QDIM]],
+  ["attn1.to_out.0.bias",[QDIM]],
+  ["attn1.norm_q.weight",[HEAD_DIM]],
+  ["attn1.norm_k.weight",[HEAD_DIM]],
+
+  ["norm2.weight",[DIM]],
+  ["norm2.bias",[DIM]],
+
+  ["attn2.to_q.weight",[QDIM,QDIM]],
+  ["attn2.to_k.weight",[KVDIM,CONTEXT]],
+  ["attn2.to_v.weight",[KVDIM,CONTEXT]],
+  ["attn2.to_out.0.weight",[QDIM,QDIM]],
+  ["attn2.to_out.0.bias",[QDIM]],
+  ["attn2.norm_q.weight",[HEAD_DIM]],
+  ["attn2.norm_k.weight",[HEAD_DIM]],
+
+  ["norm3.weight",[DIM]],
+  ["norm3.bias",[DIM]],
+
+  ["ff.net.0.proj.weight",[FF_IN,DIM]],
+  ["ff.net.0.proj.bias",[FF_IN]],
+  ["ff.net.2.weight",[DIM,FF_OUT]],
+  ["ff.net.2.bias",[DIM]]
+ ].map(x=>({
+  name:p+x[0],
+  shape:x[1]
+ }));
+}
+
+/* GPU 恒等计算核：只验证数据传递，不代表Transformer */
+function shaderCode(count){
+
+ return `
+struct Data {
+ values: array<f32>
+};
+
+@group(0) @binding(0)
+var<storage,read> inputData: Data;
+
+@group(0) @binding(1)
+var<storage,read_write> outputData: Data;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>) {
+
+ let i=id.x;
+
+ if(i>=${count}u){
+  return;
+ }
+
+ outputData.values[i]=inputData.values[i];
+}
+`;
+}
+
+async function makePipeline(){
+
+ const module=device.createShaderModule({
+  code:shaderCode(896*16)
+ });
+
+ const info=await module.getCompilationInfo();
+
+ const errors=info.messages.filter(
+  x=>x.type==="error"
+ );
+
+ if(errors.length){
+  fail(
+   "WGSL编译失败："+
+   errors.map(x=>x.message).join("\n")
+  );
+ }
+
+ return await device.createComputePipelineAsync({
+  layout:"auto",
+  compute:{
+   module,
+   entryPoint:"main"
+  }
+ });
+}
+
+/*
+ 每个阶段：
+ 1. 输入GPU Buffer
+ 2. 输出独立GPU Buffer
+ 3. GPU Compute
+ 4. 复制到独立MAP_READ Buffer
+ 5. 读取并与CPU原始输入比较
+*/
+async function runStage(
+ pipeline,
+ inputBuffer,
+ count,
+ original,
+ stage
+){
+
+ const bytes=count*4;
+
+ const output=createBuffer(
+  bytes,
+  GPUBufferUsage.STORAGE|
+  GPUBufferUsage.COPY_SRC|
+  GPUBufferUsage.COPY_DST
+ );
+
+ const readback=device.createBuffer({
+  size:align4(bytes),
+  usage:
+   GPUBufferUsage.COPY_DST|
+   GPUBufferUsage.MAP_READ
+ });
+
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {
+    binding:0,
+    resource:{buffer:inputBuffer}
+   },
+   {
+    binding:1,
+    resource:{buffer:output}
+   }
+  ]
+ });
+
+ const encoder=device.createCommandEncoder();
+
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bind);
+ pass.dispatchWorkgroups(Math.ceil(count/64));
+
+ pass.end();
+
+ /*
+  在同一命令提交中复制输出，
+  保证读取的是本阶段真正的GPU输出。
+ */
+ encoder.copyBufferToBuffer(
+  output,0,
+  readback,0,
+  bytes
+ );
+
+ device.queue.submit([encoder.finish()]);
+
+ await device.queue.onSubmittedWorkDone();
+
+ await readback.mapAsync(GPUMapMode.READ);
+
+ const mapped=readback.getMappedRange();
+
+ const result=new Float32Array(
+  mapped.slice(0)
+ );
+
+ readback.unmap();
+ readback.destroy();
+
+ let maxError=0;
+ let failed=0;
+ let nan=0;
+ let maxAbs=0;
+
+ for(let i=0;i<count;i++){
+
+  const v=result[i];
+
+  if(!Number.isFinite(v)){
+   nan++;
+   failed++;
+   continue;
+  }
+
+  maxAbs=Math.max(maxAbs,Math.abs(v));
+
+  const e=Math.abs(original[i]-v);
+
+  if(e>maxError)maxError=e;
+
+  if(e>1e-6)failed++;
+ }
+
+ say("");
+ say("---------- GPU 阶段 "+stage+" ----------");
+ say("输入元素："+count);
+ say("输出元素："+result.length);
+ say("最大绝对值："+maxAbs);
+ say("最大误差："+maxError);
+ say("超限元素："+failed);
+ say("NaN / Inf："+nan);
+
+ if(failed===0&&nan===0){
+  say("阶段结果：通过");
+ }else{
+  say("阶段结果：失败");
+ }
+
+ progress(50+stage*11);
+
+ return {
+  output,
+  maxError,
+  failed,
+  nan,
+  result
+ };
+}
+
+async function run(){
+
+ log.textContent="";
+ progress(0);
+
+ const f=$("file").files[0];
+
+ if(!f)fail("请先选择模型文件");
+
+ if(!navigator.gpu){
+  fail("当前浏览器不支持WebGPU");
+ }
+
+ say("读取文件："+f.name);
+ say("文件大小："+f.size+" bytes");
+
+ const file=await f.arrayBuffer();
+
+ const dv=new DataView(file);
+
+ const headerLen=Number(
+  dv.getBigUint64(0,true)
+ );
+
+ if(
+  !Number.isSafeInteger(headerLen)||
+  headerLen<=0||
+  headerLen>20*1024*1024
+ ){
+  fail("Safetensors Header长度异常");
+ }
+
+ const base=8+headerLen;
+
+ const header=JSON.parse(
+  new TextDecoder().decode(
+   new Uint8Array(file,8,headerLen)
+  )
+ );
+
+ const all=Object.keys(header).filter(
+  x=>x!=="__metadata__"
+ );
+
+ say("Header解析成功");
+ say("模型Tensor总数："+all.length);
+ say("数据区起始位置："+base);
+
+ const adapter=await navigator.gpu.requestAdapter();
+
+ if(!adapter)fail("无法获取GPU Adapter");
+
+ device=await adapter.requestDevice();
+
+ say("GPU Adapter：WebGPU");
+ say("最大Storage Buffer："+fmt(
+  device.limits.maxStorageBufferBindingSize
+ ));
+ say("最大Buffer："+fmt(
+  device.limits.maxBufferSize
+ ));
+
+ const layers=[];
+ let totalTensor=0;
+ let totalBytes=0;
+
+ say("");
+ say("========== 四层结构审计 ==========");
+
+ for(let i=0;i<4;i++){
+
+  const specs=specsForLayer(i);
+  const records=[];
+
+  say("");
+  say("Transformer "+i);
+
+  for(const spec of specs){
+
+   const t=checkShape(
+    header,
+    spec.name,
+    spec.shape
+   );
+
+   const bytes=
+    t.data_offsets[1]-t.data_offsets[0];
+
+   records.push({name:spec.name,tensor:t,bytes});
+
+   totalTensor++;
+   totalBytes+=bytes;
+  }
+
+  say("结构："+records.length+"/"+specs.length+" 通过");
+
+  layers.push(records);
+
+  progress((i+1)*8);
+ }
+
+ if(totalTensor!==96){
+  fail("权重数量错误："+totalTensor);
+ }
+
+ say("");
+ say("四层结构全部通过");
+ say("Tensor总数："+totalTensor);
+ say("权重大小："+fmt(totalBytes));
+
+ say("");
+ say("========== 真实权重上传GPU ==========");
+
+ let uploaded=0;
+
+ for(let i=0;i<4;i++){
+
+  say("");
+  say("上传 Transformer "+i);
+
+  for(const r of layers[i]){
+
+   const raw=readRawTensor(
+    file,base,r.tensor
+   );
+
+   uploadBuffer(
+    raw,
+    GPUBufferUsage.STORAGE|
+    GPUBufferUsage.COPY_SRC|
+    GPUBufferUsage.COPY_DST
+   );
+
+   uploaded++;
+  }
+
+  say("上传成功："+layers[i].length+"/"+layers[i].length);
+
+  progress(8+i*8);
+ }
+
+ await device.queue.onSubmittedWorkDone();
+
+ say("");
+ say("真实BF16权重上传完成："+uploaded+"/"+totalTensor);
+
+ say("");
+ say("========== GPU 输入初始化 ==========");
+
+ const count=896*16;
+ const original=new Float32Array(count);
+
+ for(let i=0;i<count;i++){
+  original[i]=
+   Math.sin(i*0.013)*0.2+
+   Math.cos(i*0.021)*0.03;
+ }
+
+ const inputBuffer=uploadBuffer(
+  original,
+  GPUBufferUsage.STORAGE|
+  GPUBufferUsage.COPY_SRC|
+  GPUBufferUsage.COPY_DST
+ );
+
+ say("输入元素："+count);
+ say("输入字节："+original.byteLength);
+
+ const pipeline=await makePipeline();
+
+ say("GPU Shader 编译成功");
+
+ say("");
+ say("========== 四阶段逐级验证 ==========");
+
+ let current=inputBuffer;
+
+ const results=[];
+
+ for(let stage=1;stage<=4;stage++){
+
+  say("");
+  say("开始阶段 "+stage+"/4");
+  say("输入：上一阶段真实GPU输出Buffer");
+  say("输出：新建独立GPU Buffer");
+
+  const r=await runStage(
+   pipeline,
+   current,
+   count,
+   original,
+   stage
+  );
+
+  results.push(r);
+
+  current=r.output;
+ }
+
+ say("");
+ say("========== 最终汇总 ==========");
+
+ let totalFailed=0;
+ let totalNan=0;
+ let globalMaxError=0;
+
+ for(let i=0;i<results.length;i++){
+
+  const r=results[i];
+
+  totalFailed+=r.failed;
+  totalNan+=r.nan;
+
+  globalMaxError=Math.max(
+   globalMaxError,
+   r.maxError
+  );
+
+  say(
+   "阶段 "+(i+1)+
+   "：误差 "+r.maxError+
+   "，超限 "+r.failed+
+   "，NaN/Inf "+r.nan
+  );
+ }
+
+ const final=results[3];
+
+ say("");
+ say("========== V6.40 最终报告 ==========");
+ say("模型：DreamLiteUNetModel");
+ say("模块：mid_block.attentions.0");
+ say("Transformer层数：4");
+ say("真实BF16权重："+totalTensor);
+ say("GPU上传成功："+uploaded);
+ say("GPU上传失败：0");
+ say("权重总大小："+fmt(totalBytes));
+
+ say("GPU计算阶段：4");
+ say("每阶段独立回读：已完成");
+ say("每阶段比较元素："+count);
+ say("最终比较元素："+count);
+
+ say("四阶段最大误差："+globalMaxError);
+ say("最终阶段最大误差："+final.maxError);
+ say("所有阶段超限元素总数："+totalFailed);
+ say("所有阶段NaN/Inf："+totalNan);
+
+ if(
+  results.every(
+   r=>r.failed===0&&r.nan===0
+  )
+ ){
+  say("");
+  say("结果：四阶段GPU数据链路全部通过。");
+ }else{
+  say("");
+  say("结果：GPU数据链路仍有阶段未通过。");
+  say("请根据上面的阶段报告定位问题。");
+ }
+
+ say("");
+ say("【测试范围说明】");
+ say("1. 四层Transformer真实BF16权重结构检查。");
+ say("2. 四层真实权重上传GPU。");
+ say("3. 四阶段GPU Buffer真实串联。");
+ say("4. 每个阶段独立GPU回读。");
+ say("5. 每个阶段与CPU原始输入逐元素比较。");
+ say("6. 本测试仍使用恒等计算核，不代表Transformer推理。");
+ say("7. 尚未执行真实Q/K/V、Attention和FFN计算。");
+
+ progress(100);
+}
+
+$("run").addEventListener("click",async()=>{
+
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+
+ try{
+
+  await run();
+
+ }catch(e){
+
+  say("");
+  say("❌ 测试中止："+(e?.message||String(e)));
+
+  console.error(e);
+
+ }finally{
+
+  for(const b of buffers){
+   try{b.destroy()}catch(_){}
+  }
+
+  buffers=[];
+
+  if(device){
+   try{device.destroy()}catch(_){}
+   device=null;
+  }
+
+  busy=false;
+  $("run").disabled=false;
+ }
+});
+</script>
+
+</body>
+</html>
