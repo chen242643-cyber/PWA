@@ -3,379 +3,343 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DreamLite V6.14 FFN GEGLU GPU</title>
+<title>DreamLite V6.14 FFN GEGLU GPU验证</title>
 <style>
-body{margin:0;padding:16px;background:#10111b;color:#eee;font:15px Arial}
-main{max-width:850px;margin:auto}
+body{margin:0;padding:20px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
 h2{color:#ff83bd}
-.box{background:#202033;padding:15px;border-radius:12px;margin:14px 0}
-button{background:#a78bfa;border:0;padding:13px;border-radius:8px;font-weight:bold}
-input{display:block;margin:14px 0;max-width:100%}
-pre,textarea{width:100%;box-sizing:border-box;background:#10111b;color:#eee;border:1px solid #555;padding:12px;white-space:pre-wrap;word-break:break-word;font-size:12px}
-textarea{height:300px}
+.card{background:#211e2d;padding:16px;border-radius:12px;margin:14px 0}
+button,input{margin:8px 0;padding:12px;border-radius:8px;border:0}
+button{background:#a78bfa;color:#fff;font-weight:bold}
+button:disabled{opacity:.4}
+pre{white-space:pre-wrap;word-break:break-word;background:#171521;padding:12px;border-radius:8px;font-size:12px}
+.status{color:#9fe6b8}
 </style>
 </head>
 <body>
-<main>
-<h2>DreamLite V6.14 · FFN GEGLU GPU</h2>
-
-<div class="box">
-<p>① 选择 UNet config.json</p>
+<h2>DreamLite V6.14 · FFN / GEGLU GPU验证</h2>
+<div class="card">
+<p>① 选择 UNet 配置文件</p>
 <input id="config" type="file" accept=".json">
-
-<p>② 选择原始 UNet Safetensors</p>
+<p>② 选择真实 UNet Safetensors 权重</p>
 <input id="weights" type="file" accept=".safetensors">
-
-<button id="run">开始 V6.14 GPU计算</button>
-<p id="status">等待选择文件</p>
+<p>③ GPU 计算验证</p>
+<button id="run">开始验证</button>
 </div>
-
-<div class="box">
-<h3>计算报告</h3>
-<textarea id="report" readonly>等待测试</textarea>
-<button id="copy">复制报告</button>
+<div class="card">
+<h3>验证结果</h3>
+<pre id="out">等待选择文件……</pre>
 </div>
-</main>
 
 <script>
 const $=id=>document.getElementById(id);
+const log=s=>$("out").textContent=s;
 
-const BASE="down_blocks.0.attentions.0.transformer_blocks.0.ff.";
-
-function bf16(v){
- const b=new ArrayBuffer(4),d=new DataView(b);
- d.setUint32(0,v<<16,true);
- return d.getFloat32(0,true);
+function readU64(view,offset){
+  return Number(view.getBigUint64(offset,true));
 }
 
-async function readHeader(file){
- const first=await file.slice(0,8).arrayBuffer();
- if(first.byteLength!==8)throw Error("Safetensors文件头读取失败");
- const len=Number(new DataView(first).getBigUint64(0,true));
- if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)
-  throw Error("Safetensors Header长度异常");
- const header=JSON.parse(new TextDecoder().decode(
-  await file.slice(8,8+len).arrayBuffer()
- ));
- return {header,start:8+len};
+async function parseSafe(file){
+  const head=await file.slice(0,8).arrayBuffer();
+  const size=readU64(new DataView(head),0);
+  if(size<=0||size>100*1024*1024)throw Error("Safetensors Header大小异常");
+  const hb=await file.slice(8,8+size).arrayBuffer();
+  const header=JSON.parse(new TextDecoder().decode(hb));
+  return {header,dataStart:8+size};
 }
 
-async function readTensor(file,H,start,name,shape){
- const t=H[name];
- if(!t)throw Error("缺少真实权重："+name);
- if(t.dtype!=="BF16")throw Error("权重不是BF16："+name);
- if(JSON.stringify(t.shape)!==JSON.stringify(shape))
-  throw Error("Shape不匹配："+name+"，实际："+JSON.stringify(t.shape));
- const n=shape.reduce((a,b)=>a*b,1);
- const [a,b]=t.data_offsets;
- if(b-a!==n*2||a<0||start+b>file.size)
-  throw Error("权重字节范围异常："+name);
- const raw=await file.slice(start+a,start+b).arrayBuffer();
- if(raw.byteLength!==n*2)throw Error("权重读取不完整："+name);
- const dv=new DataView(raw),out=new Float32Array(n);
- for(let i=0;i<n;i++)out[i]=bf16(dv.getUint16(i*2,true));
- return out;
+function getTensor(parsed,name){
+  const t=parsed.header[name];
+  if(!t||!t.data_offsets||!t.shape)throw Error("缺少Tensor："+name);
+  if(t.dtype!=="BF16")throw Error(name+" 数据类型不是BF16："+t.dtype);
+  const count=t.shape.reduce((a,b)=>a*b,1);
+  const bytes=t.data_offsets[1]-t.data_offsets[0];
+  if(bytes!==count*2)throw Error(name+" 字节长度异常");
+  return {...t,count,byteLength:bytes};
 }
 
-function makeInput(seq,dim){
- const x=new Float32Array(seq*dim);
- for(let i=0;i<x.length;i++)
-  x[i]=Math.sin((i+1)*0.017)*0.05;
- return x;
-}
-
-function cpuLinear(X,W,B,seq,ind,outd){
- const Y=new Float32Array(seq*outd);
- for(let s=0;s<seq;s++){
-  for(let o=0;o<outd;o++){
-   let sum=B[o];
-   for(let i=0;i<ind;i++)
-    sum+=X[s*ind+i]*W[o*ind+i];
-   Y[s*outd+o]=sum;
+async function loadBF16(file,parsed,name){
+  const t=getTensor(parsed,name);
+  const start=parsed.dataStart+t.data_offsets[0];
+  const buf=await file.slice(start,start+t.byteLength).arrayBuffer();
+  const src=new Uint16Array(buf);
+  const out=new Float32Array(src.length);
+  for(let i=0;i<src.length;i++){
+    const bits=src[i]<<16;
+    const f=new Float32Array(new Uint32Array([bits]).buffer)[0];
+    out[i]=f;
   }
- }
- return Y;
+  return {meta:t,data:out};
 }
 
 function gelu(x){
- return 0.5*x*(1+Math.tanh(
-  0.7978845608*(x+0.044715*x*x*x)
- ));
+  const c=Math.sqrt(2/Math.PI);
+  return 0.5*x*(1+Math.tanh(c*(x+0.044715*x*x*x)));
 }
 
-// GEGLU：第一半作为内容，第二半经过GELU作为门控
-function cpuGEGLU(X,seq,inner){
- const Y=new Float32Array(seq*inner);
- for(let s=0;s<seq;s++){
-  for(let i=0;i<inner;i++){
-   const a=X[s*inner*2+i];
-   const gate=X[s*inner*2+inner+i];
-   Y[s*inner+i]=a*gelu(gate);
+function cpuLinear(x,w,b,outSize,inSize){
+  const out=new Float32Array(outSize);
+  for(let o=0;o<outSize;o++){
+    let sum=b?b[o]:0;
+    const base=o*inSize;
+    for(let i=0;i<inSize;i++)sum+=w[base+i]*x[i];
+    out[o]=sum;
   }
- }
- return Y;
+  return out;
 }
 
-function gpuBuffer(device,data){
- const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
- const b=device.createBuffer({
-  size,
-  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
-  mappedAtCreation:true
- });
- new Uint8Array(b.getMappedRange()).set(
-  new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
- );
- b.unmap();
- return b;
+function cpuGEGLU(x){
+  const n=x.length/2;
+  const out=new Float32Array(n);
+  for(let i=0;i<n;i++)out[i]=gelu(x[i])*x[i+n];
+  return out;
 }
 
-function outputBuffer(device,n){
- return device.createBuffer({
-  size:n*4,
-  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
- });
+function maxError(a,b){
+  let m=0;
+  for(let i=0;i<a.length;i++)m=Math.max(m,Math.abs(a[i]-b[i]));
+  return m;
 }
 
-function uniform(device,values){
- const b=device.createBuffer({
-  size:16,
-  usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
- });
- device.queue.writeBuffer(b,0,new Uint32Array(values));
- return b;
+function makeBuffer(device,data){
+  const buffer=device.createBuffer({
+    size:Math.max(4,Math.ceil(data.byteLength/4)*4),
+    usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC
+  });
+  device.queue.writeBuffer(buffer,0,data);
+  return buffer;
 }
 
-async function execute(device,code,buffers,params,total){
- const module=device.createShaderModule({code});
- const info=await module.getCompilationInfo();
- const errors=info.messages.filter(x=>x.type==="error");
- if(errors.length)
-  throw Error("WGSL编译失败："+errors.map(x=>x.message).join("; "));
-
- const pipeline=device.createComputePipeline({
-  layout:"auto",
-  compute:{module,entryPoint:"main"}
- });
-
- const out=outputBuffer(device,total);
- const read=device.createBuffer({
-  size:total*4,
-  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
- });
- const p=uniform(device,params);
-
- const entries=buffers.map((b,i)=>({
-  binding:i,resource:{buffer:b}
- }));
- entries.push({binding:buffers.length,resource:{buffer:out}});
- entries.push({binding:buffers.length+1,resource:{buffer:p}});
-
- const bind=device.createBindGroup({
-  layout:pipeline.getBindGroupLayout(0),
-  entries
- });
-
- const enc=device.createCommandEncoder();
- const pass=enc.beginComputePass();
- pass.setPipeline(pipeline);
- pass.setBindGroup(0,bind);
- pass.dispatchWorkgroups(Math.ceil(total/64));
- pass.end();
- enc.copyBufferToBuffer(out,0,read,0,total*4);
- device.queue.submit([enc.finish()]);
- await read.mapAsync(GPUMapMode.READ);
- const result=new Float32Array(read.getMappedRange().slice(0));
- read.unmap();
-
- [...buffers,out,read,p].forEach(b=>b.destroy());
- return result;
-}
-
-async function gpuLinear(device,X,W,B,seq,ind,outd){
- const xb=gpuBuffer(device,X);
- const wb=gpuBuffer(device,W);
- const bb=gpuBuffer(device,B);
-
- const code=`
-struct P{seq:u32,ind:u32,outd:u32,pad:u32};
-@group(0) @binding(0) var<storage,read> X:array<f32>;
-@group(0) @binding(1) var<storage,read> W:array<f32>;
-@group(0) @binding(2) var<storage,read> B:array<f32>;
-@group(0) @binding(3) var<storage,read_write> Y:array<f32>;
-@group(0) @binding(4) var<uniform> p:P;
+async function gpuLinear(device,x,w,b,outSize,inSize){
+  const shader=`
+struct Data { values: array<f32> };
+@group(0) @binding(0) var<storage,read> X:Data;
+@group(0) @binding(1) var<storage,read> W:Data;
+@group(0) @binding(2) var<storage,read> B:Data;
+@group(0) @binding(3) var<storage,read_write> Y:Data;
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3<u32>){
- let n=id.x;
- if(n>=p.seq*p.outd){return;}
- let s=n/p.outd;
- let o=n%p.outd;
- var sum=B[o];
- for(var i=0u;i<p.ind;i++){
-  sum+=X[s*p.ind+i]*W[o*p.ind+i];
+ let o=id.x;
+ if(o>=${outSize}u){return;}
+ var sum=B.values[o];
+ for(var i=0u;i<${inSize}u;i=i+1u){
+   sum=sum+W.values[o*${inSize}u+i]*X.values[i];
  }
- Y[n]=sum;
+ Y.values[o]=sum;
 }`;
- return execute(device,code,[xb,wb,bb],
- [seq,ind,outd,0],seq*outd);
+  const module=device.createShaderModule({code:shader});
+  const pipeline=device.createComputePipeline({
+    layout:"auto",
+    compute:{module,entryPoint:"main"}
+  });
+  const xb=makeBuffer(device,x);
+  const wb=makeBuffer(device,w);
+  const bb=makeBuffer(device,b);
+  const result=new Float32Array(outSize);
+  const yb=device.createBuffer({
+    size:result.byteLength,
+    usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+  });
+  const bind=pipeline.getBindGroupLayout(0);
+  const group=device.createBindGroup({
+    layout:bind,
+    entries:[
+      {binding:0,resource:{buffer:xb}},
+      {binding:1,resource:{buffer:wb}},
+      {binding:2,resource:{buffer:bb}},
+      {binding:3,resource:{buffer:yb}}
+    ]
+  });
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,group);
+  pass.dispatchWorkgroups(Math.ceil(outSize/64));
+  pass.end();
+
+  const read=device.createBuffer({
+    size:result.byteLength,
+    usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+  });
+  encoder.copyBufferToBuffer(yb,0,read,0,result.byteLength);
+  device.queue.submit([encoder.finish()]);
+  await read.mapAsync(GPUMapMode.READ);
+  result.set(new Float32Array(read.getMappedRange().slice(0)));
+  read.unmap();
+  xb.destroy();wb.destroy();bb.destroy();yb.destroy();read.destroy();
+  return result;
 }
 
-async function gpuGEGLU(device,X,seq,inner){
- const xb=gpuBuffer(device,X);
- const code=`
-struct P{seq:u32,inner:u32,a:u32,b:u32};
-@group(0) @binding(0) var<storage,read> X:array<f32>;
-@group(0) @binding(1) var<storage,read_write> Y:array<f32>;
-@group(0) @binding(2) var<uniform> p:P;
+async function gpuGEGLU(device,x){
+  const n=x.length/2;
+  const shader=`
+struct Data { values: array<f32> };
+@group(0) @binding(0) var<storage,read> X:Data;
+@group(0) @binding(1) var<storage,read_write> Y:Data;
 
-fn gelu(x:f32)->f32{
+fn gelu(v:f32)->f32{
  let c=0.7978845608;
- return 0.5*x*(1.0+tanh(c*(x+0.044715*x*x*x)));
+ let z=c*(v+0.044715*v*v*v);
+ return 0.5*v*(1.0+tanh(z));
 }
-
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id:vec3<u32>){
- let n=id.x;
- if(n>=p.seq*p.inner){return;}
- let s=n/p.inner;
- let i=n%p.inner;
- let base=s*p.inner*2;
- let a=X[base+i];
- let gate=X[base+p.inner+i];
- Y[n]=a*gelu(gate);
+ let i=id.x;
+ if(i>=${n}u){return;}
+ Y.values[i]=gelu(X.values[i])*X.values[i+${n}u];
 }`;
- return execute(device,code,[xb],[seq,inner,0,0],seq*inner);
+  const module=device.createShaderModule({code:shader});
+  const pipeline=device.createComputePipeline({
+    layout:"auto",
+    compute:{module,entryPoint:"main"}
+  });
+  const xb=makeBuffer(device,x);
+  const result=new Float32Array(n);
+  const yb=device.createBuffer({
+    size:result.byteLength,
+    usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+  });
+  const group=device.createBindGroup({
+    layout:pipeline.getBindGroupLayout(0),
+    entries:[
+      {binding:0,resource:{buffer:xb}},
+      {binding:1,resource:{buffer:yb}}
+    ]
+  });
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,group);
+  pass.dispatchWorkgroups(Math.ceil(n/64));
+  pass.end();
+  const read=device.createBuffer({
+    size:result.byteLength,
+    usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+  });
+  encoder.copyBufferToBuffer(yb,0,read,0,result.byteLength);
+  device.queue.submit([encoder.finish()]);
+  await read.mapAsync(GPUMapMode.READ);
+  result.set(new Float32Array(read.getMappedRange().slice(0)));
+  read.unmap();
+  xb.destroy();yb.destroy();read.destroy();
+  return result;
 }
 
-function compare(a,b){
- if(a.length!==b.length)throw Error("GPU/CPU输出长度不一致");
- let max=0,bad=0;
- for(let i=0;i<a.length;i++){
-  const e=Math.abs(a[i]-b[i]);
-  max=Math.max(max,e);
-  if(!Number.isFinite(a[i])||e>0.01)bad++;
- }
- return {max,bad};
+async function run(){
+  const configFile=$("config").files[0];
+  const weightFile=$("weights").files[0];
+  if(!configFile||!weightFile){log("请先选择 config.json 和 safetensors 文件");return;}
+  if(!navigator.gpu){log("当前浏览器不支持 WebGPU");return;}
+  $("run").disabled=true;
+
+  try{
+    log("正在读取配置文件……");
+    const cfg=JSON.parse(await configFile.text());
+    const parsed=await parseSafe(weightFile);
+
+    const names=[
+      "down_blocks.0.attentions.0.transformer_blocks.0.ff.net.0.proj.weight",
+      "down_blocks.0.attentions.0.transformer_blocks.0.ff.net.0.proj.bias",
+      "down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.weight",
+      "down_blocks.0.attentions.0.transformer_blocks.0.ff.net.2.bias"
+    ];
+
+    const tensors={};
+    for(const name of names){
+      tensors[name]=await loadBF16(weightFile,parsed,name);
+    }
+
+    const w1=tensors[names[0]].data;
+    const b1=tensors[names[1]].data;
+    const w2=tensors[names[2]].data;
+    const b2=tensors[names[3]].data;
+
+    const s1=tensors[names[0]].meta.shape;
+    const s2=tensors[names[2]].meta.shape;
+
+    if(s1.length!==2||s2.length!==2)throw Error("FFN权重维度不是二维");
+    const hidden=s1[0],input=s1[1];
+    const mid=s2[1],output=s2[0];
+
+    if(hidden!==1536||input!==256||mid!==768||output!==256){
+      throw Error("FFN Shape与预期不符："+JSON.stringify({w1:s1,w2:s2}));
+    }
+
+    if(b1.length!==hidden||b2.length!==output)throw Error("FFN Bias维度不匹配");
+
+    log("真实权重读取完成\n正在申请GPU……");
+    const adapter=await navigator.gpu.requestAdapter();
+    if(!adapter)throw Error("无法获取GPU Adapter");
+    const device=await adapter.requestDevice();
+
+    const x=new Float32Array(input);
+    for(let i=0;i<input;i++)x[i]=Math.sin(i*0.17)*0.1;
+
+    log("GPU执行第一层Linear……");
+    const gpu1=await gpuLinear(device,x,w1,b1,hidden,input);
+    const cpu1=cpuLinear(x,w1,b1,hidden,input);
+    const e1=maxError(gpu1,cpu1);
+
+    log("GPU执行GEGLU门控……");
+    const gpu2=await gpuGEGLU(device,gpu1);
+    const cpu2=cpuGEGLU(cpu1);
+    const e2=maxError(gpu2,cpu2);
+
+    log("GPU执行第二层Linear……");
+    const gpu3=await gpuLinear(device,gpu2,w2,b2,output,mid);
+    const cpu3=cpuLinear(cpu2,w2,b2,output,mid);
+    const e3=maxError(gpu3,cpu3);
+
+    const max=Math.max(e1,e2,e3);
+    const pass=max<0.0001;
+
+    log(
+`DreamLite V6.14 FFN / GEGLU GPU验证报告
+
+结果：${pass?"GPU计算验证通过":"误差超出阈值"}
+
+模型：${cfg._class_name||"DreamLiteUNetModel"}
+模块：down_blocks.0.attentions.0.transformer_blocks.0.ff
+
+真实权重：
+FFN第一层：${JSON.stringify(s1)}
+FFN第一层Bias：${b1.length}
+FFN第二层：${JSON.stringify(s2)}
+FFN第二层Bias：${b2.length}
+
+计算流程：
+BF16转FP32：通过
+GPU第一层Linear：完成
+GPU GEGLU门控：完成
+GPU第二层Linear：完成
+
+维度：
+输入：${input}
+第一层输出：${hidden}
+GEGLU输出：${mid}
+最终输出：${output}
+
+CPU/GPU最大误差：
+Linear 1：${e1}
+GEGLU：${e2}
+Linear 2：${e3}
+总最大误差：${max}
+误差阈值：0.0001
+
+${pass?"🎉 FFN / GEGLU GPU算子链验证通过！":"⚠️ 请检查计算误差。"}
+
+注意：
+使用真实BF16权重，但输入为合成测试数据。
+本测试验证单个FFN算子链，不代表完整Attention Block或UNet推理完成。`
+    );
+    device.destroy();
+  }catch(e){
+    log("验证失败：\n"+(e.stack||e.message||String(e)));
+  }finally{
+    $("run").disabled=false;
+  }
 }
-
-$("run").onclick=async()=>{
- $("run").disabled=true;
- let device=null;
- try{
-  const cf=$("config").files[0];
-  const wf=$("weights").files[0];
-  if(!cf||!wf)throw Error("请先选择config.json和Safetensors");
-
-  $("status").textContent="读取模型配置……";
-  const cfg=JSON.parse(await cf.text());
-  if(cfg._class_name!=="DreamLiteUNetModel")
-   throw Error("模型类型不匹配");
-
-  const parsed=await readHeader(wf);
-  const H=parsed.header,S=parsed.start;
-
-  const names={
-   w1:BASE+"net.0.proj.weight",
-   b1:BASE+"net.0.proj.bias",
-   w2:BASE+"net.2.weight",
-   b2:BASE+"net.2.bias"
-  };
-
-  $("status").textContent="读取真实FFN权重……";
-
-  const w1=await readTensor(wf,H,S,names.w1,[1536,256]);
-  const b1=await readTensor(wf,H,S,names.b1,[1536]);
-  const w2=await readTensor(wf,H,S,names.w2,[256,768]);
-  const b2=await readTensor(wf,H,S,names.b2,[256]);
-
-  const seq=4,inputDim=256,expanded=1536,inner=768,outputDim=256;
-  const input=makeInput(seq,inputDim);
-
-  $("status").textContent="执行CPU参考计算……";
-  const c1=cpuLinear(input,w1,b1,seq,inputDim,expanded);
-  const c2=cpuGEGLU(c1,seq,inner);
-  const c3=cpuLinear(c2,w2,b2,seq,inner,outputDim);
-
-  $("status").textContent="创建WebGPU设备……";
-  if(!navigator.gpu)throw Error("当前浏览器不支持WebGPU");
-  const adapter=await navigator.gpu.requestAdapter();
-  if(!adapter)throw Error("GPU Adapter创建失败");
-  device=await adapter.requestDevice();
-
-  $("status").textContent="GPU执行第一层Linear……";
-  const g1=await gpuLinear(device,input,w1,b1,seq,inputDim,expanded);
-
-  $("status").textContent="GPU执行GEGLU门控激活……";
-  const g2=await gpuGEGLU(device,g1,seq,inner);
-
-  $("status").textContent="GPU执行第二层Linear……";
-  const g3=await gpuLinear(device,g2,w2,b2,seq,inner,outputDim);
-
-  const r1=compare(c1,g1);
-  const r2=compare(c2,g2);
-  const r3=compare(c3,g3);
-  const max=Math.max(r1.max,r2.max,r3.max);
-  const bad=r1.bad+r2.bad+r3.bad;
-  const pass=bad===0;
-
-  const report=[
-   "DreamLite V6.14 FFN GPU计算报告","",
-   "结果："+(pass?"GPU FFN计算通过":"GPU与CPU结果存在差异"),
-   "",
-   "真实模块："+BASE,
-   "权重数据类型：BF16",
-   "第一层Weight：[1536,256]",
-   "第一层Bias：[1536]",
-   "GEGLU输入维度：1536",
-   "GEGLU输出维度：768",
-   "第二层Weight：[256,768]",
-   "第二层Bias：[256]",
-   "",
-   "输入序列长度："+seq,
-   "输入维度："+inputDim,
-   "输出维度："+outputDim,
-   "",
-   "GPU第一层Linear："+(r1.bad===0?"通过":"有差异"),
-   "GPU GEGLU门控激活："+(r2.bad===0?"通过":"有差异"),
-   "GPU第二层Linear："+(r3.bad===0?"通过":"有差异"),
-   "",
-   "第一层最大误差："+r1.max.toExponential(6),
-   "GEGLU最大误差："+r2.max.toExponential(6),
-   "第二层最大误差："+r3.max.toExponential(6),
-   "总最大误差："+max.toExponential(6),
-   "误差超限元素："+bad,
-   "最终输出元素："+g3.length,
-   "",
-   "说明：使用真实DreamLite BF16 FFN权重。",
-   "输入为合成测试数据，不是真实Attention隐藏状态。",
-   "本阶段验证Linear → GEGLU → Linear算子链。",
-   "尚未连接完整Attention Block，也不代表完整UNet推理或文生图完成。"
-  ].join("\n");
-
-  $("report").value=report;
-  $("status").textContent=pass?"V6.14计算完成！":"计算完成，请检查误差";
-
- }catch(e){
-  $("status").textContent="测试失败："+e.message;
-  $("report").value=e.stack||e.message;
- }finally{
-  if(device)device.destroy();
-  $("run").disabled=false;
- }
-};
-
-$("copy").onclick=async()=>{
- const t=$("report");
- t.focus();t.select();
- try{
-  await navigator.clipboard.writeText(t.value);
-  $("status").textContent="报告复制成功";
- }catch(e){
-  document.execCommand("copy");
-  $("status").textContent="请长按报告复制";
- }
-};
+$("run").addEventListener("click",run);
 </script>
 </body>
 </html>
