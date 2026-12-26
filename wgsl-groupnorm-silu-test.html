@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite GroupNorm SiLU Test</title>
+<style>
+body {
+    background:#100f18;
+    color:#eee;
+    font-family:Arial,sans-serif;
+    padding:20px;
+}
+h2 { color:#ff83bd; }
+button {
+    background:#ff83bd;
+    color:#100f18;
+    border:0;
+    border-radius:8px;
+    padding:14px 22px;
+    font-weight:bold;
+}
+pre {
+    background:#201d2b;
+    padding:15px;
+    border-radius:10px;
+    white-space:pre-wrap;
+    line-height:1.6;
+}
+</style>
+</head>
+
+<body>
+<h2>DreamLite GroupNorm + SiLU</h2>
+<p>输入：8 Channels × 16 × 16</p>
+<p>Groups：4 | Epsilon：0.00001</p>
+<p>GPU GroupNorm + SiLU 与 CPU 对照测试</p>
+
+<button onclick="runTest()">开始检测</button>
+<pre id="log">等待测试...</pre>
+
+<script>
+const output = document.getElementById("log");
+
+function log(s) {
+    output.textContent += "\n" + s;
+}
+
+async function runTest() {
+    output.textContent = "开始检测……";
+
+    let device = null;
+    const buffers = [];
+
+    try {
+        if (!navigator.gpu) {
+            throw new Error("浏览器不支持 WebGPU");
+        }
+
+        const adapter = await navigator.gpu.requestAdapter({
+            powerPreference: "high-performance"
+        });
+
+        if (!adapter) {
+            throw new Error("GPU 适配器创建失败");
+        }
+
+        device = await adapter.requestDevice();
+        log("✅ GPU 设备创建成功");
+
+        // =========================
+        // 测试参数
+        // =========================
+
+        const C = 8;
+        const H = 16;
+        const W = 16;
+        const GROUPS = 4;
+        const EPSILON = 0.00001;
+
+        const CHANNELS_PER_GROUP = C / GROUPS;
+        const ELEMENTS_PER_GROUP =
+            CHANNELS_PER_GROUP * H * W;
+
+        const TOTAL = C * H * W;
+
+        const input = new Float32Array(TOTAL);
+
+        for (let i = 0; i < TOTAL; i++) {
+            input[i] =
+                Math.sin(i * 0.071) * 1.5 +
+                Math.cos(i * 0.023) * 0.5;
+        }
+
+        // =========================
+        // WGSL Shader
+        // =========================
+
+        const shader = `
+
+struct Params {
+    channels: u32,
+    height: u32,
+    width: u32,
+    groups: u32,
+    epsilon: f32,
+    padding: vec3<u32>,
+};
+
+@group(0) @binding(0)
+var<storage, read> inputData: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(2)
+var<uniform> params: Params;
+
+fn silu(x: f32) -> f32 {
+    return x / (1.0 + exp(-x));
+}
+
+@compute @workgroup_size(1)
+
+fn main(
+    @builtin(global_invocation_id) id: vec3<u32>
+) {
+
+    let group = id.x;
+
+    if (group >= params.groups) {
+        return;
+    }
+
+    let channelsPerGroup =
+        params.channels / params.groups;
+
+    let elementsPerGroup =
+        channelsPerGroup *
+        params.height *
+        params.width;
+
+    // =========================
+    // Calculate Mean
+    // =========================
+
+    var sum = 0.0;
+
+    for (
+        var i = 0u;
+        i < elementsPerGroup;
+        i++
+    ) {
+
+        let channel =
+            group * channelsPerGroup +
+            i / (params.height * params.width);
+
+        let spatial =
+            i % (params.height * params.width);
+
+        let index =
+            channel *
+            params.height *
+            params.width +
+            spatial;
+
+        sum += inputData[index];
+    }
+
+    let mean =
+        sum / f32(elementsPerGroup);
+
+    // =========================
+    // Calculate Variance
+    // =========================
+
+    var varianceSum = 0.0;
+
+    for (
+        var i = 0u;
+        i < elementsPerGroup;
+        i++
+    ) {
+
+        let channel =
+            group * channelsPerGroup +
+            i / (params.height * params.width);
+
+        let spatial =
+            i % (params.height * params.width);
+
+        let index =
+            channel *
+            params.height *
+            params.width +
+            spatial;
+
+        let diff = inputData[index] - mean;
+
+        varianceSum += diff * diff;
+    }
+
+    let variance =
+        varianceSum / f32(elementsPerGroup);
+
+    let invStd =
+        inverseSqrt(variance + params.epsilon);
+
+    // =========================
+    // GroupNorm + SiLU
+    // =========================
+
+    for (
+        var i = 0u;
+        i < elementsPerGroup;
+        i++
+    ) {
+
+        let channel =
+            group * channelsPerGroup +
+            i / (params.height * params.width);
+
+        let spatial =
+            i % (params.height * params.width);
+
+        let index =
+            channel *
+            params.height *
+            params.width +
+            spatial;
+
+        let normalized =
+            (inputData[index] - mean) * invStd;
+
+        outputData[index] = silu(normalized);
+    }
+}
+
+`;
+
+        const module = device.createShaderModule({
+            code: shader
+        });
+
+        const compilation =
+            await module.getCompilationInfo();
+
+        const errors = compilation.messages.filter(
+            m => m.type === "error"
+        );
+
+        if (errors.length > 0) {
+            throw new Error(
+                errors.map(m => m.message).join("\n")
+            );
+        }
+
+        log("✅ WGSL GroupNorm SiLU 着色器编译通过");
+
+        // =========================
+        // Compute Pipeline
+        // =========================
+
+        const pipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ GPU 计算管线创建成功");
+
+        // =========================
+        // Buffer Creation
+        // =========================
+
+        function createBuffer(data, usage) {
+            const buffer = device.createBuffer({
+                size: Math.max(4, data.byteLength),
+                usage
+            });
+
+            buffers.push(buffer);
+
+            device.queue.writeBuffer(
+                buffer,
+                0,
+                data
+            );
+
+            return buffer;
+        }
+
+        const inputBuffer = createBuffer(
+            input,
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST
+        );
+
+        const outputBuffer = device.createBuffer({
+            size: TOTAL * 4,
+            usage:
+                GPUBufferUsage.STORAGE |
+                GPUBufferUsage.COPY_SRC
+        });
+
+        buffers.push(outputBuffer);
+
+        // 32-byte uniform buffer
+        const paramsBufferData = new ArrayBuffer(32);
+
+        const paramsU32 =
+            new Uint32Array(paramsBufferData);
+
+        const paramsF32 =
+            new Float32Array(paramsBufferData);
+
+        paramsU32[0] = C;
+        paramsU32[1] = H;
+        paramsU32[2] = W;
+        paramsU32[3] = GROUPS;
+        paramsF32[4] = EPSILON;
+
+        const paramsBuffer = createBuffer(
+            new Uint8Array(paramsBufferData),
+            GPUBufferUsage.UNIFORM |
+            GPUBufferUsage.COPY_DST
+        );
+
+        // =========================
+        // Bind Group
+        // =========================
+
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+                {
+                    binding: 0,
+                    resource: { buffer: inputBuffer }
+                },
+                {
+                    binding: 1,
+                    resource: { buffer: outputBuffer }
+                },
+                {
+                    binding: 2,
+                    resource: { buffer: paramsBuffer }
+                }
+            ]
+        });
+
+        // =========================
+        // Readback
+        // =========================
+
+        const readBuffer = device.createBuffer({
+            size: TOTAL * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        buffers.push(readBuffer);
+
+        // =========================
+        // GPU Execution
+        // =========================
+
+        const encoder = device.createCommandEncoder();
+
+        const pass = encoder.beginComputePass();
+
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+
+        pass.dispatchWorkgroups(GROUPS, 1, 1);
+
+        pass.end();
+
+        encoder.copyBufferToBuffer(
+            outputBuffer,
+            0,
+            readBuffer,
+            0,
+            TOTAL * 4
+        );
+
+        device.queue.submit([
+            encoder.finish()
+        ]);
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+
+        const gpuResult = new Float32Array(
+            readBuffer.getMappedRange().slice(0)
+        );
+
+        readBuffer.unmap();
+
+        log("✅ GPU GroupNorm + SiLU 计算完成");
+
+        // =========================
+        // CPU Reference
+        // =========================
+
+        function siluCPU(x) {
+            return x / (1 + Math.exp(-x));
+        }
+
+        const cpuResult = new Float32Array(TOTAL);
+
+        for (let g = 0; g < GROUPS; g++) {
+
+            const start =
+                g * ELEMENTS_PER_GROUP;
+
+            let sum = 0;
+
+            for (
+                let i = 0;
+                i < ELEMENTS_PER_GROUP;
+                i++
+            ) {
+                sum += input[start + i];
+            }
+
+            const mean =
+                sum / ELEMENTS_PER_GROUP;
+
+            let varianceSum = 0;
+
+            for (
+                let i = 0;
+                i < ELEMENTS_PER_GROUP;
+                i++
+            ) {
+                const diff =
+                    input[start + i] - mean;
+
+                varianceSum += diff * diff;
+            }
+
+            const variance =
+                varianceSum / ELEMENTS_PER_GROUP;
+
+            const invStd =
+                1 / Math.sqrt(variance + EPSILON);
+
+            for (
+                let i = 0;
+                i < ELEMENTS_PER_GROUP;
+                i++
+            ) {
+                const normalized =
+                    (input[start + i] - mean) * invStd;
+
+                cpuResult[start + i] =
+                    siluCPU(normalized);
+            }
+        }
+
+        // =========================
+        // Compare GPU and CPU
+        // =========================
+
+        let maxError = 0;
+        let positiveCount = 0;
+        let negativeCount = 0;
+
+        for (let i = 0; i < TOTAL; i++) {
+
+            const error = Math.abs(
+                cpuResult[i] - gpuResult[i]
+            );
+
+            maxError = Math.max(maxError, error);
+
+            if (gpuResult[i] > 0) {
+                positiveCount++;
+            } else if (gpuResult[i] < 0) {
+                negativeCount++;
+            }
+        }
+
+        log("GPU 与 CPU 结果对比完成");
+
+        log("输入通道：" + C);
+        log("输入尺寸：" + H + " × " + W);
+        log("Group 数量：" + GROUPS);
+        log("每组通道：" + CHANNELS_PER_GROUP);
+        log("每组元素：" + ELEMENTS_PER_GROUP);
+        log("Epsilon：" + EPSILON);
+        log("SiLU：开启");
+        log("输出数据量：" + TOTAL);
+        log("正数数量：" + positiveCount);
+        log("负数数量：" + negativeCount);
+        log("最大误差：" + maxError.toFixed(8));
+
+        if (
+            Number.isFinite(maxError) &&
+            maxError < 0.0001
+        ) {
+            log("🎉 GroupNorm + SiLU 算子测试通过！");
+        } else {
+            log("❌ 计算结果验证失败");
+        }
+
+    } catch (e) {
+        log("❌ 测试失败：" + e.message);
+
+    } finally {
+
+        for (const buffer of buffers) {
+            try {
+                buffer.destroy();
+            } catch (e) {}
+        }
+
+        if (device) {
+            device.destroy();
+        }
+    }
+}
+</script>
+</body>
+</html>
