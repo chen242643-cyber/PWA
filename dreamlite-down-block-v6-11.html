@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.11 Down Block</title>
+<style>
+body{background:#10111b;color:#eee;font:15px Arial;padding:16px}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#202033;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;font-weight:bold}
+input{display:block;margin:14px 0;max-width:100%}
+pre{white-space:pre-wrap;word-break:break-word;font-size:12px}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.11 · Down Block</h2>
+<div class="box">
+<p>选择原始 UNet Safetensors 文件</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始结构扫描与GPU验证</button>
+<p id="status">等待选择文件</p>
+</div>
+<div class="box">
+<h3>测试报告</h3>
+<pre id="out">尚未开始</pre>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+
+function bf16(v){
+ const b=new ArrayBuffer(4);
+ const d=new DataView(b);
+ d.setUint32(0,v<<16,true);
+ return d.getFloat32(0,true);
+}
+
+async function run(){
+ const file=$("file").files[0];
+ if(!file)throw Error("请先选择Safetensors文件");
+ if(!navigator.gpu)throw Error("当前浏览器不支持WebGPU");
+
+ $("status").textContent="读取真实Safetensors Header……";
+
+ const first=await file.slice(0,8).arrayBuffer();
+ const len=Number(new DataView(first).getBigUint64(0,true));
+ if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)
+  throw Error("Header长度异常");
+
+ const header=JSON.parse(new TextDecoder().decode(
+  await file.slice(8,8+len).arrayBuffer()
+ ));
+ const base=8+len;
+ const keys=Object.keys(header).filter(k=>k!=="__metadata__");
+
+ const down=keys.filter(k=>k.startsWith("down_blocks.0."));
+ if(!down.length)throw Error("没有找到 down_blocks.0 权重");
+
+ const groups={
+  resnet0:down.filter(k=>k.startsWith("down_blocks.0.resnets.0.")),
+  resnet1:down.filter(k=>k.startsWith("down_blocks.0.resnets.1.")),
+  attention0:down.filter(k=>k.startsWith("down_blocks.0.attentions.0.")),
+  attention1:down.filter(k=>k.startsWith("down_blocks.0.attentions.1.")),
+  downsample:down.filter(k=>k.startsWith("down_blocks.0.downsamplers."))
+ };
+
+ const selected=down.filter(k=>
+  groups.resnet0.includes(k)||
+  groups.resnet1.includes(k)||
+  groups.attention0.includes(k)||
+  groups.attention1.includes(k)||
+  groups.downsample.includes(k)
+ );
+
+ $("status").textContent="检查Tensor结构与字节范围……";
+
+ let invalid=0,totalBytes=0;
+ const details=[];
+
+ for(const k of selected){
+  const t=header[k];
+  const count=t.shape.reduce((a,b)=>a*b,1);
+  const [a,b]=t.data_offsets;
+  const expected=t.dtype==="BF16"||t.dtype==="F16"?count*2:
+                 t.dtype==="F32"?count*4:
+                 t.dtype==="F64"?count*8:0;
+  const ok=expected>0&&b-a===expected&&a>=0&&b<=file.size-base;
+  if(!ok)invalid++;
+  totalBytes+=Math.max(0,b-a);
+  details.push({
+   name:k,
+   shape:t.shape,
+   dtype:t.dtype,
+   bytes:b-a,
+   ok
+  });
+ }
+
+ $("status").textContent="申请GPU并验证真实权重……";
+
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("GPU Adapter创建失败");
+ const device=await adapter.requestDevice();
+
+ let gpuSuccess=0,gpuFail=0,verifiedBytes=0;
+ const errors=[];
+
+ for(let i=0;i<details.length;i++){
+  const t=details[i];
+  if(!t.ok)continue;
+
+  try{
+   const raw=await file.slice(
+    base+header[t.name].data_offsets[0],
+    base+header[t.name].data_offsets[1]
+   ).arrayBuffer();
+
+   const size=Math.ceil(raw.byteLength/4)*4;
+   const buffer=device.createBuffer({
+    size:Math.max(4,size),
+    usage:GPUBufferUsage.STORAGE|
+          GPUBufferUsage.COPY_DST|
+          GPUBufferUsage.COPY_SRC,
+    mappedAtCreation:true
+   });
+
+   new Uint8Array(buffer.getMappedRange()).set(
+    new Uint8Array(raw)
+   );
+   buffer.unmap();
+
+   // 每个Tensor回读最多4096字节
+   const sample=Math.min(raw.byteLength,4096);
+   const read=device.createBuffer({
+    size:Math.max(4,Math.ceil(sample/4)*4),
+    usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+   });
+
+   const enc=device.createCommandEncoder();
+   enc.copyBufferToBuffer(buffer,0,read,0,sample);
+   device.queue.submit([enc.finish()]);
+   await read.mapAsync(GPUMapMode.READ);
+
+   const result=new Uint8Array(read.getMappedRange());
+   const source=new Uint8Array(raw);
+   let mismatch=0;
+
+   for(let j=0;j<sample;j++){
+    if(result[j]!==source[j])mismatch++;
+   }
+
+   read.unmap();
+   buffer.destroy();
+   read.destroy();
+
+   if(mismatch===0){
+    gpuSuccess++;
+    verifiedBytes+=raw.byteLength;
+   }else{
+    gpuFail++;
+    errors.push(t.name+"：回读不一致");
+   }
+  }catch(e){
+   gpuFail++;
+   errors.push(t.name+"："+e.message);
+  }
+
+  if(i%20===0){
+   $("status").textContent=
+    "GPU验证："+(i+1)+"/"+details.length;
+  }
+ }
+
+ device.destroy();
+
+ const fmt=n=>(n/1048576).toFixed(2)+" MiB";
+
+ const lines=[
+  "DreamLite V6.11 Down Block报告",
+  "结果："+(invalid===0&&gpuFail===0?"验证通过":"存在异常"),
+  "",
+  "真实网络阶段：down_blocks.0",
+  "该阶段Tensor："+down.length,
+  "参与验证Tensor："+details.length,
+  "",
+  "真实模块统计：",
+  "ResNet 0："+groups.resnet0.length,
+  "Attention 0："+groups.attention0.length,
+  "ResNet 1："+groups.resnet1.length,
+  "Attention 1："+groups.attention1.length,
+  "Downsampler："+groups.downsample.length,
+  "",
+  "权重检查：",
+  "字节长度异常："+invalid,
+  "权重数据总量："+fmt(totalBytes),
+  "",
+  "GPU验证：",
+  "成功Tensor："+gpuSuccess,
+  "失败Tensor："+gpuFail,
+  "抽样回读一致："+gpuSuccess+"/"+(gpuSuccess+gpuFail),
+  "成功验证数据："+fmt(verifiedBytes),
+  "",
+  "【真实Tensor名称与Shape】",
+  ...details.map(t=>
+   (t.ok?"通过 ":"异常 ")+t.name+
+   " | "+t.dtype+
+   " | ["+t.shape.join(",")+"]"
+  ),
+  "",
+  "失败详情：",
+  ...(errors.length?errors:["无"]),
+  "",
+  "说明：本阶段扫描真实网络结构，并逐个上传Tensor到GPU进行抽样回读。",
+  "每个Tensor验证后释放GPU Buffer。",
+  "本阶段没有执行完整Down Block计算，也没有验证真实隐藏状态数据流。"
+ ];
+
+ $("out").textContent=lines.join("\n");
+ $("status").textContent="V6.11验证完成";
+}
+
+$("run").onclick=async()=>{
+ $("run").disabled=true;
+ try{
+  await run();
+ }catch(e){
+  $("status").textContent="测试失败："+e.message;
+  $("out").textContent=e.stack||e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+</script>
+</body>
+</html>
