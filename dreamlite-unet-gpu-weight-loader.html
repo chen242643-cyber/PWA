@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite UNet GPU Weight Loader</title>
+<style>
+:root{
+ --bg:#100f18;
+ --card:#1c1a28;
+ --pink:#ff83bd;
+ --violet:#a78bfa;
+ --green:#65e6a6;
+ --red:#ff7373;
+ --text:#f5f1fa;
+ --muted:#aaa3b8;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;
+ padding:18px;
+ background:var(--bg);
+ color:var(--text);
+ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+main{max-width:850px;margin:auto}
+h1{font-size:24px;color:var(--pink)}
+.card{
+ background:var(--card);
+ border:1px solid #393447;
+ border-radius:15px;
+ padding:16px;
+ margin:14px 0;
+}
+p{color:var(--muted);line-height:1.7;font-size:13px}
+button{
+ border:0;
+ border-radius:10px;
+ padding:12px 16px;
+ background:var(--pink);
+ color:#241522;
+ font-weight:700;
+ margin:5px 4px 5px 0;
+}
+button.secondary{
+ background:var(--violet);
+}
+button:disabled{opacity:.4}
+input[type=file]{
+ width:100%;
+ padding:12px;
+ background:#292637;
+ color:white;
+ border-radius:9px;
+}
+.stats{
+ display:grid;
+ grid-template-columns:repeat(2,1fr);
+ gap:10px;
+}
+.box{
+ background:#292637;
+ padding:13px;
+ border-radius:10px;
+}
+.box span{
+ color:var(--muted);
+ font-size:12px;
+}
+.box strong{
+ display:block;
+ color:var(--green);
+ font-size:19px;
+ margin-top:6px;
+ overflow-wrap:anywhere;
+}
+.bar{
+ height:10px;
+ background:#383347;
+ border-radius:10px;
+ overflow:hidden;
+ margin:14px 0;
+}
+.bar div{
+ width:0%;
+ height:100%;
+ background:var(--green);
+ transition:width .15s;
+}
+#log{
+ white-space:pre-wrap;
+ line-height:1.7;
+ overflow-wrap:anywhere;
+ font-size:13px;
+}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite · UNet GPU 权重加载器</h1>
+<p>本地 Safetensors → WebGPU 分块上传测试。不上传服务器，不需要 API。</p>
+
+<div class="card">
+<h3>① 选择 UNet 权重文件</h3>
+<input id="file" type="file" accept=".safetensors">
+<p>
+请选择 unet 文件夹里的
+diffusion_pytorch_model.safetensors。
+本工具只读取文件头和实际权重数据，不会将整个文件一次性载入内存。
+</p>
+</div>
+
+<div class="card">
+<h3>② 文件检查</h3>
+<div class="stats">
+<div class="box">
+<span>文件大小</span>
+<strong id="size">--</strong>
+</div>
+<div class="box">
+<span>张量数量</span>
+<strong id="count">--</strong>
+</div>
+<div class="box">
+<span>参数总量</span>
+<strong id="params">--</strong>
+</div>
+<div class="box">
+<span>GPU 状态</span>
+<strong id="gpu">尚未检测</strong>
+</div>
+</div>
+</div>
+
+<div class="card">
+<h3>③ GPU 上传进度</h3>
+<div class="bar">
+<div id="progress"></div>
+</div>
+<div id="pct">0%</div>
+<div id="log">等待选择模型文件……</div>
+
+<br>
+<button id="start" disabled>开始 WebGPU 加载</button>
+<button id="release" class="secondary">释放 GPU 内存</button>
+</div>
+
+<div class="card">
+<h3>④ 加载说明</h3>
+<p>
+本工具将 Safetensors 文件的数据区分块上传到 WebGPU Storage Buffer。
+上传成功只代表 GPU 缓冲区测试通过，不代表完整 UNet 已经能够推理或生成图像。
+后续还需要实现张量数据类型解码、权重映射、模型结构、文本编码器、Scheduler 和 VAE。
+</p>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+let selectedFile = null;
+let gpuDevice = null;
+let gpuBuffers = [];
+let dataStart = 0;
+let dataBytes = 0;
+let tensorCount = 0;
+let parameterCount = 0n;
+let loading = false;
+
+function formatBytes(bytes){
+ const units=["B","KB","MB","GB","TB"];
+ let i=0;
+ let n=bytes;
+ while(n>=1024 && i<units.length-1){
+  n/=1024;
+  i++;
+ }
+ return n.toFixed(2)+" "+units[i];
+}
+
+function log(message,type=""){
+ $("log").className=type;
+ $("log").textContent=message;
+}
+
+function updateProgress(value){
+ const p=Math.max(0,Math.min(100,value));
+ $("progress").style.width=p+"%";
+ $("pct").textContent=p.toFixed(1)+"%";
+}
+
+async function inspectFile(file){
+ selectedFile=file;
+ $("start").disabled=true;
+ $("size").textContent=formatBytes(file.size);
+ $("count").textContent="读取中";
+ $("params").textContent="读取中";
+ log("正在检查 Safetensors 文件头……");
+
+ try{
+  if(file.size<8){
+   throw new Error("文件太小，不是有效的 Safetensors 文件。");
+  }
+
+  const first=await file.slice(0,8).arrayBuffer();
+  const headerLength=Number(
+   new DataView(first).getBigUint64(0,true)
+  );
+
+  if(
+   !Number.isSafeInteger(headerLength)||
+   headerLength<=0||
+   headerLength>64*1024*1024||
+   8+headerLength>file.size
+  ){
+   throw new Error("Safetensors Header 长度无效。");
+  }
+
+  const headerBuffer=await file.slice(
+   8,8+headerLength
+  ).arrayBuffer();
+
+  const header=JSON.parse(
+   new TextDecoder("utf-8",{fatal:true}).decode(headerBuffer)
+  );
+
+  dataStart=8+headerLength;
+  dataBytes=file.size-dataStart;
+
+  tensorCount=0;
+  parameterCount=0n;
+
+  for(const [name,item] of Object.entries(header)){
+   if(name==="__metadata__")continue;
+
+   if(
+    !item||
+    !Array.isArray(item.shape)||
+    !Array.isArray(item.data_offsets)
+   ){
+    continue;
+   }
+
+   if(!item.shape.every(d=>
+    Number.isSafeInteger(d)&&d>=0
+   )){
+    continue;
+   }
+
+   tensorCount++;
+
+   const count=item.shape.reduce(
+    (total,dimension)=>total*BigInt(dimension),
+    1n
+   );
+
+   parameterCount+=count;
+  }
+
+  $("count").textContent=tensorCount.toLocaleString();
+  $("params").textContent=parameterCount.toLocaleString();
+
+  log(
+   "✅ Safetensors 文件头检查成功！\n"+
+   "文件："+file.name+"\n"+
+   "张量数量："+tensorCount+"\n"+
+   "参数总量："+parameterCount.toLocaleString()+"\n"+
+   "权重数据区："+formatBytes(dataBytes)+"\n"+
+   "等待 GPU 上传。"
+  );
+
+  $("start").disabled=false;
+
+ }catch(error){
+  $("count").textContent="失败";
+  $("params").textContent="--";
+  log("❌ 文件检查失败：\n"+error.message,"bad");
+ }
+}
+
+$("file").addEventListener("change",event=>{
+ const file=event.target.files[0];
+ if(file)inspectFile(file);
+});
+
+async function releaseGPU(){
+ loading=false;
+
+ for(const buffer of gpuBuffers){
+  try{buffer.destroy()}catch(e){}
+ }
+
+ gpuBuffers=[];
+
+ if(gpuDevice){
+  try{gpuDevice.destroy()}catch(e){}
+  gpuDevice=null;
+ }
+
+ $("gpu").textContent="已释放";
+ updateProgress(0);
+}
+
+$("release").addEventListener("click",async()=>{
+ await releaseGPU();
+ log("GPU 缓冲区已释放。");
+});
+
+async function startLoading(){
+ if(!selectedFile||loading)return;
+
+ await releaseGPU();
+
+ loading=true;
+ $("start").disabled=true;
+
+ try{
+  if(!navigator.gpu){
+   throw new Error(
+    "当前浏览器没有可用 WebGPU。请使用支持 WebGPU 的浏览器和设备。"
+   );
+  }
+
+  log("正在请求 WebGPU Adapter……");
+
+  const adapter=await navigator.gpu.requestAdapter();
+
+  if(!adapter){
+   throw new Error("没有找到可用 GPU Adapter。");
+  }
+
+  const limits=adapter.limits;
+
+  const maxBufferSize=Math.min(
+   limits.maxBufferSize,
+   limits.maxStorageBufferBindingSize,
+   128*1024*1024
+  );
+
+  if(maxBufferSize<4){
+   throw new Error("GPU 最大缓冲区限制不足。");
+  }
+
+  gpuDevice=await adapter.requestDevice();
+
+  $("gpu").textContent="设备创建成功";
+
+  log(
+   "✅ GPU 设备创建成功\n"+
+   "最大缓冲区："+formatBytes(limits.maxBufferSize)+"\n"+
+   "最大 Storage Buffer："+formatBytes(limits.maxStorageBufferBindingSize)+"\n"+
+   "准备分块上传权重……"
+  );
+
+  const chunkSize=Math.floor(
+   Math.min(maxBufferSize,32*1024*1024)/4
+  )*4;
+
+  let uploaded=0;
+  let chunkNumber=0;
+
+  const startTime=performance.now();
+
+  while(uploaded<dataBytes){
+   if(!loading){
+    throw new Error("上传已取消。");
+   }
+
+   const remaining=dataBytes-uploaded;
+   const currentSize=Math.floor(
+    Math.min(chunkSize,remaining)/4
+   )*4;
+
+   if(currentSize<=0)break;
+
+   const start=dataStart+uploaded;
+   const end=start+currentSize;
+
+   const arrayBuffer=await selectedFile.slice(
+    start,end
+   ).arrayBuffer();
+
+   const gpuBuffer=gpuDevice.createBuffer({
+    size:currentSize,
+    usage:GPUBufferUsage.STORAGE|
+          GPUBufferUsage.COPY_DST
+   });
+
+   gpuDevice.queue.writeBuffer(
+    gpuBuffer,
+    0,
+    arrayBuffer
+   );
+
+   gpuBuffers.push(gpuBuffer);
+
+   uploaded+=currentSize;
+   chunkNumber++;
+
+   updateProgress(uploaded/dataBytes*100);
+
+   log(
+    "正在上传 UNet 权重……\n"+
+    "已上传："+formatBytes(uploaded)+" / "+formatBytes(dataBytes)+"\n"+
+    "进度："+(uploaded/dataBytes*100).toFixed(1)+"%\n"+
+    "GPU 缓冲区块："+chunkNumber
+   );
+
+   await new Promise(resolve=>setTimeout(resolve,0));
+  }
+
+  await gpuDevice.queue.onSubmittedWorkDone();
+
+  if(uploaded!==dataBytes){
+   throw new Error("权重数据没有完整上传。");
+  }
+
+  const elapsed=(
+   (performance.now()-startTime)/1000
+  ).toFixed(2);
+
+  log(
+   "🎉 WebGPU 权重分块上传成功！\n"+
+   "文件："+selectedFile.name+"\n"+
+   "张量数量："+tensorCount+"\n"+
+   "参数总量："+parameterCount.toLocaleString()+"\n"+
+   "已上传："+formatBytes(uploaded)+"\n"+
+   "GPU 缓冲区块："+chunkNumber+"\n"+
+   "耗时："+elapsed+" 秒\n\n"+
+   "注意：当前完成的是原始权重数据上传测试，尚未完成完整 UNet 权重映射和推理。"
+  ,"good");
+
+ }catch(error){
+  log(
+   "❌ GPU 加载失败：\n"+
+   error.message+
+   "\n\n可以释放 GPU 内存后重试。"
+  ,"bad");
+
+ }finally{
+  loading=false;
+  $("start").disabled=!selectedFile;
+ }
+}
+
+$("start").addEventListener("click",startLoading);
+
+window.addEventListener("pagehide",()=>{
+ for(const buffer of gpuBuffers){
+  try{buffer.destroy()}catch(e){}
+ }
+});
+</script>
+
+</body>
+</html>
