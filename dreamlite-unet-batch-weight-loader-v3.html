@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#10121c">
+<title>DreamLite Batch Weight Loader V3</title>
+<style>
+:root{
+ --bg:#10121c;--panel:#191d2b;--panel2:#22283a;
+ --text:#eef1ff;--muted:#9ba6c2;--pink:#ff83bd;
+ --violet:#a78bfa;--green:#62e6a7;--red:#ff7185;
+ --border:#303950;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;background:var(--bg);color:var(--text);
+ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif
+}
+.container{max-width:1050px;margin:auto}
+header,.panel{
+ background:var(--panel);border:1px solid var(--border);
+ border-radius:16px;padding:18px;margin-bottom:15px
+}
+header{background:linear-gradient(135deg,#30213e,#191d2b)}
+h1{font-size:23px;margin:0 0 8px}
+h2{font-size:17px;margin:0 0 14px}
+small,.muted,.note{color:var(--muted)}
+.note{font-size:12px;line-height:1.7}
+.badge{
+ display:inline-block;padding:5px 10px;border-radius:20px;
+ background:#3b2b4c;color:var(--pink);font-size:12px
+}
+.stats{
+ display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px
+}
+.stat{padding:13px;background:var(--panel2);border-radius:11px}
+.stat small{display:block;margin-bottom:7px}
+.stat strong{font-size:18px;overflow-wrap:anywhere}
+.green{color:var(--green)}
+.red{color:var(--red)}
+.violet{color:var(--violet)}
+button,.filelabel{
+ border:0;border-radius:10px;padding:12px 15px;
+ background:linear-gradient(135deg,var(--pink),var(--violet));
+ color:#171321;font-weight:700;font-size:13px;
+ cursor:pointer;display:inline-block;margin:3px 3px 3px 0
+}
+button.secondary{background:#303950;color:var(--text)}
+button:disabled{opacity:.4;cursor:not-allowed}
+input[type=file]{display:none}
+input[type=search]{
+ width:100%;padding:12px;border:1px solid var(--border);
+ border-radius:9px;background:#111725;color:var(--text);
+ margin:8px 0 12px;font-size:14px
+}
+.status{
+ padding:12px;border-radius:10px;background:#111725;
+ color:var(--muted);font-size:13px;line-height:1.7;
+ white-space:pre-wrap;overflow-wrap:anywhere
+}
+.progress{
+ height:10px;background:#303950;border-radius:20px;
+ overflow:hidden;margin:10px 0
+}
+.progress div{
+ height:100%;width:0%;
+ background:linear-gradient(90deg,var(--pink),var(--violet));
+ transition:width .15s
+}
+.row{
+ padding:12px;background:var(--panel2);border-radius:10px;
+ margin:7px 0;display:flex;justify-content:space-between;
+ gap:10px;font-size:13px;overflow-wrap:anywhere
+}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:620px;font-size:12px}
+th,td{padding:10px;border-bottom:1px solid var(--border);text-align:left}
+th{color:var(--pink)}
+td{overflow-wrap:anywhere}
+select{
+ width:100%;padding:12px;background:#111725;color:var(--text);
+ border:1px solid var(--border);border-radius:9px;margin:8px 0
+}
+@media(min-width:700px){
+ .stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+<header>
+ <h1>DreamLite · Batch Weight Loader V3</h1>
+ <div class="muted">全量 UNet Tensor · WebGPU 分批上传 · 回读验证</div>
+ <p><span class="badge">WEBGPU BATCH VALIDATION V3</span></p>
+</header>
+
+<section class="panel">
+ <h2>① 选择 UNet 权重</h2>
+ <label class="filelabel" for="modelFile">
+  选择 diffusion_pytorch_model.safetensors
+ </label>
+ <input id="modelFile" type="file" accept=".safetensors">
+ <div id="fileStatus" class="status" style="margin-top:12px">
+  等待选择模型文件……
+ </div>
+ <p class="note">
+  本工具不会把整个模型一次性载入内存。
+  使用小块文件读取和 GPU 回读验证。
+ </p>
+</section>
+
+<section class="panel">
+ <h2>② 模型统计</h2>
+ <div class="stats">
+  <div class="stat"><small>Tensor 总数</small><strong id="total">--</strong></div>
+  <div class="stat"><small>总参数量</small><strong id="params">--</strong></div>
+  <div class="stat"><small>文件大小</small><strong id="size">--</strong></div>
+  <div class="stat"><small>数据类型</small><strong id="dtype">--</strong></div>
+  <div class="stat"><small>有效 Tensor</small><strong id="valid">--</strong></div>
+  <div class="stat"><small>异常 Tensor</small><strong id="invalid">--</strong></div>
+  <div class="stat"><small>GPU 成功</small><strong class="green" id="passed">0</strong></div>
+  <div class="stat"><small>GPU 失败</small><strong class="red" id="failed">0</strong></div>
+ </div>
+</section>
+
+<section class="panel">
+ <h2>③ GPU 批量设置</h2>
+ <label class="note">每批读取大小</label>
+ <select id="chunkSize">
+  <option value="2">2 MB（低内存模式）</option>
+  <option value="4">4 MB</option>
+  <option value="8" selected>8 MB（推荐）</option>
+  <option value="16">16 MB</option>
+ </select>
+ <button id="start" disabled>开始全部 Tensor GPU 验证</button>
+ <button id="stop" class="secondary" disabled>停止测试</button>
+ <button id="reset" class="secondary">重置结果</button>
+ <div class="progress"><div id="progress"></div></div>
+ <div id="progressText" class="status">
+  等待开始……
+ </div>
+</section>
+
+<section class="panel">
+ <h2>④ 实时验证结果</h2>
+ <div id="gpuStatus" class="status">
+  尚未开始 GPU 测试。
+ </div>
+</section>
+
+<section class="panel">
+ <h2>⑤ 模块统计</h2>
+ <div id="moduleStats" class="status">
+  等待模型解析……
+ </div>
+</section>
+
+<section class="panel">
+ <h2>⑥ Tensor 验证记录</h2>
+ <input id="search" type="search" placeholder="搜索 Tensor 名称或模块">
+ <div class="tablewrap">
+  <table>
+   <thead>
+    <tr>
+     <th>Tensor</th>
+     <th>Shape</th>
+     <th>dtype</th>
+     <th>数据大小</th>
+     <th>状态</th>
+    </tr>
+   </thead>
+   <tbody id="results">
+    <tr><td colspan="5">等待模型导入</td></tr>
+   </tbody>
+  </table>
+ </div>
+</section>
+
+<section class="panel">
+ <h2>⑦ 导出报告</h2>
+ <button id="export" disabled>导出 GPU 验证报告 JSON</button>
+ <div id="exportStatus" class="status">
+  完成测试后可以导出报告。
+ </div>
+</section>
+
+<section class="panel">
+ <h2>⑧ 测试说明</h2>
+ <div class="note">
+  本工具执行的是原始模型权重数据的 GPU 上传与回读校验。
+  通过后可以确认对应数据块上传前后保持一致。
+  这不等于 UNet 算子已经使用这些权重完成计算，
+  也不代表 DreamLite 已经可以生成图像。
+ </div>
+</section>
+
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+let file=null;
+let tensors=[];
+let report=null;
+let device=null;
+let running=false;
+let stopRequested=false;
+let passed=0;
+let failed=0;
+let completed=0;
+
+const DATA_TYPES={
+ BF16:2,F16:2,F32:4,F64:8,
+ I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1
+};
+
+function fmt(n){
+ return Number(n).toLocaleString("en-US");
+}
+function formatBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1024**2)return (n/1024).toFixed(2)+" KB";
+ if(n<1024**3)return (n/1024**2).toFixed(2)+" MB";
+ return (n/1024**3).toFixed(2)+" GB";
+}
+function setStatus(id,msg,color){
+ $(id).textContent=msg;
+ if(color)$(id).style.color=color;
+}
+function classify(name){
+ const n=name.toLowerCase();
+
+ if(n.startsWith("down_blocks.")){
+  if(n.includes(".attentions."))return "Encoder Attention";
+  if(n.includes(".resnets."))return "Encoder ResBlock";
+  if(n.includes(".downsamplers."))return "Downsample";
+  return "Encoder";
+ }
+ if(n.startsWith("up_blocks.")){
+  if(n.includes(".attentions."))return "Decoder Attention";
+  if(n.includes(".resnets."))return "Decoder ResBlock";
+  if(n.includes(".upsamplers."))return "Upsample";
+  return "Decoder";
+ }
+ if(n.startsWith("mid_block.")){
+  if(n.includes(".attentions."))return "Middle Attention";
+  if(n.includes(".resnets."))return "Middle ResBlock";
+  return "Middle";
+ }
+ if(n.startsWith("time_embedding."))return "Time Embedding";
+ if(n.startsWith("add_embedding."))return "Addition Embedding";
+ if(n.startsWith("conv_in."))return "Input Conv";
+ if(n.startsWith("conv_out."))return "Output Conv";
+ if(n.startsWith("conv_norm_out."))return "Output Norm";
+ if(n.startsWith("encoder_hid_proj."))return "Text Projection";
+ return "Other";
+}
+
+async function parseFile(f){
+ const first=await f.slice(0,8).arrayBuffer();
+ const length=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(length)||length<2||length>64*1024*1024){
+  throw new Error("Safetensors Header 长度异常");
+ }
+
+ const raw=await f.slice(8,8+length).arrayBuffer();
+ const header=JSON.parse(new TextDecoder().decode(raw));
+ const dataStart=8+length;
+ const list=[];
+ let params=0;
+ let invalid=0;
+
+ for(const [name,item] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+
+  const shape=Array.isArray(item.shape)?item.shape.map(Number):[];
+  const dtype=String(item.dtype||"UNKNOWN");
+  const offsets=item.data_offsets;
+  const count=shape.reduce((a,b)=>a*b,1);
+
+  let start=-1,end=-1,valid=true,error="";
+
+  if(!Array.isArray(offsets)||offsets.length!==2){
+   valid=false;error="偏移格式错误";
+  }else{
+   start=Number(offsets[0]);
+   end=Number(offsets[1]);
+   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||
+      start<0||end<start||dataStart+end>f.size){
+    valid=false;error="数据区间非法";
+   }
+  }
+
+  const unit=DATA_TYPES[dtype];
+  if(!unit){
+   valid=false;error="不支持的数据类型 "+dtype;
+  }else if(valid&&end-start!==count*unit){
+   valid=false;error="Shape 与字节数不一致";
+  }
+
+  params+=count;
+
+  list.push({
+   name,shape,dtype,params:count,
+   start,end,bytes:end-start,
+   category:classify(name),
+   valid,error,
+   result:"等待"
+  });
+ }
+
+ list.sort((a,b)=>a.start-b.start);
+
+ let lastEnd=0;
+ for(const t of list){
+  if(t.valid&&t.start<lastEnd){
+   t.valid=false;
+   t.error="数据区间重叠";
+  }
+  if(t.valid)lastEnd=t.end;
+ }
+
+ invalid=list.filter(t=>!t.valid).length;
+
+ return {
+  tensors:list,
+  params,
+  invalid,
+  valid:list.length-invalid,
+  dataStart,
+  headerBytes:dataStart
+ };
+}
+
+function renderModules(){
+ const map={};
+ for(const t of tensors){
+  map[t.category]=(map[t.category]||0)+1;
+ }
+ const box=$("moduleStats");
+ box.innerHTML="";
+ Object.entries(map).sort((a,b)=>b[1]-a[1]).forEach(([name,count])=>{
+  const row=document.createElement("div");
+  row.className="row";
+  const a=document.createElement("strong");
+  a.textContent=name;
+  const b=document.createElement("span");
+  b.textContent=fmt(count)+" tensors";
+  b.className="green";
+  row.append(a,b);
+  box.appendChild(row);
+ });
+}
+
+function renderResults(){
+ const q=$("search").value.trim().toLowerCase();
+ const list=tensors.filter(t=>
+  (t.name+" "+t.category+" "+t.dtype+" "+t.result).toLowerCase().includes(q)
+ );
+ const body=$("results");
+ body.innerHTML="";
+
+ list.slice(0,300).forEach(t=>{
+  const tr=document.createElement("tr");
+  const values=[
+   t.name,
+   "["+t.shape.join(",")+"]",
+   t.dtype,
+   formatBytes(t.bytes),
+   t.result
+  ];
+  values.forEach((v,i)=>{
+   const td=document.createElement("td");
+   td.textContent=v;
+   if(i===4){
+    td.className=v==="通过"?"green":v==="失败"?"red":"
