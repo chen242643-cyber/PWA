@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.5 Attention结构检查</title>
+<style>
+body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px 3px;font-weight:bold}
+input{display:block;margin:12px 0;max-width:100%}
+pre,textarea{width:100%;box-sizing:border-box;background:#10111b;color:#eee;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+textarea{height:230px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.5 · Attention结构检查</h2>
+<p class="small">
+检查真实Q/K/V、Q/K RMSNorm、OUT投影权重。
+本阶段先确认真实网络结构，不擅自假设归一化维度。
+</p>
+
+<div class="card">
+<h3>① 选择文件</h3>
+<p>V6.0网络层绑定JSON</p>
+<input id="manifest" type="file" accept=".json">
+<p>UNet config.json</p>
+<input id="config" type="file" accept=".json">
+<p>真实UNet Safetensors</p>
+<input id="weights" type="file" accept=".safetensors">
+<button id="run">开始V6.5结构检查</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="card">
+<h3>② 检查结果</h3>
+<pre id="stats">等待分析</pre>
+</div>
+
+<div class="card">
+<h3>③ 报告</h3>
+<textarea id="report" readonly></textarea>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ if(first.byteLength!==8)throw Error("文件头读取失败");
+
+ const len=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)
+  throw Error("Safetensors Header长度异常");
+
+ const header=JSON.parse(
+  new TextDecoder().decode(
+   await file.slice(8,8+len).arrayBuffer()
+  )
+ );
+
+ return {header,dataStart:8+len,headerSize:len};
+}
+
+function shape(t){
+ return JSON.stringify(t.shape||[]);
+}
+
+function clean(n){
+ return n.replace(/\.(weight|bias|scale|shift|gamma|beta)$/i,"");
+}
+
+function classify(name){
+ const n=name.toLowerCase();
+
+ if(/\.to_q\.(weight|bias)$|\.q_proj\.(weight|bias)$/.test(n))return "Q";
+ if(/\.to_k\.(weight|bias)$|\.k_proj\.(weight|bias)$/.test(n))return "K";
+ if(/\.to_v\.(weight|bias)$|\.v_proj\.(weight|bias)$/.test(n))return "V";
+ if(/\.to_out(\.0)?\.(weight|bias)$|\.out_proj\.(weight|bias)$|\.o_proj\.(weight|bias)$/.test(n))return "OUT";
+
+ if(/norm_q|q_norm|norm.*query/.test(n))return "Q_NORM";
+ if(/norm_k|k_norm|norm.*key/.test(n))return "K_NORM";
+
+ if(/norm/.test(n))return "OTHER_NORM";
+ return "OTHER";
+}
+
+function moduleBase(name){
+ return name
+  .replace(/\.(weight|bias|scale|shift|gamma|beta)$/i,"")
+  .replace(/\.(to_q|q_proj|to_k|k_proj|to_v|v_proj)$/i,"")
+  .replace(/\.(to_out\.0|to_out|out_proj|o_proj)$/i,"")
+  .replace(/\.(norm_q|q_norm|norm_k|k_norm)$/i,"");
+}
+
+function groupTensors(tensors){
+ const groups={};
+
+ for(const t of tensors){
+  const kind=classify(t.name);
+  if(!["Q","K","V","OUT","Q_NORM","K_NORM"].includes(kind))continue;
+
+  const base=moduleBase(t.name);
+  if(!groups[base])groups[base]={};
+  if(!groups[base][kind])groups[base][kind]=[];
+  groups[base][kind].push(t);
+ }
+
+ return groups;
+}
+
+function validShape(s){
+ return Array.isArray(s)&&s.length>0&&
+ s.every(x=>Number.isSafeInteger(x)&&x>0);
+}
+
+$("run").onclick=async()=>{
+ const mf=$("manifest").files[0];
+ const cf=$("config").files[0];
+ const wf=$("weights").files[0];
+
+ if(!mf||!cf||!wf){
+  $("status").textContent="请先选择三个文件";
+  return;
+ }
+
+ $("run").disabled=true;
+
+ try{
+  $("status").textContent="正在读取模型结构……";
+
+  const manifest=JSON.parse(await mf.text());
+  const config=JSON.parse(await cf.text());
+
+  if(manifest.format!=="DreamLite-UNet-Layer-Binding"||
+     manifest.version!=="6.0")
+   throw Error("请选择V6.0网络层绑定清单");
+
+  if(config._class_name!=="DreamLiteUNetModel")
+   throw Error("UNet配置类型不匹配");
+
+  if(manifest.source.weights_size!==wf.size)
+   throw Error("权重文件与V6.0清单不匹配");
+
+  const parsed=await readHeader(wf);
+  const header=parsed.header;
+
+  if(parsed.headerSize!==manifest.source.header_size)
+   throw Error("Safetensors Header与清单不一致");
+
+  const tensors=manifest.tensors||[];
+  const groups=groupTensors(tensors);
+
+  let selected=null;
+
+  for(const [name,g] of Object.entries(groups)){
+   if(g.Q&&g.K&&g.V){
+    selected={name,...g};
+    break;
+   }
+  }
+
+  if(!selected)throw Error("没有找到完整Q/K/V模块");
+
+  const details=[];
+  let qNormFound=0,kNormFound=0,outFound=0;
+
+  for(const [name,g] of Object.entries(groups)){
+   if(!g.Q&&!g.K&&!g.V&&!g.OUT&&!g.Q_NORM&&!g.K_NORM)continue;
+
+   const entry={module:name};
+
+   for(const kind of ["Q","K","V","Q_NORM","K_NORM","OUT"]){
+    const list=g[kind]||[];
+
+    entry[kind]=list.map(t=>{
+     const actual=header[t.name];
+
+     const valid=!!actual&&
+      validShape(actual.shape)&&
+      JSON.stringify(actual.shape)===JSON.stringify(t.shape)&&
+      actual.dtype==="BF16";
+
+     if(kind==="Q_NORM"&&valid)qNormFound++;
+     if(kind==="K_NORM"&&valid)kNormFound++;
+     if(kind==="OUT"&&valid)outFound++;
+
+     return {
+      name:t.name,
+      shape:actual?.shape||t.shape,
+      dtype:actual?.dtype||"缺失",
+      header_match:valid
+     };
+    });
+   }
+
+   details.push(entry);
+  }
+
+  const q=selected.Q[0];
+  const k=selected.K[0];
+  const v=selected.V[0];
+
+  const qInfo=header[q.name];
+  const kInfo=header[k.name];
+  const vInfo=header[v.name];
+
+  const qRows=qInfo.shape[0];
+  const qCols=qInfo.shape[1];
+  const kRows=kInfo.shape[0];
+  const kCols=kInfo.shape[1];
+  const vRows=vInfo.shape[0];
+  const vCols=vInfo.shape[1];
+
+  const report=[
+   "DreamLite V6.5 Attention结构检查报告",
+   "",
+   "结果：真实权重结构检查完成",
+   "",
+   "UNet类型："+config._class_name,
+   "QK Norm配置："+(config.qk_norm||"未配置"),
+   "Q/K/V模块："+selected.name,
+   "",
+   "Q："+q.name,
+   "Q Shape："+JSON.stringify(qInfo.shape),
+   "K："+k.name,
+   "K Shape："+JSON.stringify(kInfo.shape),
+   "V："+v.name,
+   "V Shape："+JSON.stringify(vInfo.shape),
+   "",
+   "Q输入维度："+qCols,
+   "Q输出维度："+qRows,
+   "K输入维度："+kCols,
+   "K输出维度："+kRows,
+   "V输入维度："+vCols,
+   "V输出维度："+vRows,
+   "",
+   "Q/K/V真实Header：匹配",
+   "",
+   "Q RMSNorm候选："+qNormFound,
+   "K RMSNorm候选："+kNormFound,
+   "OUT投影候选："+outFound,
+   "",
+   "OUT及Norm详细清单：",
+   ...details.filter(x=>
+    x.Q_NORM?.length||x.K_NORM?.length||x.OUT?.length
+   ).flatMap(x=>[
+    "",
+    "模块："+x.module,
+    ...(x.Q_NORM||[]).map(t=>"Q_NORM "+t.name+" "+JSON.stringify(t.shape)),
+    ...(x.K_NORM||[]).map(t=>"K_NORM "+t.name+" "+JSON.stringify(t.shape)),
+    ...(x.OUT||[]).map(t=>"OUT "+t.name+" "+JSON.stringify(t.shape))
+   ]),
+   "",
+   "配置通道："+JSON.stringify(config.block_out_channels),
+   "Attention Head配置："+JSON.stringify(config.attention_head_dim),
+   "KV Heads："+config.num_kv_heads,
+   "QK Norm："+config.qk_norm,
+   "",
+   "说明：",
+   "本阶段只读取真实Tensor名称、Shape、dtype和Header。",
+   "Norm候选需结合具体模块名称确认。",
+   "尚未执行RMSNorm、OUT投影或完整Attention计算。"
+  ].join("\n");
+
+  $("stats").textContent=report;
+  $("report").value=report;
+  $("status").textContent="V6.5结构检查完成！";
+
+ }catch(e){
+  $("status").textContent="检查失败："+e.message;
+  $("stats").textContent=e.stack||e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();
+ t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告文字复制";
+ }
+};
+</script>
+</body>
+</html>
