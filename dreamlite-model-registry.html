@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#10121c">
+<title>DreamLite · Model Registry</title>
+<style>
+:root{
+  --bg:#10121c;
+  --panel:#191d2b;
+  --panel2:#202638;
+  --text:#eef1ff;
+  --muted:#9ba6c2;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#62e6a7;
+  --red:#ff7185;
+  --border:#303950;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:20px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+.container{max-width:1100px;margin:auto}
+header{
+  padding:24px;
+  border:1px solid var(--border);
+  border-radius:20px;
+  background:linear-gradient(135deg,#25213a,#171d2e);
+  margin-bottom:18px;
+}
+h1{font-size:25px;margin:0 0 8px}
+.subtitle{color:var(--muted);font-size:13px;line-height:1.6}
+.badge{
+  display:inline-block;
+  padding:5px 10px;
+  border-radius:20px;
+  background:#302847;
+  color:var(--pink);
+  font-size:12px;
+  margin-top:10px;
+}
+.panel{
+  background:var(--panel);
+  border:1px solid var(--border);
+  border-radius:16px;
+  padding:18px;
+  margin-bottom:16px;
+}
+h2{font-size:17px;margin:0 0 15px}
+.stats{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:10px;
+}
+.stat{
+  padding:15px;
+  border-radius:12px;
+  background:var(--panel2);
+  min-width:0;
+}
+.stat small{display:block;color:var(--muted);margin-bottom:7px}
+.stat strong{font-size:19px;overflow-wrap:anywhere}
+.green{color:var(--green)}
+.pink{color:var(--pink)}
+.violet{color:var(--violet)}
+button,.button{
+  display:inline-block;
+  border:0;
+  border-radius:10px;
+  padding:12px 16px;
+  background:linear-gradient(135deg,#ff83bd,#a78bfa);
+  color:#171321;
+  font-weight:700;
+  cursor:pointer;
+  font-size:14px;
+}
+button.secondary{
+  background:#303950;
+  color:var(--text);
+}
+input[type=file]{display:none}
+.file-label{display:inline-block}
+input[type=search]{
+  width:100%;
+  padding:13px;
+  border-radius:10px;
+  border:1px solid var(--border);
+  background:#111725;
+  color:var(--text);
+  margin:8px 0 14px;
+  font-size:14px;
+}
+.status{
+  padding:12px;
+  border-radius:10px;
+  background:#111725;
+  color:var(--muted);
+  line-height:1.6;
+  font-size:13px;
+  overflow-wrap:anywhere;
+}
+.component{
+  padding:13px;
+  background:var(--panel2);
+  border-radius:10px;
+  margin:8px 0;
+  display:flex;
+  justify-content:space-between;
+  gap:10px;
+  align-items:center;
+}
+.component span:last-child{color:var(--green);font-size:12px}
+.table-wrap{overflow-x:auto}
+table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:12px;
+  min-width:650px;
+}
+th,td{
+  padding:10px;
+  text-align:left;
+  border-bottom:1px solid var(--border);
+  overflow-wrap:anywhere;
+}
+th{color:var(--pink);background:#202638}
+td{color:#dce2f7}
+.shape{color:var(--violet)}
+.progress{
+  height:8px;
+  background:#303950;
+  border-radius:20px;
+  overflow:hidden;
+  margin-top:10px;
+}
+.progress div{
+  height:100%;
+  width:0;
+  background:linear-gradient(90deg,var(--pink),var(--violet));
+}
+.note{font-size:12px;color:var(--muted);line-height:1.7}
+@media(min-width:700px){
+  .stats{grid-template-columns:repeat(4,minmax(0,1fr))}
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+<header>
+  <h1>DreamLite · Model Registry</h1>
+  <div class="subtitle">
+    DreamLite Mobile 模型注册中心<br>
+    UNet 权重清单 · 模型组件 · Tensor 元数据管理
+  </div>
+  <div class="badge">LOCAL MODEL REGISTRY · V1.0</div>
+</header>
+
+<section class="panel">
+  <h2>① 模型报告导入</h2>
+  <p class="note">
+    页面会尝试自动读取同目录下的
+    dreamlite-unet-weight-mapping-report.json。
+    也可以手动选择本地 JSON 报告。
+  </p>
+
+  <label class="button file-label" for="reportFile">
+    选择 JSON 报告
+  </label>
+  <input id="reportFile" type="file" accept=".json,application/json">
+
+  <button class="secondary" id="reloadBtn">重新读取</button>
+  <button class="secondary" id="exportBtn">导出 Manifest</button>
+
+  <div class="status" id="status" style="margin-top:14px">
+    正在读取模型报告……
+  </div>
+</section>
+
+<section class="panel">
+  <h2>② UNet 模型统计</h2>
+  <div class="stats">
+    <div class="stat">
+      <small>Tensor 数量</small>
+      <strong id="tensorCount">--</strong>
+    </div>
+    <div class="stat">
+      <small>参数总量</small>
+      <strong id="parameterCount">--</strong>
+    </div>
+    <div class="stat">
+      <small>模型文件大小</small>
+      <strong id="fileSize">--</strong>
+    </div>
+    <div class="stat">
+      <small>数据类型</small>
+      <strong id="dtype">--</strong>
+    </div>
+    <div class="stat">
+      <small>有效 Tensor</small>
+      <strong class="green" id="validCount">--</strong>
+    </div>
+    <div class="stat">
+      <small>异常 Tensor</small>
+      <strong id="invalidCount">--</strong>
+    </div>
+    <div class="stat">
+      <small>重叠区间</small>
+      <strong id="overlapCount">--</strong>
+    </div>
+    <div class="stat">
+      <small>Header 大小</small>
+      <strong id="headerBytes">--</strong>
+    </div>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>③ DreamLite 模型组件</h2>
+  <div class="component">
+    <strong>UNet · DreamLiteUNetModel</strong>
+    <span>已登记配置</span>
+  </div>
+  <div class="component">
+    <strong>Text Encoder · Qwen3VL</strong>
+    <span>已登记配置</span>
+  </div>
+  <div class="component">
+    <strong>Tokenizer · Qwen2Tokenizer</strong>
+    <span>已登记配置</span>
+  </div>
+  <div class="component">
+    <strong>Processor · Qwen3VLProcessor</strong>
+    <span>已登记配置</span>
+  </div>
+  <div class="component">
+    <strong>Scheduler · FlowMatchEuler</strong>
+    <span>已登记配置</span>
+  </div>
+  <div class="component">
+    <strong>VAE · AutoencoderTiny</strong>
+    <span>已登记配置</span>
+  </div>
+  <p class="note">
+    组件登记表示配置已录入，不代表所有模型权重已经加载或完成推理。
+  </p>
+</section>
+
+<section class="panel">
+  <h2>④ Tensor 分类统计</h2>
+  <div id="categoryList" class="status">等待报告导入……</div>
+</section>
+
+<section class="panel">
+  <h2>⑤ Tensor 搜索</h2>
+  <input id="searchInput" type="search"
+    placeholder="搜索 Tensor 名称、Shape、dtype……">
+  <div class="status" id="tensorSummary">尚未载入 Tensor 清单</div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Tensor 名称</th>
+          <th>Shape</th>
+          <th>数据类型</th>
+          <th>参数量</th>
+        </tr>
+      </thead>
+      <tbody id="tensorTable">
+        <tr><td colspan="4">等待导入报告</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="progress"><div id="progressBar"></div></div>
+</section>
+
+<section class="panel">
+  <h2>⑥ 模型配置摘要</h2>
+  <pre id="configView" class="status" style="white-space:pre-wrap">等待配置……</pre>
+</section>
+
+<section class="panel">
+  <h2>⑦ 当前状态</h2>
+  <div class="status" id="finalStatus">
+    等待模型报告。
+  </div>
+  <p class="note">
+    本页面只读取 JSON 元数据，不会加载完整 safetensors 权重，
+    不会上传模型文件，也不会执行 GPU 推理。
+  </p>
+</section>
+
+</div>
+
+<script>
+"use strict";
+
+let report = null;
+let allTensors = [];
+let filteredTensors = [];
+let currentConfig = {
+  _class_name:"DreamLiteUNetModel",
+  in_channels:4,
+  out_channels:4,
+  block_out_channels:[256,512,896],
+  cross_attention_dim:2304,
+  layers_per_block:2,
+  use_sep_conv:true
+};
+
+const $ = id => document.getElementById(id);
+
+function formatNumber(value){
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toLocaleString("en-US") : "--";
+}
+
+function formatBytes(value){
+  const n = Number(value);
+  if(!Number.isFinite(n)) return "--";
+  if(n < 1024) return n+" B";
+  if(n < 1024**2) return (n/1024).toFixed(2)+" KB";
+  if(n < 1024**3) return (n/1024**2).toFixed(2)+" MB";
+  return (n/1024**3).toFixed(2)+" GB";
+}
+
+function setStatus(message, good=false){
+  $("status").textContent = message;
+  $("status").style.color = good ? "var(--green)" : "var(--muted)";
+}
+
+function getFirst(obj, keys, fallback=null){
+  for(const key of keys){
+    if(obj && obj[key] !== undefined && obj[key] !== null){
+      return obj[key];
+    }
+  }
+  return fallback;
+}
+
+function getTensorArray(data){
+  const candidates = [
+    data.tensors,
+    data.tensorList,
+    data.tensor_list,
+    data.entries,
+    data.records,
+    data.mapping
+  ];
+
+  for(const item of candidates){
+    if(Array.isArray(item)) return item;
+    if(item && typeof item === "object"){
+      return Object.entries(item).map(([name,value]) => ({
+        name,...(typeof value === "object" ? value : {})
+      }));
+    }
+  }
+
+  if(data.tensorMap && typeof data.tensorMap === "object"){
+    return Object.entries(data.tensorMap).map(([name,value])=>({
+      name,...(typeof value === "object" ? value : {})
+    }));
+  }
+
+  return [];
+}
+
+function normalizeTensor(t,index){
+  const name = getFirst(t,["name","tensorName","key","tensor"],"tensor_"+index);
+  const shape = getFirst(t,["shape","dimensions"],[]);
+  const dtype = getFirst(t,["dtype","data_type","type"],"Unknown");
+  const params = getFirst(t,["params","parameterCount","numel","elements"],null);
+
+  let count = Number(params);
+  if(!Number.isFinite(count) && Array.isArray(shape)){
+    count = shape.reduce((a,b)=>a*Number(b),1);
+  }
+
+  return {
+    name:String(name),
+    shape:Array.isArray(shape) ? shape : [],
+    dtype:String(dtype),
+    params:Number.isFinite(count) ? count : 0
+  };
+}
+
+function getCategoryData(data){
+  return getFirst(data,[
+    "categories",
+    "categoryStats",
+    "category_stats",
+    "moduleStats",
+    "module_stats"
+  ],{});
+}
+
+function renderCategories(categories){
+  const box = $("categoryList");
+  box.innerHTML = "";
+
+  if(Array.isArray(categories)){
+    categories.forEach(item=>{
+      const name = item.name || item.category || "Other";
+      const count = item.count ?? item.tensorCount ?? 0;
+      const row = document.createElement("div");
+      row.className = "component";
+      const left = document.createElement("strong");
+      left.textContent = name;
+      const right = document.createElement("span");
+      right.textContent = formatNumber(count)+" tensors";
+      row.append(left,right);
+      box.appendChild(row);
+    });
+    return;
+  }
+
+  if(categories && typeof categories === "object"){
+    const entries = Object.entries(categories);
+    if(entries.length){
+      entries.forEach(([name,value])=>{
+        const count = typeof value === "number"
+          ? value
+          : (value.count ?? value.tensorCount ?? 0);
+        const row = document.createElement("div");
+        row.className = "component";
+        const left = document.createElement("strong");
+        left.textContent = name;
+        const right = document.createElement("span");
+        right.textContent = formatNumber(count)+" tensors";
+        row.append(left,right);
+        box.appendChild(row);
+      });
+      return;
+    }
+  }
+
+  box.textContent = "报告中没有独立的分类统计。";
+}
+
+function renderStats(data){
+  const tensorCount = getFirst(data,["tensorCount","tensor_count"],allTensors.length);
+  const parameterCount = getFirst(data,["parameterCount","parameter_count"],0);
+  const fileSize = getFirst(data,["fileSize","file_size"],0);
+  const dtype = getFirst(data,["dtypes","dtype"],"Unknown");
+  const validCount = getFirst(data,["validCount","valid_count"],"--");
+  const invalidCount = getFirst(data,["invalidCount","invalid_count"],"--");
+  const overlapCount = getFirst(data,["overlapCount","overlap_count"],"--");
+  const headerBytes = getFirst(data,["headerBytes","header_bytes"],0);
+
+  $("tensorCount").textContent = formatNumber(tensorCount);
+  $("parameterCount").textContent = formatNumber(parameterCount);
+  $("fileSize").textContent = formatBytes(fileSize);
+  $("dtype").textContent = Array.isArray(dtype) ? dtype.join(", ") : dtype;
+  $("validCount").textContent = formatNumber(validCount);
+  $("invalidCount").textContent = formatNumber(invalidCount);
+  $("overlapCount").textContent = formatNumber(overlapCount);
+  $("headerBytes").textContent = formatBytes(headerBytes);
+}
+
+function renderTable(){
+  const body = $("tensorTable");
+  body.innerHTML = "";
+
+  const limit = 150;
+  const rows = filteredTensors.slice(0,limit);
+
+  if(!rows.length){
+    body.innerHTML = '<tr><td colspan="4">没有找到匹配的 Tensor</td></tr>';
+  }else{
+    rows.forEach(t=>{
+      const tr = document.createElement("tr");
+      const values = [
+        t.name,
+        "["+t.shape.join(", ")+"]",
+        t.dtype,
+        formatNumber(t.params)
+      ];
+
+      values.forEach((value,index)=>{
+        const td = document.createElement("td");
+        td.textContent = value;
+        if(index===1) td.className = "shape";
+        tr.appendChild(td);
+      });
+      body.appendChild(tr);
+    });
+  }
+
+  $("tensorSummary").textContent =
+    "匹配 "+formatNumber(filteredTensors.length)+
+    " 个；当前显示 "+formatNumber(rows.length)+
+    " 个。最多显示前150条。";
+
+  const percent = allTensors.length
+    ? filteredTensors.length/allTensors.length*100 : 0;
+  $("progressBar").style.width = percent+"%";
+}
+
+function renderConfig(data){
+  const config = getFirst(data,["config","unetConfig","unet_config"],currentConfig);
+  currentConfig = config;
+  $("configView").textContent = JSON.stringify(config,null,2);
+}
+
+function loadReport(data){
+  if(!data || typeof data !== "object"){
+    throw new Error("JSON 内容不是有效对象");
+  }
+
+  report = data;
+  allTensors = getTensorArray(data).map(normalizeTensor);
+  filteredTensors = allTensors.slice();
+
+  renderStats(data);
+  renderCategories(getCategoryData(data));
+  renderTable();
+  renderConfig(data);
+
+  const fileName = getFirst(data,["fileName","file_name"],"未提供文件名");
+  setStatus(
+    "报告读取成功！\n"+
+    "文件："+fileName+"\n"+
+    "Tensor："+allTensors.length+" 个",
+    true
+  );
+
+  $("finalStatus").textContent =
+    "JSON 报告已载入。当前页面管理的是模型元数据清单，"+
+    "并未加载真实模型权重或运行推理。";
+}
+
+async function loadFromURL(){
+  try{
+    setStatus("正在读取同目录 JSON 报告……");
+    const response = await fetch(
+      "./dreamlite-unet-weight-mapping-report.json",
+      {cache:"no-store"}
+    );
+    if(!response.ok){
+      throw new Error("HTTP "+response.status);
+    }
+    const data = await response.json();
+    loadReport(data);
+  }catch(error){
+    setStatus(
+      "自动读取失败："+error.message+
+      "\n请使用“选择 JSON 报告”按钮手动导入。"
+    );
+  }
+}
+
+$("reportFile").addEventListener("change",async event=>{
+  const file = event.target.files[0];
+  if(!file) return;
+
+  try{
+    setStatus("正在读取："+file.name);
+    const text = await file.text();
+    const data = JSON.parse(text);
+    loadReport(data);
+  }catch(error){
+    setStatus("导入失败："+error.message);
+  }
+});
+
+$("reloadBtn").addEventListener("click",loadFromURL);
+
+$("searchInput").addEventListener("input",event=>{
+  const query = event.target.value.trim().toLowerCase();
+
+  filteredTensors = allTensors.filter(t=>{
+    return t.name.toLowerCase().includes(query) ||
+      t.dtype.toLowerCase().includes(query) ||
+      t.shape.join(",").includes(query) ||
+      String(t.params).includes(query);
+  });
+
+  renderTable();
+});
+
+$("exportBtn").addEventListener("click",()=>{
+  if(!report){
+    alert("请先导入 JSON 报告。");
+    return;
+  }
+
+  const manifest = {
+    manifestVersion:"1.0",
+    model:"DreamLite Mobile",
+    createdAt:new Date().toISOString(),
+    sourceReport:getFirst(report,["fileName","file_name"],"unknown"),
+    summary:{
+      tensorCount:allTensors.length,
+      parameterCount:getFirst(report,["parameterCount","parameter_count"],0),
+      fileSize:getFirst(report,["fileSize","file_size"],0),
+      dtypes:getFirst(report,["dtypes","dtype"],[])
+    },
+    unetConfig:currentConfig,
+    tensors:allTensors
+  };
+
+  const blob = new Blob(
+    [JSON.stringify(manifest,null,2)],
+    {type:"application/json"}
+  );
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "dreamlite-unet-mapping-manifest.json";
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+loadFromURL();
+</script>
+</body>
+</html>
