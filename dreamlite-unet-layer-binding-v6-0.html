@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.0 Layer Binding</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px 3px;font-weight:bold}
+input{display:block;margin:12px 0;max-width:100%}
+pre,textarea{width:100%;background:#10111b;color:#eee;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+textarea{height:150px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.0 · UNet 网络层绑定</h2>
+<p class="small">读取V5.6清单、UNet配置和真实Safetensors Header，建立Tensor到网络模块的名称路径映射。只检查元数据，不执行完整推理。</p>
+
+<div class="card">
+<h3>① 选择文件</h3>
+<p>V5.6 JSON权重清单</p>
+<input id="manifest" type="file" accept=".json">
+<p>UNet config.json</p>
+<input id="config" type="file" accept=".json">
+<p>UNet Safetensors权重</p>
+<input id="weights" type="file" accept=".safetensors">
+<button id="run">开始真实网络层绑定</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="card">
+<h3>② 绑定检查结果</h3>
+<pre id="stats">等待分析</pre>
+</div>
+
+<div class="card">
+<h3>③ 详细报告</h3>
+<textarea id="report" readonly></textarea>
+<button id="copy">复制报告</button>
+<button id="download" disabled>下载V6.0绑定清单</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+let output=null;
+
+const sizes={
+F64:8,F32:4,F16:2,BF16:2,
+I64:8,I32:4,I16:2,I8:1,U8:1,
+BOOL:1,F8_E4M3:1,F8_E5M2:1
+};
+
+function stageOf(n){
+ let m=n.match(/(^|\.)(down_blocks|up_blocks)\.(\d+)/);
+ if(m)return m[2]+"."+m[3];
+ if(n.includes("mid_block"))return "mid_block";
+ if(/(^|\.)conv_in\./.test(n))return "input";
+ if(/(^|\.)conv_out\./.test(n))return "output";
+ if(n.includes("add_embedding"))return "add_embedding";
+ if(n.includes("time_embedding"))return "time_embedding";
+ return "other";
+}
+
+function modulePath(n){
+ return n.replace(/\.(weight|bias|scale|shift|gamma|beta)$/i,"");
+}
+
+function roleOf(n,shape){
+ let x=n.toLowerCase();
+ if(/\.bias$/.test(x))return "BIAS";
+ if(/norm|rms_norm|group_norm|layer_norm/.test(x))return "NORMALIZATION";
+ if(/to_q|q_proj/.test(x))return "ATTENTION_QUERY";
+ if(/to_k|k_proj/.test(x))return "ATTENTION_KEY";
+ if(/to_v|v_proj/.test(x))return "ATTENTION_VALUE";
+ if(/to_out|out_proj|o_proj/.test(x))return "ATTENTION_OUTPUT";
+ if(/attn|attention/.test(x))return "ATTENTION_OTHER";
+ if(/conv/.test(x)&&shape.length===4)return "CONVOLUTION";
+ if(shape.length===4)return "CONVOLUTION_CANDIDATE";
+ if(shape.length===2)return "LINEAR";
+ if(shape.length===1)return "VECTOR";
+ return "OTHER";
+}
+
+function blockInfo(n){
+ let m=n.match(/(down_blocks|up_blocks)\.(\d+)/);
+ if(!m)return null;
+ let rest=n.slice(m.index+m[0].length);
+ let layer=rest.match(/(resnets|attentions|downsamplers|upsamplers)\.(\d+)/);
+ return {
+  direction:m[1],
+  index:Number(m[2]),
+  component:layer?layer[1]:"unclassified",
+  component_index:layer?Number(layer[2]):null
+ };
+}
+
+function validShape(a){
+ return Array.isArray(a)&&a.length>0&&
+ a.every(x=>Number.isSafeInteger(x)&&x>0);
+}
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ if(first.byteLength!==8)throw Error("Safetensors文件头读取失败");
+ const len=Number(new DataView(first).getBigUint64(0,true));
+ if(!Number.isSafeInteger(len)||len<=0||len>file.size-8)
+  throw Error("Header长度异常");
+ const raw=await file.slice(8,8+len).arrayBuffer();
+ return {len,header:JSON.parse(new TextDecoder().decode(raw))};
+}
+
+$("run").onclick=async()=>{
+ const mf=$("manifest").files[0];
+ const cf=$("config").files[0];
+ const wf=$("weights").files[0];
+
+ if(!mf||!cf||!wf){
+  $("status").textContent="请先选择三个文件";
+  return;
+ }
+
+ $("run").disabled=true;
+ $("status").textContent="正在检查真实权重和网络层……";
+
+ try{
+  const m=JSON.parse(await mf.text());
+  const c=JSON.parse(await cf.text());
+
+  if(m.format!=="DreamLite-GPU-Weight-Binding")
+   throw Error("不是V5.6权重清单");
+  if(c._class_name!=="DreamLiteUNetModel")
+   throw Error("UNet配置类型不匹配");
+  if(m.source.weights_size!==wf.size)
+   throw Error("权重文件大小与V5.6清单不一致");
+
+  const parsed=await readHeader(wf);
+  if(parsed.len!==m.source.header_size)
+   throw Error("Safetensors Header与V5.6清单不一致");
+
+  const h=parsed.header;
+  const dataStart=8+parsed.len;
+  const bound=[];
+  const missing=[];
+  const errors=[];
+  const modules={};
+  const stages={};
+  const roles={};
+  const pairs={};
+
+  let totalParams=0;
+  let validOffsets=0;
+  let validBytes=0;
+  let shapeMatches=0;
+  let exactNames=0;
+
+  for(const t of m.tensors){
+   const actual=h[t.name];
+
+   if(!actual){
+    missing.push(t.name);
+    continue;
+   }
+
+   exactNames++;
+
+   const shapeOK=validShape(actual.shape)&&
+    JSON.stringify(actual.shape)===JSON.stringify(t.shape);
+
+   if(shapeOK)shapeMatches++;
+   else errors.push("Shape不匹配："+t.name);
+
+   const offsets=actual.data_offsets;
+   const offsetOK=Array.isArray(offsets)&&
+    offsets.length===2&&
+    Number.isSafeInteger(offsets[0])&&
+    Number.isSafeInteger(offsets[1])&&
+    offsets[0]>=0&&offsets[1]>=offsets[0]&&
+    offsets[1]<=wf.size-dataStart;
+
+   if(offsetOK)validOffsets++;
+   else errors.push("偏移异常："+t.name);
+
+   const elements=validShape(actual.shape)?
+    actual.shape.reduce((a,b)=>a*b,1):0;
+   const expected=sizes[actual.dtype]?
+    elements*sizes[actual.dtype]:null;
+   const actualBytes=offsetOK?offsets[1]-offsets[0]:null;
+   const bytesOK=expected!==null&&actualBytes===expected;
+
+   if(bytesOK)validBytes++;
+   else errors.push("字节长度异常："+t.name);
+
+   const stage=stageOf(t.name);
+   const module=modulePath(t.name);
+   const role=roleOf(t.name,actual.shape||[]);
+   const block=blockInfo(t.name);
+
+   stages[stage]=(stages[stage]||0)+1;
+   roles[role]=(roles[role]||0)+1;
+   totalParams+=elements;
+
+   if(!modules[module]){
+    modules[module]={
+     module_path:module,
+     stage,
+     block,
+     tensors:[],
+     weight:null,
+     bias:null
+    };
+   }
+
+   const item={
+    name:t.name,
+    shape:actual.shape,
+    dtype:actual.dtype,
+    role,
+    data_offsets:offsets,
+    absolute_file_offset:offsetOK?
+     dataStart+offsets[0]:null,
+    byte_length:actualBytes,
+    shape_match:shapeOK,
+    offset_valid:offsetOK,
+    byte_length_valid:bytesOK
+   };
+
+   modules[module].tensors.push(item);
+   if(/\.weight$/i.test(t.name))modules[module].weight=item;
+   if(/\.bias$/i.test(t.name))modules[module].bias=item;
+
+   bound.push(item);
+  }
+
+  let paired=0,weightOnly=0,biasOnly=0;
+  for(const mod of Object.values(modules)){
+   if(mod.weight&&mod.bias)paired++;
+   else if(mod.weight)weightOnly++;
+   else if(mod.bias)biasOnly++;
+  }
+
+  const stageList=Object.entries(stages)
+   .map(([k,v])=>k+"："+v).join("\n");
+  const roleList=Object.entries(roles)
+   .map(([k,v])=>k+"："+v).join("\n");
+
+  const pass=missing.length===0&&errors.length===0&&
+   bound.length===m.tensors.length;
+
+  output={
+   format:"DreamLite-UNet-Layer-Binding",
+   version:"6.0",
+   created_at:new Date().toISOString(),
+   source:{
+    manifest_file:mf.name,
+    config_file:cf.name,
+    weights_file:wf.name,
+    weights_size:wf.size,
+    header_size:parsed.len
+   },
+   config:{
+    class_name:c._class_name,
+    block_out_channels:c.block_out_channels,
+    attention_head_dim:c.attention_head_dim,
+    down_block_types:c.down_block_types,
+    mid_block_type:c.mid_block_type,
+    up_block_types:c.up_block_types,
+    cross_attention_dim:c.cross_attention_dim,
+    encoder_hid_dim:c.encoder_hid_dim,
+    use_linear_projection:c.use_linear_projection,
+    use_sep_conv:c.use_sep_conv
+   },
+   summary:{
+    manifest_tensor_count:m.tensors.length,
+    bound_tensor_count:bound.length,
+    exact_name_matches:exactNames,
+    shape_matches:shapeMatches,
+    valid_offsets:validOffsets,
+    valid_byte_lengths:validBytes,
+    module_count:Object.keys(modules).length,
+    weight_bias_pairs:paired,
+    weight_only_modules:weightOnly,
+    bias_only_modules:biasOnly,
+    missing_count:missing.length,
+    error_count:errors.length,
+    parameter_count:totalParams,
+    passed:pass
+   },
+   stage_counts:stages,
+   role_counts:roles,
+   missing,
+   errors,
+   modules,
+   tensors:bound
+  };
+
+  const summary=
+`DreamLite V6.0 网络层绑定报告
+
+结果：${pass?"基础绑定检查通过":"发现需要检查的项目"}
+
+清单 Tensor：${m.tensors.length}
+匹配 Tensor：${exactNames}
+成功绑定：${bound.length}
+Shape匹配：${shapeMatches}
+偏移有效：${validOffsets}
+字节长度有效：${validBytes}
+
+网络模块：${Object.keys(modules).length}
+Weight/Bias配对：${paired}
+只有Weight：${weightOnly}
+只有Bias：${biasOnly}
+
+缺失 Tensor：${missing.length}
+异常项目：${errors.length}
+参数总量：${totalParams.toLocaleString()}
+
+网络阶段：
+${stageList}
+
+权重角色：
+${roleList}
+
+注意：
+本版本按真实Tensor名称路径建立模块映射，并核对真实Header。
+这不是对所有网络算子语义的最终确认，也没有执行UNet推理或GPU全模型绑定。`;
+
+  $("stats").textContent=summary;
+  $("report").value=summary;
+  $("status").textContent=pass?
+   "V6.0基础网络层绑定检查通过！":
+   "检查完成，发现需要核对的项目。";
+  $("download").disabled=false;
+
+ }catch(e){
+  $("status").textContent="失败："+e.message;
+  $("stats").textContent=e.message;
+ }finally{
+  $("run").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告文字复制";
+ }
+};
+
+$("download").onclick=()=>{
+ if(!output)return;
+ const blob=new Blob(
+  [JSON.stringify(output,null,2)],
+  {type:"application/json"}
+ );
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download="dreamlite-v6.0-layer-binding.json";
+ a.click();
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+};
+</script>
+</body>
+</html>
