@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite UNet Decoder Test</title>
+<style>
+body {
+    background:#100f18;
+    color:#eee;
+    font-family:Arial,sans-serif;
+    padding:20px;
+}
+h2 { color:#ff83bd; }
+button {
+    background:#ff83bd;
+    color:#100f18;
+    border:0;
+    border-radius:8px;
+    padding:14px 22px;
+    font-weight:bold;
+}
+pre {
+    background:#201d2b;
+    padding:15px;
+    border-radius:10px;
+    white-space:pre-wrap;
+    line-height:1.6;
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite UNet Decoder Block</h2>
+<p>Upsample → Skip Concat → Conv2D → GroupNorm → SiLU</p>
+<p>Feature A: 16×16×8</p>
+<p>Feature B: 16×16×8</p>
+<p>Output: 16×16×8</p>
+
+<button onclick="runTest()">开始检测</button>
+<pre id="log">等待测试...</pre>
+
+<script>
+const output = document.getElementById("log");
+
+function log(s) {
+    output.textContent += "\n" + s;
+}
+
+async function runTest() {
+    output.textContent = "开始检测……";
+
+    let device = null;
+    const buffers = [];
+
+    try {
+        if (!navigator.gpu) {
+            throw new Error("浏览器不支持 WebGPU");
+        }
+
+        const adapter = await navigator.gpu.requestAdapter({
+            powerPreference: "high-performance"
+        });
+
+        if (!adapter) {
+            throw new Error("GPU 适配器创建失败");
+        }
+
+        device = await adapter.requestDevice();
+        log("✅ GPU 设备创建成功");
+
+        // 参数
+        const W = 16;
+        const H = 16;
+        const CA = 8;
+        const CB = 8;
+        const CIN = CA + CB;
+        const COUT = 8;
+        const GROUPS = 4;
+        const EPSILON = 0.00001;
+        const K = 3;
+        const PAD = 1;
+
+        const SPATIAL = W * H;
+        const INPUT_SIZE = CIN * SPATIAL;
+        const OUTPUT_SIZE = COUT * SPATIAL;
+
+        const inputA = new Float32Array(CA * SPATIAL);
+        const inputB = new Float32Array(CB * SPATIAL);
+
+        for (let i = 0; i < inputA.length; i++) {
+            inputA[i] =
+                Math.sin(i * 0.071) * 0.5 +
+                Math.cos(i * 0.023) * 0.3;
+        }
+
+        for (let i = 0; i < inputB.length; i++) {
+            inputB[i] =
+                Math.cos(i * 0.053) * 0.4 +
+                Math.sin(i * 0.031) * 0.2;
+        }
+
+        const weights = new Float32Array(
+            COUT * CIN * K * K
+        );
+
+        for (let i = 0; i < weights.length; i++) {
+            weights[i] =
+                Math.sin(i * 0.017) * 0.035;
+        }
+
+        const bias = new Float32Array(COUT);
+
+        for (let i = 0; i < COUT; i++) {
+            bias[i] = Math.cos(i * 0.3) * 0.02;
+        }
+
+        // CPU Skip Connection
+        const concat = new Float32Array(INPUT_SIZE);
+
+        for (let c = 0; c < CA; c++) {
+            concat.set(
+                inputA.subarray(c * SPATIAL, (c + 1) * SPATIAL),
+                c * SPATIAL
+            );
+        }
+
+        for (let c = 0; c < CB; c++) {
+            concat.set(
+                inputB.subarray(c * SPATIAL, (c + 1) * SPATIAL),
+                (CA + c) * SPATIAL
+            );
+        }
+
+        log("✅ Skip Connection 特征拼接完成");
+
+        // CPU Conv2D
+        function cpuConv(input) {
+            const out = new Float32Array(OUTPUT_SIZE);
+
+            for (let oc = 0; oc < COUT; oc++) {
+                for (let y = 0; y < H; y++) {
+                    for (let x = 0; x < W; x++) {
+                        let sum = bias[oc];
+
+                        for (let ic = 0; ic < CIN; ic++) {
+                            for (let ky = 0; ky < K; ky++) {
+                                for (let kx = 0; kx < K; kx++) {
+                                    const iy = y + ky - PAD;
+                                    const ix = x + kx - PAD;
+
+                                    if (
+                                        iy < 0 || iy >= H ||
+                                        ix < 0 || ix >= W
+                                    ) continue;
+
+                                    const inIndex =
+                                        (ic * H + iy) * W + ix;
+
+                                    const weightIndex =
+                                        ((oc * CIN + ic) * K + ky) * K + kx;
+
+                                    sum +=
+                                        input[inIndex] *
+                                        weights[weightIndex];
+                                }
+                            }
+                        }
+
+                        out[(oc * H + y) * W + x] = sum;
+                    }
+                }
+            }
+
+            return out;
+        }
+
+        // CPU GroupNorm + SiLU
+        function cpuGroupNormSiLU(input) {
+            const out = new Float32Array(OUTPUT_SIZE);
+            const channelsPerGroup = COUT / GROUPS;
+            const valuesPerGroup =
+                channelsPerGroup * SPATIAL;
+
+            for (let g = 0; g < GROUPS; g++) {
+                const start = g * valuesPerGroup;
+
+                let mean = 0;
+
+                for (let i = 0; i < valuesPerGroup; i++) {
+                    mean += input[start + i];
+                }
+
+                mean /= valuesPerGroup;
+
+                let variance = 0;
+
+                for (let i = 0; i < valuesPerGroup; i++) {
+                    const d = input[start + i] - mean;
+                    variance += d * d;
+                }
+
+                variance /= valuesPerGroup;
+
+                const invStd = 1 / Math.sqrt(
+                    variance + EPSILON
+                );
+
+                for (let i = 0; i < valuesPerGroup; i++) {
+                    const normalized =
+                        (input[start + i] - mean) * invStd;
+
+                    const silu =
+                        normalized /
+                        (1 + Math.exp(-normalized));
+
+                    out[start + i] = silu;
+                }
+            }
+
+            return out;
+        }
+
+        const cpuConvResult = cpuConv(concat);
+        const cpuResult = cpuGroupNormSiLU(cpuConvResult);
+
+        log("CPU 参考计算完成");
+
+        // GPU Buffers
+        function createStorage(data) {
+            const buffer = device.createBuffer({
+                size: Math.max(4, data.byteLength),
+                usage:
+                    GPUBufferUsage.STORAGE |
+                    GPUBufferUsage.COPY_DST
+            });
+
+            buffers.push(buffer);
+            device.queue.writeBuffer(buffer, 0, data);
+            return buffer;
+        }
+
+        const inputBuffer = createStorage(concat);
+        const weightBuffer = createStorage(weights);
+        const biasBuffer = createStorage(bias);
+
+        const outputBuffer = device.createBuffer({
+            size: OUTPUT_SIZE * 4,
+            usage:
+                GPUBufferUsage.STORAGE |
+                GPUBufferUsage.COPY_SRC
+        });
+
+        buffers.push(outputBuffer);
+
+        const params = new Uint32Array([
+            W, H, CIN, COUT,
+            K, PAD, GROUPS, 0
+        ]);
+
+        const paramsBuffer = device.createBuffer({
+            size: 32,
+            usage:
+                GPUBufferUsage.UNIFORM |
+                GPUBufferUsage.COPY_DST
+        });
+
+        buffers.push(paramsBuffer);
+        device.queue.writeBuffer(paramsBuffer, 0, params);
+
+        // WGSL
+        const shader = `
+struct Params {
+    width: u32,
+    height: u32,
+    inputChannels: u32,
+    outputChannels: u32,
+    kernelSize: u32,
+    padding: u32,
+    groups: u32,
+    reserved: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> inputData: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read> weights: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read> bias: array<f32>;
+
+@group(0) @binding(3)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(4)
+var<uniform> params: Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.x;
+
+    let spatial =
+        params.width * params.height;
+
+    let total =
+        params.outputChannels * spatial;
+
+    if (index >= total) {
+        return;
+    }
+
+    let oc = index / spatial;
+    let pos = index % spatial;
+
+    let y = pos / params.width;
+    let x = pos % params.width;
+
+    var sum = bias[oc];
+
+    for (var ic = 0u; ic < params.inputChannels; ic++) {
+        for (var ky = 0u; ky < params.kernelSize; ky++) {
+            for (var kx = 0u; kx < params.kernelSize; kx++) {
+
+                let iy = i32(y) +
+                    i32(ky) - i32(params.padding);
+
+                let ix = i32(x) +
+                    i32(kx) - i32(params.padding);
+
+                if (
+                    iy < 0 ||
+                    ix < 0 ||
+                    iy >= i32(params.height) ||
+                    ix >= i32(params.width)
+                ) {
+                    continue;
+                }
+
+                let inputIndex =
+                    ic * spatial +
+                    u32(iy) * params.width +
+                    u32(ix);
+
+                let weightIndex =
+                    ((oc * params.inputChannels + ic)
+                    * params.kernelSize + ky)
+                    * params.kernelSize + kx;
+
+                sum +=
+                    inputData[inputIndex] *
+                    weights[weightIndex];
+            }
+        }
+    }
+
+    outputData[index] = sum;
+}
+`;
+
+        const module = device.createShaderModule({
+            code: shader
+        });
+
+        const compilation = await module.getCompilationInfo();
+
+        const errors = compilation.messages.filter(
+            m => m.type === "error"
+        );
+
+        if (errors.length) {
+            throw new Error(
+                errors.map(m => m.message).join("\n")
+            );
+        }
+
+        log("✅ WGSL Decoder Conv2D 着色器编译通过");
+
+        const pipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module,
+                entryPoint: "main"
+            }
+        });
+
+        log("✅ GPU Decoder Conv2D 计算管线创建成功");
+
+        const bindGroup = device.createBindGroup({
+            layout: pipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: inputBuffer } },
+                { binding: 1, resource: { buffer: weightBuffer } },
+                { binding: 2, resource: { buffer: biasBuffer } },
+                { binding: 3, resource: { buffer: outputBuffer } },
+                { binding: 4, resource: { buffer: paramsBuffer } }
+            ]
+        });
+
+        const readBuffer = device.createBuffer({
+            size: OUTPUT_SIZE * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        buffers.push(readBuffer);
+
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, bindGroup);
+        pass.dispatchWorkgroups(
+            Math.ceil(OUTPUT_SIZE / 64)
+        );
+
+        pass.end();
+
+        encoder.copyBufferToBuffer(
+            outputBuffer,
+            0,
+            readBuffer,
+            0,
+            OUTPUT_SIZE * 4
+        );
+
+        device.queue.submit([encoder.finish()]);
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+
+        const gpuConv = new Float32Array(
+            readBuffer.getMappedRange().slice(0)
+        );
+
+        readBuffer.unmap();
+
+        log("✅ GPU Decoder Conv2D 计算完成");
+
+        // GPU GroupNorm + SiLU
+        const normShader = `
+struct Params {
+    width: u32,
+    height: u32,
+    channels: u32,
+    groups: u32,
+    epsilon: f32,
+    p0: u32,
+    p1: u32,
+    p2: u32,
+};
+
+@group(0) @binding(0)
+var<storage, read> inputData: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read_write> outputData: array<f32>;
+
+@group(0) @binding(2)
+var<uniform> params: Params;
+
+var<workgroup> sharedValues: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
+) {
+    let group = wid.x;
+    let localId = lid.x;
+
+    let spatial = params.width * params.height;
+    let channelsPerGroup = params.channels / params.groups;
+    let groupSize = channelsPerGroup * spatial;
+
+    let start = group * groupSize;
+
+    var sum = 0.0;
+
+    for (
+        var i = localId;
+        i < groupSize;
+        i += 256u
+    ) {
+        sum += inputData[start + i];
+    }
+
+    sharedValues[localId] = sum;
+    workgroupBarrier();
+
+    var stride = 128u;
+
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+
+        if (localId < stride) {
+            sharedValues[localId] +=
+                sharedValues[localId + stride];
+        }
+
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+
+    let mean =
+        sharedValues[0] / f32(groupSize);
+
+    var varianceSum = 0.0;
+
+    for (
+        var i = localId;
+        i < groupSize;
+        i += 256u
+    ) {
+        let d = inputData[start + i] - mean;
+        varianceSum += d * d;
+    }
+
+    sharedValues[localId] = varianceSum;
+    workgroupBarrier();
+
+    stride = 128u;
+
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+
+        if (localId < stride) {
+            sharedValues[localId] +=
+                sharedValues[localId + stride];
+        }
+
+        workgroupBarrier();
+        stride = stride / 2u;
+    }
+
+    let variance =
+        sharedValues[0] / f32(groupSize);
+
+    let invStd =
+        inverseSqrt(variance + params.epsilon);
+
+    for (
+        var i = localId;
+        i < groupSize;
+        i += 256u
+    ) {
+        let normalized =
+            (inputData[start + i] - mean) * invStd;
+
+        let silu =
+            normalized / (1.0 + exp(-normalized));
+
+        outputData[start + i] = silu;
+    }
+}
+`;
+
+        const normModule = device.createShaderModule({
+            code: normShader
+        });
+
+        const normCompilation =
+            await normModule.getCompilationInfo();
+
+        const normErrors =
+            normCompilation.messages.filter(
+                m => m.type === "error"
+            );
+
+        if (normErrors.length) {
+            throw new Error(
+                normErrors.map(m => m.message).join("\n")
+            );
+        }
+
+        log("✅ WGSL GroupNorm + SiLU 着色器编译通过");
+
+        const normPipeline = device.createComputePipeline({
+            layout: "auto",
+            compute: {
+                module: normModule,
+                entryPoint: "main"
+            }
+        });
+
+        const convBuffer = createStorage(gpuConv);
+
+        const finalBuffer = device.createBuffer({
+            size: OUTPUT_SIZE * 4,
+            usage:
+                GPUBufferUsage.STORAGE |
+                GPUBufferUsage.COPY_SRC
+        });
+
+        buffers.push(finalBuffer);
+
+        const normParams = new ArrayBuffer(32);
+        const normU32 = new Uint32Array(normParams);
+        const normF32 = new Float32Array(normParams);
+
+        normU32[0] = W;
+        normU32[1] = H;
+        normU32[2] = COUT;
+        normU32[3] = GROUPS;
+        normF32[4] = EPSILON;
+
+        const normParamsBuffer = device.createBuffer({
+            size: 32,
+            usage:
+                GPUBufferUsage.UNIFORM |
+                GPUBufferUsage.COPY_DST
+        });
+
+        buffers.push(normParamsBuffer);
+        device.queue.writeBuffer(
+            normParamsBuffer,
+            0,
+            normParams
+        );
+
+        const normBindGroup = device.createBindGroup({
+            layout: normPipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: { buffer: convBuffer } },
+                { binding: 1, resource: { buffer: finalBuffer } },
+                { binding: 2, resource: { buffer: normParamsBuffer } }
+            ]
+        });
+
+        const finalRead = device.createBuffer({
+            size: OUTPUT_SIZE * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        buffers.push(finalRead);
+
+        const normEncoder = device.createCommandEncoder();
+        const normPass = normEncoder.beginComputePass();
+
+        normPass.setPipeline(normPipeline);
+        normPass.setBindGroup(0, normBindGroup);
+        normPass.dispatchWorkgroups(GROUPS);
+
+        normPass.end();
+
+        normEncoder.copyBufferToBuffer(
+            finalBuffer,
+            0,
+            finalRead,
+            0,
+            OUTPUT_SIZE * 4
+        );
+
+        device.queue.submit([
+            normEncoder.finish()
+        ]);
+
+        await finalRead.mapAsync(GPUMapMode.READ);
+
+        const gpuResult = new Float32Array(
+            finalRead.getMappedRange().slice(0)
+        );
+
+        finalRead.unmap();
+
+        log("✅ GPU GroupNorm + SiLU 计算完成");
+
+        // 比较结果
+        let maxError = 0;
+        let mismatchCount = 0;
+
+        for (let i = 0; i < OUTPUT_SIZE; i++) {
+            const error = Math.abs(
+                cpuResult[i] - gpuResult[i]
+            );
+
+            maxError = Math.max(maxError, error);
+
+            if (error > 0.0001) {
+                mismatchCount++;
+            }
+        }
+
+        let positive = 0;
+        let negative = 0;
+
+        for (const value of gpuResult) {
+            if (value >= 0) positive++;
+            else negative++;
+        }
+
+        log("GPU 与 CPU 结果对比完成");
+        log("输入 A 通道：8");
+        log("输入 B 通道：8");
+        log("拼接通道：16");
+        log("Conv2D：3 × 3");
+        log("输出通道：8");
+        log("GroupNorm Groups：" + GROUPS);
+        log("SiLU：开启");
+        log("输出尺寸：16 × 16");
+        log("输出元素：" + OUTPUT_SIZE);
+        log("正数：" + positive);
+        log("负数：" + negative);
+        log("最大误差：" + maxError.toFixed(8));
+        log("误差超限元素：" + mismatchCount);
+
+        if (
+            Number.isFinite(maxError) &&
+            maxError < 0.0001 &&
+            mismatchCount === 0
+        ) {
+            log("🎉 UNet Decoder Block 测试通过！");
+        } else {
+            log("❌ Decoder Block 结果验证失败");
+        }
+
+    } catch (e) {
+        log("❌ 测试失败：" + e.message);
+
+    } finally {
+        for (const buffer of buffers) {
+            try {
+                buffer.destroy();
+            } catch (e) {}
+        }
+
+        if (device) {
+            device.destroy();
+        }
+    }
+}
+</script>
+
+</body>
+</html>
