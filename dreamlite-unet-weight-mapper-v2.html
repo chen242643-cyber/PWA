@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#10121c">
+<title>DreamLite · UNet Weight Mapper V2</title>
+<style>
+:root{
+ --bg:#10121c;--panel:#191d2b;--panel2:#22283a;
+ --text:#eef1ff;--muted:#9ba6c2;--pink:#ff83bd;
+ --violet:#a78bfa;--green:#62e6a7;--red:#ff7185;
+ --border:#303950;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;background:var(--bg);color:var(--text);
+ font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif
+}
+.container{max-width:1100px;margin:auto}
+header,.panel{
+ background:var(--panel);border:1px solid var(--border);
+ border-radius:16px;padding:18px;margin-bottom:15px
+}
+header{background:linear-gradient(135deg,#30213e,#191d2b)}
+h1{font-size:23px;margin:0 0 8px}
+h2{font-size:17px;margin:0 0 14px}
+small,.muted,.note{color:var(--muted)}
+.note{font-size:12px;line-height:1.7}
+.badge{
+ display:inline-block;padding:5px 10px;border-radius:20px;
+ background:#3b2b4c;color:var(--pink);font-size:12px
+}
+.stats{
+ display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px
+}
+.stat{padding:13px;background:var(--panel2);border-radius:11px;min-width:0}
+.stat small{display:block;margin-bottom:7px}
+.stat strong{font-size:18px;overflow-wrap:anywhere}
+.green{color:var(--green)}.pink{color:var(--pink)}
+.violet{color:var(--violet)}.red{color:var(--red)}
+button,.filelabel{
+ border:0;border-radius:10px;padding:12px 15px;
+ background:linear-gradient(135deg,var(--pink),var(--violet));
+ color:#171321;font-weight:700;font-size:13px;
+ cursor:pointer;display:inline-block;margin:3px 3px 3px 0
+}
+button.secondary{background:#303950;color:var(--text)}
+button:disabled{opacity:.4;cursor:not-allowed}
+input[type=file]{display:none}
+input[type=search],select{
+ width:100%;padding:12px;border:1px solid var(--border);
+ border-radius:9px;background:#111725;color:var(--text);
+ margin:8px 0 12px;font-size:14px
+}
+.status{
+ padding:12px;border-radius:10px;background:#111725;
+ color:var(--muted);font-size:13px;line-height:1.7;
+ white-space:pre-wrap;overflow-wrap:anywhere
+}
+.progress{height:8px;background:#303950;border-radius:20px;overflow:hidden;margin:10px 0}
+.progress div{height:100%;width:0;background:linear-gradient(90deg,var(--pink),var(--violet))}
+.row{
+ padding:12px;background:var(--panel2);border-radius:10px;
+ margin:7px 0;display:flex;justify-content:space-between;
+ gap:10px;font-size:13px;overflow-wrap:anywhere
+}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:650px;font-size:12px}
+th,td{padding:10px;border-bottom:1px solid var(--border);text-align:left}
+th{color:var(--pink)}td{overflow-wrap:anywhere}
+@media(min-width:700px){.stats{grid-template-columns:repeat(4,minmax(0,1fr))}}
+</style>
+</head>
+<body>
+<div class="container">
+
+<header>
+ <h1>DreamLite · UNet Weight Mapper V2</h1>
+ <div class="muted">真实 Safetensors 权重解析 · Tensor 映射 · WebGPU 数据验证</div>
+ <p><span class="badge">WEBGPU ENGINE · V2.0</span></p>
+</header>
+
+<section class="panel">
+ <h2>① 选择真实 UNet 权重</h2>
+ <label class="filelabel" for="modelFile">选择 diffusion_pytorch_model.safetensors</label>
+ <input id="modelFile" type="file" accept=".safetensors">
+ <div class="status" id="fileStatus">等待选择模型文件……</div>
+ <p class="note">
+  只读取 Safetensors Header 和所选 Tensor 的数据片段。
+  不会一次性把整个 744 MB 模型复制到 JavaScript 内存。
+ </p>
+</section>
+
+<section class="panel">
+ <h2>② 模型统计</h2>
+ <div class="stats">
+  <div class="stat"><small>Tensor 数量</small><strong id="count">--</strong></div>
+  <div class="stat"><small>参数总量</small><strong id="params">--</strong></div>
+  <div class="stat"><small>文件大小</small><strong id="size">--</strong></div>
+  <div class="stat"><small>数据类型</small><strong id="dtype">--</strong></div>
+  <div class="stat"><small>有效 Tensor</small><strong id="valid">--</strong></div>
+  <div class="stat"><small>异常 Tensor</small><strong id="invalid">--</strong></div>
+  <div class="stat"><small>Header 大小</small><strong id="header">--</strong></div>
+  <div class="stat"><small>映射状态</small><strong id="mapping">等待</strong></div>
+ </div>
+</section>
+
+<section class="panel">
+ <h2>③ 模块映射统计</h2>
+ <div id="modules" class="status">等待权重解析……</div>
+</section>
+
+<section class="panel">
+ <h2>④ Tensor 清单</h2>
+ <input type="search" id="search" placeholder="搜索名称、Shape、模块、数据类型">
+ <div class="status" id="tableInfo">尚未载入权重</div>
+ <div class="tablewrap">
+  <table>
+   <thead>
+    <tr><th>Tensor 名称</th><th>模块</th><th>Shape</th><th>dtype</th><th>参数</th><th>区间</th></tr>
+   </thead>
+   <tbody id="tensorTable">
+    <tr><td colspan="6">等待导入</td></tr>
+   </tbody>
+  </table>
+ </div>
+ <p class="note">最多显示前 200 条，可使用搜索缩小范围。</p>
+</section>
+
+<section class="panel">
+ <h2>⑤ 单 Tensor WebGPU 上传验证</h2>
+ <p class="note">
+  选择一个 Tensor，把原始 BF16 数据作为 Uint16 数据上传到 GPU Buffer，
+  再回读并逐字节比较。此测试不执行神经网络运算。
+ </p>
+ <select id="tensorSelect" disabled>
+  <option>请先导入模型</option>
+ </select>
+ <button id="gpuTest" disabled>开始 GPU 上传与回读验证</button>
+ <button id="release" class="secondary" disabled>释放 GPU Buffer</button>
+ <div class="progress"><div id="gpuProgress"></div></div>
+ <div class="status" id="gpuStatus">等待 GPU 测试……</div>
+</section>
+
+<section class="panel">
+ <h2>⑥ 映射报告</h2>
+ <button id="export" disabled>导出 V2 映射报告 JSON</button>
+ <div class="status" id="reportStatus">完成权重解析后可导出。</div>
+</section>
+
+<section class="panel">
+ <h2>⑦ 真实模型配置</h2>
+ <div class="status" id="config">
+DreamLiteUNetModel
+in_channels: 4
+out_channels: 4
+block_out_channels: [256, 512, 896]
+cross_attention_dim: 2304
+layers_per_block: 2
+attention_head_dim: [4, 8, 14]
+transformer_layers_per_block: [1, 2, 4]
+use_sep_conv: true
+dtype: BF16
+ </div>
+</section>
+
+</div>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+let modelFile = null;
+let tensorList = [];
+let reportData = null;
+let gpuDevice = null;
+let gpuBuffer = null;
+let gpuReadBuffer = null;
+let selectedTensor = null;
+let headerLength = 0;
+let dataStart = 0;
+
+const EXPECTED = {
+ tensorCount:1075,
+ parameterCount:389968388,
+ fileSize:780074688,
+ headerBytes:137904
+};
+
+function fmt(n){
+ return Number(n).toLocaleString("en-US");
+}
+function bytes(n){
+ if(n<1024)return n+" B";
+ if(n<1024**2)return (n/1024).toFixed(2)+" KB";
+ if(n<1024**3)return (n/1024**2).toFixed(2)+" MB";
+ return (n/1024**3).toFixed(2)+" GB";
+}
+function status(id,text,color){
+ $(id).textContent=text;
+ if(color)$(id).style.color=color;
+}
+
+function classify(name){
+ const n=name.toLowerCase();
+
+ if(n.startsWith("down_blocks.")){
+  if(n.includes(".attentions."))return "Encoder Attention";
+  if(n.includes(".resnets."))return "Encoder ResBlock";
+  if(n.includes(".downsamplers."))return "Downsample";
+  return "Encoder";
+ }
+ if(n.startsWith("up_blocks.")){
+  if(n.includes(".attentions."))return "Decoder Attention";
+  if(n.includes(".resnets."))return "Decoder ResBlock";
+  if(n.includes(".upsamplers."))return "Upsample";
+  return "Decoder";
+ }
+ if(n.startsWith("mid_block.")){
+  if(n.includes(".attentions."))return "Middle Attention";
+  return "Middle ResBlock";
+ }
+ if(n.startsWith("time_embedding."))return "Time Embedding";
+ if(n.startsWith("add_embedding."))return "Addition Embedding";
+ if(n.startsWith("conv_in."))return "Input Conv";
+ if(n.startsWith("conv_out."))return "Output Conv";
+ if(n.startsWith("conv_norm_out."))return "Output Norm";
+ if(n.startsWith("encoder_hid_proj."))return "Text Projection";
+ return "Other";
+}
+
+function safeShape(shape){
+ if(!Array.isArray(shape))return [];
+ return shape.map(x=>Number(x));
+}
+
+function parseSafetensorsHeader(json){
+ const list=[];
+ const errors=[];
+ let totalParams=0;
+ let validCount=0;
+ let invalidCount=0;
+ let dataBytes=0;
+
+ for(const [name,item] of Object.entries(json)){
+  if(name==="__metadata__")continue;
+
+  const shape=safeShape(item.shape);
+  const offsets=item.data_offsets;
+  const dtype=String(item.dtype||"UNKNOWN");
+  const params=shape.reduce((a,b)=>a*b,1);
+
+  let valid=true;
+  const reasons=[];
+
+  if(!Array.isArray(offsets)||offsets.length!==2){
+   valid=false;reasons.push("数据偏移格式错误");
+  }
+
+  let start=0,end=0;
+  if(Array.isArray(offsets)){
+   start=Number(offsets[0]);
+   end=Number(offsets[1]);
+   if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||
+      start<0||end<start){
+    valid=false;reasons.push("数据区间非法");
+   }
+  }
+
+  let expectedBytes=0;
+  const sizes={BF16:2,F16:2,F32:4,F64:8,I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1};
+  if(sizes[dtype]!==undefined)expectedBytes=params*sizes[dtype];
+
+  if(expectedBytes && end-start!==expectedBytes){
+   valid=false;reasons.push("Shape 与字节长度不一致");
+  }
+  if(!expectedBytes){
+   valid=false;reasons.push("暂不支持的 dtype: "+dtype);
+  }
+
+  if(valid)validCount++;else invalidCount++;
+
+  totalParams+=params;
+  dataBytes=Math.max(dataBytes,end);
+
+  list.push({
+   name,shape,dtype,params,start,end,
+   bytes:end-start,category:classify(name),
+   valid,errors:reasons
+  });
+ }
+
+ list.sort((a,b)=>a.start-b.start);
+
+ let overlapCount=0;
+ let previousEnd=0;
+
+ for(const t of list){
+  if(t.start<previousEnd){
+   overlapCount++;
+   t.valid=false;
+   t.errors.push("与前一个 Tensor 数据区间重叠");
+  }
+  previousEnd=Math.max(previousEnd,t.end);
+ }
+
+ validCount=list.filter(t=>t.valid).length;
+ invalidCount=list.length-validCount;
+
+ return {
+  tensors:list,totalParams,validCount,invalidCount,
+  overlapCount,dataBytes
+ };
+}
+
+async function readFileHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ const view=new DataView(first);
+ const length=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(length)||length<=0||length>64*1024*1024){
+  throw new Error("Safetensors Header 长度异常");
+ }
+
+ const headerBuffer=await file.slice(8,8+length).arrayBuffer();
+ const json=JSON.parse(new TextDecoder().decode(headerBuffer));
+
+ headerLength=length;
+ dataStart=8+length;
+
+ return {json,headerLength,dataStart};
+}
+
+function renderModules(){
+ const counts={};
+ for(const t of tensorList){
+  counts[t.category]=(counts[t.category]||0)+1;
+ }
+
+ const box=$("modules");
+ box.innerHTML="";
+ Object.entries(counts).sort((a,b)=>b[1]-a[1]).forEach(([name,count])=>{
+  const row=document.createElement("div");
+  row.className="row";
+  const a=document.createElement("strong");
+  a.textContent=name;
+  const b=document.createElement("span");
+  b.textContent=fmt(count)+" tensors";
+  b.className="green";
+  row.append(a,b);
+  box.appendChild(row);
+ });
+}
+
+function renderTable(){
+ const query=$("search").value.toLowerCase().trim();
+ const filtered=tensorList.filter(t=>{
+  const text=[t.name,t.category,t.dtype,t.shape.join(","),t.params].join(" ").toLowerCase();
+  return text.includes(query);
+ });
+
+ const body=$("tensorTable");
+ body.innerHTML="";
+
+ filtered.slice(0,200).forEach(t=>{
+  const tr=document.createElement("tr");
+  const values=[
+   t.name,t.category,"["+t.shape.join(",")+"]",
+   t.dtype,fmt(t.params),t.start+"–"+t.end
+  ];
+  values.forEach((v,i)=>{
+   const td=document.createElement("td");
+   td.textContent=v;
+   if(i===1)td.className="violet";
+   tr.appendChild(td);
+  });
+  body.appendChild(tr);
+ });
+
+ if(!filtered.length){
+  body.innerHTML='<tr><td colspan="6">没有匹配的 Tensor</td></tr>';
+ }
+
+ status("tableInfo",
+  "总计 "+fmt(tensorList.length)+" 个；匹配 "+
+  fmt(filtered.length)+" 个；当前显示 "+Math.min(filtered.length,200)+" 个。"
+ );
+}
+
+function populateSelect(){
+ const select=$("tensorSelect");
+ select.innerHTML="";
+ tensorList.filter(t=>t.valid).forEach(t=>{
+  const option=document.createElement("option");
+  option.value=t.name;
+  option.textContent=t.name+" | "+t.dtype+" | "+bytes(t.bytes);
+  select.appendChild(option);
+ });
+ select.disabled=tensorList.length===0;
+ $("gpuTest").disabled=!tensorList.length;
+ $("export").disabled=false;
+}
+
+async function loadModel(file){
+ modelFile=file;
+ status("fileStatus","正在读取文件："+file.name);
+
+ const {json}=await readFileHeader(file);
+ const parsed=parseSafetensorsHeader(json);
+ tensorList=parsed.tensors;
+
+ const totalFileBytes=file.size;
+ const expectedDataBytes=file.size-dataStart;
+
+ const actualValid=tensorList.filter(t=>t.valid).length;
+ const actualInvalid=tensorList.length-actualValid;
+
+ $("count").textContent=fmt(tensorList.length);
+ $("params").textContent=fmt(parsed.totalParams);
+ $("size").textContent=bytes(file.size);
+ $("dtype").textContent=[...new Set(tensorList.map(t=>t.dtype))].join(", ");
+ $("valid").textContent=fmt(actualValid);
+ $("invalid").textContent=fmt(actualInvalid);
+ $("header").textContent=bytes(dataStart);
+ $("mapping").textContent=actualInvalid===0?"通过":"需检查";
+ $("mapping").className=actualInvalid===0?"green":"red";
+
+ status("fileStatus",
+  "文件："+file.name+
+  "\n文件大小："+bytes(totalFileBytes)+
+  "\nHeader："+bytes(dataStart)+
+  "\n数据区："+bytes(expectedDataBytes)+
+  "\nTensor："+fmt(tensorList.length),
+  "var(--green)"
+ );
+
+ renderModules();
+ renderTable();
+ populateSelect();
+
+ reportData={
+  version:"2.0",
+  fileName:file.name,
+  fileSize:file.size,
+  headerBytes:dataStart,
+  dataBytes:expectedDataBytes,
+  tensorCount:tensorList.length,
+  parameterCount:parsed.totalParams,
+  validCount:actualValid,
+  invalidCount:actualInvalid,
+  overlapCount:parsed.overlapCount,
+  dtypes:[...new Set(tensorList.map(t=>t.dtype))],
+  tensors:tensorList
+ };
+
+ const checks=[
+  ["Tensor 数量",tensorList.length,EXPECTED.tensorCount],
+  ["参数总量",parsed.totalParams,EXPECTED.parameterCount],
+  ["文件大小",file.size,EXPECTED.fileSize],
+  ["Header 大小",dataStart,EXPECTED.headerBytes]
+ ];
+
+ const lines=checks.map(([name,actual,expected])=>
+  name+": "+(actual===expected?"匹配":"不匹配")+
+  "（"+fmt(actual)+" / "+fmt(expected)+"）"
+ );
+
+ status("reportStatus",lines.join("\n"));
+ status("gpuStatus","权重元数据解析完成。等待 GPU 验证。");
+}
+
+$("modelFile").addEventListener("change",async e=>{
+ const file=e.target.files[0];
+ if(!file)return;
+
+ try{
+  await loadModel(file);
+ }catch(err){
+  status("fileStatus","解析失败："+err.message,"var(--red)");
+ }
+});
+
+$("search").addEventListener("input",renderTable);
+
+async function initGPU(){
+ if(!navigator.gpu)throw new Error("当前浏览器没有可用的 WebGPU API");
+
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw new Error("无法创建 GPU Adapter");
+
+ gpuDevice=await adapter.requestDevice();
+ gpuDevice.lost.then(info=>{
+  status("gpuStatus","GPU 设备已丢失："+info.message,"var(--red)");
+  releaseGPU();
+ });
+ return gpuDevice;
+}
+
+function releaseGPU(){
+ if(gpuBuffer){
+  gpuBuffer.destroy();
+  gpuBuffer=null;
+ }
+ if(gpuReadBuffer){
+  gpuReadBuffer.destroy();
+  gpuReadBuffer=null;
+ }
+ $("release").disabled=true;
+}
+
+async function testGPU(){
+ releaseGPU();
+
+ const name=$("tensorSelect").value;
+ const t=tensorList.find(x=>x.name===name);
+ if(!t)throw new Error("没有选中 Tensor");
+ if(!t.valid)throw new Error("该 Tensor 未通过数据区间检查");
+
+ selectedTensor=t;
+
+ if(t.dtype!=="BF16"){
+  throw new Error("当前 GPU 回读测试针对 BF16 Tensor。请选择 BF16 权重。");
+ }
+
+ const maxBuffer= t.bytes;
+ if(!maxBuffer || maxBuffer>128*1024*1024){
+  throw new Error("单个 Tensor 太大，暂不进行单次 GPU Buffer 测试。");
+ }
+
+ status("gpuStatus","正在创建 WebGPU 设备……");
+ await initGPU();
+
+ const start=dataStart+t.start;
+ const end=dataStart+t.end;
+
+ status("gpuStatus","正在从本地文件读取 Tensor 数据……");
+
+ const source=await modelFile.slice(start,end).arrayBuffer();
+ const src=new Uint8Array(source);
+
+ if(src.byteLength!==t.bytes){
+  throw new Error("读取的字节数量与 Tensor 长度不一致");
+ }
+
+ const paddedSize=Math.ceil(src.byteLength/4)*4;
+ const upload=new Uint8Array(paddedSize);
+ upload.set(src);
+
+ gpuBuffer=gpuDevice.createBuffer({
+  size:paddedSize,
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_DST|
+        GPUBufferUsage.COPY_SRC
+ });
+
+ gpuReadBuffer=gpuDevice.createBuffer({
+  size:paddedSize,
+  usage:GPUBufferUsage.MAP_READ|
+        GPUBufferUsage.COPY_DST
+ });
+
+ $("gpuProgress").style.width="30%";
+ status("gpuStatus","正在上传 BF16 原始权重……");
+
+ gpuDevice.queue.writeBuffer(gpuBuffer,0,upload);
+
+ const encoder=gpuDevice.createCommandEncoder();
+ encoder.copyBufferToBuffer(
+  gpuBuffer,0,gpuReadBuffer,0,paddedSize
+ );
+ gpuDevice.queue.submit([encoder.finish()]);
+
+ await gpuReadBuffer.mapAsync(GPUMapMode.READ);
+ const result=new Uint8Array(gpuReadBuffer.getMappedRange().slice(0));
+ gpuReadBuffer.unmap();
+
+ let mismatch=0;
+ for(let i=0;i<src.length;i++){
+  if(src[i]!==result[i])mismatch++;
+ }
+
+ $("gpuProgress").style.width="100%";
+ $("release").disabled=false;
+
+ status("gpuStatus",
+  "Tensor："+t.name+
+  "\nShape：["+t.shape.join(", ")+"]"+
+  "\n数据类型："+t.dtype+
+  "\n上传字节："+bytes(src.byteLength)+
+  "\nGPU Buffer："+bytes(paddedSize)+
+  "\n字节比较："+src.length+" bytes"+
+  "\n不一致字节："+mismatch+
+  (mismatch===0?
+   "\n🎉 GPU 上传与回读验证通过！":
+   "\n❌ GPU 数据比较失败！"),
+  mismatch===0?"var(--green)":"var(--red)"
+ );
+}
+
+$("gpuTest").addEventListener("click",async()=>{
+ $("gpuTest").disabled=true;
+ $("gpuProgress").style.width="0%";
+ try{
+  await testGPU();
+ }catch(err){
+  status("gpuStatus","GPU 测试失败："+err.message,"var(--red)");
+ }finally{
+  $("gpuTest").disabled=false;
+ }
+});
+
+$("release").addEventListener("click",()=>{
+ releaseGPU();
+ $("gpuProgress").style.width="0%";
+ status("gpuStatus","GPU Buffer 已释放。");
+});
+
+$("export").addEventListener("click",()=>{
+ if(!reportData){
+  alert("请先解析模型文件");
+  return;
+ }
+
+ const blob=new Blob(
+  [JSON.stringify(reportData,null,2)],
+  {type:"application/json"}
+ );
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download="dreamlite-unet-weight-mapping-v2.json";
+ a.click();
+ URL.revokeObjectURL(url);
+});
+
+window.addEventListener("beforeunload",releaseGPU);
+</script>
+</body>
+</html>
