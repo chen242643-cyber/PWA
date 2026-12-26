@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite UNet 权重映射器</title>
+<style>
+:root{
+--bg:#100f18;--card:#1c1928;--pink:#ff83bd;
+--violet:#a78bfa;--text:#f5efff;--muted:#aaa1bb;
+--green:#62e6a5;--red:#ff707d;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;background:var(--bg);
+color:var(--text);font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+.container{max-width:1000px;margin:auto}
+h1{font-size:23px;color:var(--pink)}
+h2{font-size:17px}
+.card{
+background:var(--card);padding:16px;margin:14px 0;
+border-radius:15px;border:1px solid #393148;
+}
+button,.filebtn{
+background:linear-gradient(120deg,var(--pink),var(--violet));
+color:#171321;border:0;border-radius:10px;
+padding:12px 16px;font-weight:bold;margin:5px 3px;
+}
+input[type=file]{width:100%;margin:12px 0}
+input[type=search]{
+width:100%;padding:12px;border-radius:9px;
+border:1px solid #554968;background:#100f18;color:white;
+}
+.statgrid{
+display:grid;grid-template-columns:repeat(2,1fr);gap:10px;
+}
+.stat{
+background:#12101b;border-radius:10px;padding:12px;
+}
+.stat b{display:block;font-size:19px;color:var(--pink);margin-top:5px}
+.muted{color:var(--muted);font-size:13px}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+.progress{
+height:9px;background:#393148;border-radius:20px;overflow:hidden;
+}
+.bar{height:100%;width:0;background:var(--pink)}
+.tablewrap{overflow:auto;max-height:500px}
+table{width:100%;border-collapse:collapse;font-size:12px;min-width:650px}
+td,th{padding:9px;border-bottom:1px solid #393148;text-align:left}
+th{color:var(--pink);position:sticky;top:0;background:#211c2e}
+pre{
+white-space:pre-wrap;overflow-wrap:anywhere;
+background:#100f18;padding:12px;border-radius:9px;font-size:12px;
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>DreamLite · UNet 权重映射器 V1</h1>
+<p class="muted">Safetensors 本地结构检查 · 张量映射 · 不上传文件 · 不需要 API</p>
+
+<div class="card">
+<h2>① 选择 UNet 权重文件</h2>
+<input id="file" type="file" accept=".safetensors">
+<p class="muted">选择之前解析成功的 diffusion_pytorch_model.safetensors</p>
+<button onclick="start()">开始映射检查</button>
+</div>
+
+<div class="card">
+<h2>② 检查状态</h2>
+<div id="status">等待选择模型文件……</div>
+<div class="progress"><div class="bar" id="bar"></div></div>
+<p id="progressText" class="muted">0%</p>
+</div>
+
+<div class="card">
+<h2>③ 模型统计</h2>
+<div class="statgrid">
+<div class="stat">文件大小<b id="size">--</b></div>
+<div class="stat">张量数量<b id="count">--</b></div>
+<div class="stat">参数总量<b id="params">--</b></div>
+<div class="stat">数据类型<b id="dtypes">--</b></div>
+<div class="stat">有效张量<b id="valid">--</b></div>
+<div class="stat">异常张量<b id="invalid">--</b></div>
+</div>
+</div>
+
+<div class="card">
+<h2>④ UNet 模块分类</h2>
+<div id="categories" class="statgrid"></div>
+</div>
+
+<div class="card">
+<h2>⑤ 张量搜索</h2>
+<input type="search" id="search" placeholder="搜索张量名称，例如 attention、conv、norm">
+<div class="tablewrap">
+<table>
+<thead>
+<tr>
+<th>张量名称</th>
+<th>模块分类</th>
+<th>数据类型</th>
+<th>Shape</th>
+<th>参数量</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody id="tbody">
+<tr><td colspan="6">等待解析</td></tr>
+</tbody>
+</table>
+</div>
+<p id="tableInfo" class="muted"></p>
+</div>
+
+<div class="card">
+<h2>⑥ 完整性检查</h2>
+<pre id="checks">尚未开始检查</pre>
+</div>
+
+<div class="card">
+<h2>⑦ 导出映射报告</h2>
+<button onclick="exportReport()">导出 JSON 映射报告</button>
+<button onclick="resetAll()">清空结果</button>
+<p class="muted">报告只包含模型结构信息，不包含模型权重数据。</p>
+</div>
+
+</div>
+
+<script>
+let report=null;
+let allTensors=[];
+
+const $=id=>document.getElementById(id);
+
+function setStatus(text,ok=true){
+$("status").innerHTML=(ok?"<span class='good'>":"<span class='bad'>")+text+"</span>";
+}
+
+function dtypeBytes(dtype){
+const map={
+F64:8,F32:4,F16:2,BF16:2,
+I64:8,I32:4,I16:2,I8:1,U8:1,BOOL:1,
+F8_E4M3:1,F8_E4M3FN:1,F8_E5M2:1,
+U16:2,U32:4,U64:8
+};
+return map[dtype]||null;
+}
+
+function classify(name){
+const n=name.toLowerCase();
+
+if(n.includes("time_embedding")||n.includes("time_emb_proj"))
+return "Timestep Embedding";
+
+if(n.includes("attn")||n.includes("attention")||
+n.includes("to_q")||n.includes("to_k")||
+n.includes("to_v")||n.includes("to_out"))
+return "Attention";
+
+if(n.includes("norm")||n.includes("group_norm")||
+n.includes("layer_norm"))
+return "Normalization";
+
+if(n.includes("down_blocks")||n.includes("downsample"))
+return "Encoder / Down";
+
+if(n.includes("up_blocks")||n.includes("upsample"))
+return "Decoder / Up";
+
+if(n.includes("mid_block")||n.includes("middle"))
+return "Middle Block";
+
+if(n.includes("conv")||n.includes("resnet"))
+return "Conv / ResBlock";
+
+if(n.endsWith(".bias")||n.includes("bias"))
+return "Bias";
+
+return "Other";
+}
+
+function formatBytes(n){
+if(n<1024)return n+" B";
+if(n<1024*1024)return (n/1024).toFixed(2)+" KB";
+if(n<1024*1024*1024)return (n/1024/1024).toFixed(2)+" MB";
+return (n/1024/1024/1024).toFixed(2)+" GB";
+}
+
+function shapeText(shape){
+return "["+shape.join(" × ")+"]";
+}
+
+async function start(){
+const file=$("file").files[0];
+if(!file){setStatus("请先选择 safetensors 文件",false);return;}
+
+resetResults();
+setStatus("正在读取 Safetensors 文件头……");
+
+try{
+if(file.size<8)throw Error("文件小于8字节");
+
+const first=await file.slice(0,8).arrayBuffer();
+const headerLength=Number(new DataView(first).getBigUint64(0,true));
+
+if(!Number.isSafeInteger(headerLength)||headerLength<=0||
+headerLength>64*1024*1024)
+throw Error("Header 长度异常或超过64MiB");
+
+const dataStart=8+headerLength;
+if(dataStart>file.size)throw Error("Header 超出文件范围");
+
+const headerBuffer=await file.slice(8,dataStart).arrayBuffer();
+const header=JSON.parse(new TextDecoder().decode(headerBuffer));
+
+const entries=Object.entries(header).filter(([k])=>k!=="__metadata__");
+if(!entries.length)throw Error("没有找到张量");
+
+let totalParams=0;
+let validCount=0;
+let invalidCount=0;
+let totalDataBytes=file.size-dataStart;
+let ranges=[];
+let dtypeSet=new Set();
+let categoryStats={};
+let tensors=[];
+
+for(let i=0;i<entries.length;i++){
+const [name,item]=entries[i];
+let errors=[];
+
+if(!item||!Array.isArray(item.shape)||
+!Array.isArray(item.data_offsets)||
+item.data_offsets.length!==2){
+errors.push("张量结构不完整");
+}
+
+let shape=Array.isArray(item?.shape)?item.shape:[];
+let offsets=Array.isArray(item?.data_offsets)?item.data_offsets:[0,0];
+let dtype=item?.dtype||"UNKNOWN";
+let params=0;
+
+if(shape.length===0||shape.some(x=>!Number.isSafeInteger(x)||x<0)){
+errors.push("Shape 无效");
+}else{
+params=shape.reduce((a,b)=>a*b,1);
+if(!Number.isSafeInteger(params))errors.push("参数量超出安全整数范围");
+}
+
+let startOffset=offsets[0];
+let endOffset=offsets[1];
+
+if(!Number.isSafeInteger(startOffset)||
+!Number.isSafeInteger(endOffset)||
+startOffset<0||endOffset<startOffset||
+endOffset>totalDataBytes){
+errors.push("数据偏移越界");
+}else{
+ranges.push({name,start:startOffset,end:endOffset});
+}
+
+let bytes=dtypeBytes(dtype);
+if(bytes===null){
+errors.push("未知数据类型："+dtype);
+}else if(Number.isSafeInteger(params)&&
+endOffset-startOffset!==params*bytes){
+errors.push("数据长度与Shape/Dtype不匹配");
+}
+
+if(dtype!=="UNKNOWN")dtypeSet.add(dtype);
+
+if(errors.length===0){
+validCount++;
+totalParams+=params;
+}else{
+invalidCount++;
+}
+
+let category=classify(name);
+
+if(!categoryStats[category]){
+categoryStats[category]={count:0,params:0};
+}
+categoryStats[category].count++;
+categoryStats[category].params+=params;
+
+tensors.push({
+name,category,dtype,shape,params,
+start:startOffset,end:endOffset,
+bytes:endOffset-startOffset,
+valid:errors.length===0,
+errors
+});
+
+$("bar").style.width=((i+1)/entries.length*100).toFixed(1)+"%";
+$("progressText").textContent=
+((i+1)/entries.length*100).toFixed(1)+"%";
+}
+
+ranges.sort((a,b)=>a.start-b.start);
+
+let overlapCount=0;
+for(let i=1;i<ranges.length;i++){
+if(ranges[i].start<ranges[i-1].end){
+overlapCount++;
+let current=tensors.find(t=>t.name===ranges[i].name);
+if(current&&!current.errors.includes("数据区间与其他张量重叠")){
+current.errors.push("数据区间与其他张量重叠");
+current.valid=false;
+}
+}
+}
+
+if(overlapCount>0){
+validCount=tensors.filter(t=>t.valid).length;
+invalidCount=tensors.length-validCount;
+}
+
+let metadata=header.__metadata__||{};
+
+report={
+fileName:file.name,
+fileSize:file.size,
+headerBytes:headerLength,
+dataBytes:totalDataBytes,
+tensorCount:tensors.length,
+parameterCount:totalParams,
+validCount,
+invalidCount,
+overlapCount,
+dtypes:[...dtypeSet],
+categories:categoryStats,
+metadata,
+tensors
+};
+
+allTensors=tensors;
+
+$("size").textContent=formatBytes(file.size);
+$("count").textContent=tensors.length.toLocaleString();
+$("params").textContent=totalParams.toLocaleString();
+$("dtypes").textContent=[...dtypeSet].join(", ");
+$("valid").textContent=validCount;
+$("invalid").textContent=invalidCount;
+
+renderCategories();
+renderTable();
+
+let checkText=
+"文件头：通过\n"+
+"Header 长度："+formatBytes(headerLength)+"\n"+
+"张量总数："+tensors.length+"\n"+
+"有效张量："+validCount+"\n"+
+"异常张量："+invalidCount+"\n"+
+"数据区间重叠："+overlapCount+"\n"+
+"权重数据区："+formatBytes(totalDataBytes)+"\n"+
+"参数总量："+totalParams.toLocaleString()+"\n"+
+"数据类型："+[...dtypeSet].join(", ")+"\n\n";
+
+if(invalidCount===0&&overlapCount===0){
+checkText+="🎉 所有张量基础结构检查通过！\n";
+}else{
+checkText+="⚠️ 检测到异常，需要检查对应张量。\n";
+}
+
+checkText+="\n注意：此工具进行文件结构和名称分类检查，不代表已经验证完整UNet网络架构。";
+
+$("checks").textContent=checkText;
+setStatus("🎉 权重结构映射检查完成！");
+
+}catch(e){
+setStatus("检查失败："+e.message,false);
+$("checks").textContent="错误："+e.message;
+}
+}
+
+function renderCategories(){
+const box=$("categories");
+box.innerHTML="";
+for(const [name,v] of Object.entries(report.categories)){
+const div=document.createElement("div");
+div.className="stat";
+const title=document.createElement("span");
+title.textContent=name;
+const value=document.createElement("b");
+value.textContent=v.count+" 个张量";
+const detail=document.createElement("div");
+detail.className="muted";
+detail.textContent=v.params.toLocaleString()+" 参数";
+div.append(title,value,detail);
+box.appendChild(div);
+}
+}
+
+function renderTable(){
+const query=$("search").value.toLowerCase();
+const filtered=allTensors.filter(t=>
+t.name.toLowerCase().includes(query)||
+t.category.toLowerCase().includes(query)||
+t.dtype.toLowerCase().includes(query)
+);
+
+const body=$("tbody");
+body.innerHTML="";
+const limit=500;
+
+filtered.slice(0,limit).forEach(t=>{
+const tr=document.createElement("tr");
+const values=[
+t.name,t.category,t.dtype,
+shapeText(t.shape),
+t.params.toLocaleString(),
+t.valid?"通过":"异常"
+];
+
+values.forEach((value,index)=>{
+const td=document.createElement("td");
+td.textContent=value;
+if(index===5)td.className=t.valid?"good":"bad";
+tr.appendChild(td);
+});
+body.appendChild(tr);
+});
+
+$("tableInfo").textContent=
+"匹配 "+filtered.length+" 个张量；当前显示 "+Math.min(filtered.length,limit)+" 个。";
+}
+
+$("search").addEventListener("input",renderTable);
+
+function exportReport(){
+if(!report){alert("请先完成映射检查");return;}
+
+const exportData={
+...report,
+tensors:report.tensors
+};
+
+const blob=new Blob(
+[JSON.stringify(exportData,null,2)],
+{type:"application/json"}
+);
+const url=URL.createObjectURL(blob);
+const a=document.createElement("a");
+a.href=url;
+a.download="dreamlite-unet-weight-mapping-report.json";
+a.click();
+URL.revokeObjectURL(url);
+}
+
+function resetResults(){
+report=null;
+allTensors=[];
+$("bar").style.width="0%";
+$("progressText").textContent="0%";
+$("size").textContent="--";
+$("count").textContent="--";
+$("params").textContent="--";
+$("dtypes").textContent="--";
+$("valid").textContent="--";
+$("invalid").textContent="--";
+$("categories").innerHTML="";
+$("tbody").innerHTML="<tr><td colspan='6'>等待解析</td></tr>";
+$("checks").textContent="尚未开始检查";
+$("tableInfo").textContent="";
+}
+
+function resetAll(){
+$("file").value="";
+$("search").value="";
+resetResults();
+setStatus("等待选择模型文件……");
+}
+</script>
+</body>
+</html>
