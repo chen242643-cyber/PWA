@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#11121a">
+<title>DreamLite V6.42 GPU 写入与回读诊断</title>
+<style>
+:root{color-scheme:dark;--bg:#11121a;--panel:#1b1d29;--line:#34384b;--text:#f3f4fb;--muted:#aeb4c8;--ok:#65dfa1;--bad:#ff7888;--accent:#a78bfa}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:20px 14px calc(28px + env(safe-area-inset-bottom))}
+main{max-width:760px;margin:0 auto}
+h1{font-size:23px;line-height:1.25;margin:8px 0}
+.sub{color:var(--muted);margin:8px 0 18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:15px;padding:15px;margin:12px 0}
+.buttons{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button{border:0;border-radius:12px;padding:14px 12px;font-size:15px;font-weight:700;background:var(--accent);color:#171322}
+button.secondary{background:#303447;color:var(--text)}
+button:disabled{opacity:.55}
+#status{font-weight:700;margin:8px 0}
+#log{white-space:pre-wrap;overflow-wrap:anywhere;min-height:190px;background:#0b0c12;border:1px solid var(--line);border-radius:12px;padding:13px;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
+.note{font-size:13px;color:var(--muted)}
+.pass{color:var(--ok)}.fail{color:var(--bad)}
+@media(max-width:420px){.buttons{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<h1>DreamLite V6.42</h1>
+<div class="sub">GPU Compute Shader 写入 / Buffer 复制 / CPU 回读专项诊断</div>
+<div class="card">
+<div id="status">状态：等待测试</div>
+<div class="buttons">
+<button id="run">开始 V6.42 GPU 诊断</button>
+<button id="copy" class="secondary">复制测试报告</button>
+</div>
+<p class="note">本页不需要选择模型文件，也不会修改 V6.41。它只测试 WebGPU 的真实写入、复制和回读链路。</p>
+</div>
+<div class="card">
+<strong>测试日志</strong>
+<div id="log" aria-live="polite">等待开始。请点击「开始 V6.42 GPU 诊断」。</div>
+</div>
+<div class="card note">
+<strong>通过标准</strong><br>
+1. Compute Shader 写入 1024 个非零 Float32 数值。<br>
+2. GPU Buffer → GPU Buffer 复制后，数据逐项一致。<br>
+3. GPU → MAP_READ 回读成功。<br>
+4. GPU 结果与 CPU 预期值比较，最大误差不超过 0.000001。
+</div>
+</main>
+<script>
+(function(){
+"use strict";
+const $=id=>document.getElementById(id);
+const N=1024;
+const logLines=[];
+let busy=false;
+
+function log(message){
+ const line=new Date().toLocaleTimeString()+"  "+message;
+ logLines.push(line);
+ $("log").textContent=logLines.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+}
+
+function status(message,kind){
+ $("status").textContent="状态："+message;
+ $("status").className=kind||"";
+}
+
+function assert(condition,message){
+ if(!condition)throw new Error(message);
+}
+
+function compare(actual,expected){
+ let maxError=0,over=0,nonzero=0;
+ for(let i=0;i<expected.length;i++){
+  const e=Math.abs(actual[i]-expected[i]);
+  if(e>maxError)maxError=e;
+  if(e>0.000001)over++;
+  if(actual[i]!==0)nonzero++;
+ }
+ return {maxError,over,nonzero};
+}
+
+async function readback(device,source,byteLength,label){
+ const read=device.createBuffer({
+  size:byteLength,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+ try{
+  const encoder=device.createCommandEncoder({
+   label:label+" copy encoder"
+  });
+  encoder.copyBufferToBuffer(source,0,read,0,byteLength);
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+  await read.mapAsync(GPUMapMode.READ);
+  const copied=read.getMappedRange().slice(0);
+  read.unmap();
+  return new Float32Array(copied);
+ }finally{
+  read.destroy();
+ }
+}
+
+async function run(){
+ logLines.length=0;
+ $("log").textContent="";
+
+ log("========== DreamLite V6.42 GPU 专项诊断 ==========");
+ log("时间："+new Date().toString());
+ log("浏览器："+navigator.userAgent);
+ log("安全上下文："+(window.isSecureContext?"是":"否"));
+
+ assert(window.isSecureContext,
+  "当前页面不是安全上下文，请通过 HTTPS 的 GitHub Pages 打开。");
+
+ assert("gpu" in navigator,
+  "当前浏览器没有 navigator.gpu。");
+
+ log("WebGPU API：存在");
+ status("正在请求 GPU Adapter");
+
+ const adapter=await navigator.gpu.requestAdapter();
+ assert(adapter,"requestAdapter() 未返回 GPU Adapter。");
+
+ log("GPU Adapter：获取成功");
+
+ if(adapter.info){
+  const info=adapter.info;
+  log("GPU 信息："+[
+   info.vendor,
+   info.architecture,
+   info.device,
+   info.description
+  ].filter(Boolean).join(" / "));
+ }else{
+  log("GPU 信息：浏览器未提供 adapter.info");
+ }
+
+ log("maxBufferSize："+adapter.limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+adapter.limits.maxStorageBufferBindingSize);
+
+ const device=await adapter.requestDevice();
+ assert(device,"requestDevice() 未返回 GPU Device。");
+
+ log("GPU Device：创建成功");
+
+ device.onuncapturederror=function(event){
+  log("GPU 未捕获错误："+event.error.message);
+ };
+
+ const count=N;
+ const bytes=count*4;
+
+ assert(adapter.limits.maxStorageBufferBindingSize>=bytes,
+  "Storage Buffer 上限小于测试所需空间。");
+
+ const shaderCode=
+ "@group(0) @binding(0) var<storage, read_write> outData: array<f32>;\n"+
+ "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"+
+ " let i = gid.x;\n"+
+ " if (i < 1024u) { outData[i] = f32(i) * 1.25 + 3.0; }\n"+
+ "}\n";
+
+ log("正在编译 Compute Shader……");
+
+ const module=device.createShaderModule({
+  label:"V6.42 write test shader",
+  code:shaderCode
+ });
+
+ if(module.getCompilationInfo){
+  const info=await module.getCompilationInfo();
+  const errors=info.messages.filter(m=>m.type==="error");
+
+  if(errors.length){
+   errors.forEach(e=>{
+    log("WGSL错误："+e.message+"（行 "+e.lineNum+"）");
+   });
+   throw new Error("WGSL 编译失败。");
+  }
+ }
+
+ const pipeline=device.createComputePipeline({
+  label:"V6.42 write pipeline",
+  layout:"auto",
+  compute:{
+   module,
+   entryPoint:"main"
+  }
+ });
+
+ log("Compute Pipeline：创建成功");
+
+ const gpuOutput=device.createBuffer({
+  label:"V6.42 GPU output",
+  size:bytes,
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_SRC|
+        GPUBufferUsage.COPY_DST
+ });
+
+ const bindGroup=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[{
+   binding:0,
+   resource:{buffer:gpuOutput}
+  }]
+ });
+
+ log("输出 Storage Buffer：创建成功（"+bytes+" bytes）");
+
+ log("阶段 1/4：提交 GPU Compute Dispatch……");
+
+ const encoder=device.createCommandEncoder({
+  label:"V6.42 compute encoder"
+ });
+
+ const pass=encoder.beginComputePass({
+  label:"V6.42 compute pass"
+ });
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bindGroup);
+ pass.dispatchWorkgroups(Math.ceil(count/64));
+ pass.end();
+
+ device.queue.submit([encoder.finish()]);
+ await device.queue.onSubmittedWorkDone();
+
+ log("GPU Dispatch：已提交并完成");
+
+ log("阶段 2/4：GPU Buffer 回读……");
+
+ const gpuValues=await readback(
+  device,gpuOutput,bytes,"V6.42 first readback"
+ );
+
+ let expected=new Float32Array(count);
+
+ for(let i=0;i<count;i++){
+  expected[i]=i*1.25+3.0;
+ }
+
+ const stats=compare(gpuValues,expected);
+
+ log("GPU 回读：成功");
+ log("非零元素："+stats.nonzero+" / "+count);
+ log("前 8 个 GPU 数值："+Array.from(gpuValues.slice(0,8)).join(", "));
+
+ assert(stats.nonzero===count,
+  "GPU 输出存在零值，非零元素只有 "+stats.nonzero+" / "+count+"。");
+
+ log("阶段 3/4：GPU Buffer → GPU Buffer 复制……");
+
+ const copiedBuffer=device.createBuffer({
+  label:"V6.42 copy destination",
+  size:bytes,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC
+ });
+
+ const copyEncoder=device.createCommandEncoder({
+  label:"V6.42 buffer copy encoder"
+ });
+
+ copyEncoder.copyBufferToBuffer(
+  gpuOutput,0,copiedBuffer,0,bytes
+ );
+
+ device.queue.submit([copyEncoder.finish()]);
+ await device.queue.onSubmittedWorkDone();
+
+ const copiedValues=await readback(
+  device,copiedBuffer,bytes,"V6.42 copied readback"
+ );
+
+ let copyMismatch=0;
+
+ for(let i=0;i<count;i++){
+  if(copiedValues[i]!==gpuValues[i])copyMismatch++;
+ }
+
+ log("Buffer 复制回读：成功");
+ log("复制后不一致元素："+copyMismatch);
+
+ assert(copyMismatch===0,
+  "GPU Buffer 复制后有 "+copyMismatch+" 个元素不一致。");
+
+ log("阶段 4/4：GPU / CPU 逐元素比较……");
+
+ const finalStats=compare(gpuValues,expected);
+
+ log("CPU 参考值：已生成");
+ log("最大绝对误差："+finalStats.maxError);
+ log("误差超限元素："+finalStats.over);
+
+ assert(finalStats.over===0,
+  "GPU 与 CPU 结果比较未通过。");
+
+ log("========== 最终结果：全部通过 ==========");
+ log("Compute Shader 写入：通过");
+ log("GPU Buffer 复制：通过");
+ log("GPU → CPU 回读：通过");
+ log("CPU / GPU 逐元素比较：通过");
+ log("结论：基础 GPU 写入与回读链路正常，可以进入下一步定位 V6.41 的计算管线。");
+
+ status("全部通过 ✓","pass");
+
+ copiedBuffer.destroy();
+ gpuOutput.destroy();
+ device.destroy();
+}
+
+$("run").addEventListener("click",async function(){
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+ $("copy").disabled=true;
+
+ try{
+  await run();
+ }catch(error){
+  log("========== 诊断失败 ==========");
+  log("错误："+(error&&error.message?error.message:String(error)));
+  status("失败，请复制报告","fail");
+ }finally{
+  $("run").disabled=false;
+  $("copy").disabled=false;
+  busy=false;
+ }
+});
+
+$("copy").addEventListener("click",async function(){
+ const report=logLines.join("\n")||$("log").textContent;
+
+ try{
+  await navigator.clipboard.writeText(report);
+  status("测试报告已复制","pass");
+ }catch(e){
+  const area=document.createElement("textarea");
+  area.value=report;
+  document.body.appendChild(area);
+  area.select();
+  const ok=document.execCommand("copy");
+  area.remove();
+  status(
+   ok?"测试报告已复制":"请长按日志手动复制",
+   ok?"pass":"fail"
+  );
+ }
+});
+
+log("V6.42 页面已加载。点击按钮开始测试。");
+})();
+</script>
+</body>
+</html>
