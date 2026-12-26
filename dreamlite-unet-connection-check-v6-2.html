@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.2 网络连接检查</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#10111b;color:#eee;font-family:Arial}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1c2b;padding:15px;border-radius:12px;margin:14px 0}
+button{background:#a78bfa;border:0;padding:13px;border-radius:8px;margin:6px 3px;font-weight:bold}
+input{display:block;margin:12px 0;max-width:100%}
+pre,textarea{width:100%;background:#10111b;color:#eee;border:1px solid #444;padding:12px;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+textarea{height:190px}
+.small{color:#aaa;font-size:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.2 · UNet 网络连接检查</h2>
+<p class="small">
+读取V6.0绑定清单及模型配置，检查Down、Middle、Up阶段、
+通道配置、模块覆盖和Attention维度线索。
+本工具建立结构检查报告，不执行完整UNet推理。
+</p>
+
+<div class="card">
+<h3>① 选择V6.0绑定清单</h3>
+<input id="file" type="file" accept=".json">
+<button id="run">开始网络连接检查</button>
+<p id="status">等待选择文件</p>
+</div>
+
+<div class="card">
+<h3>② 检查结果</h3>
+<pre id="stats">等待分析</pre>
+</div>
+
+<div class="card">
+<h3>③ 详细报告</h3>
+<textarea id="report" readonly></textarea>
+<button id="copy">复制报告</button>
+<button id="download" disabled>下载V6.2检查清单</button>
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+let result=null;
+
+function stageOf(name){
+ const m=name.match(/(?:^|\.)(down_blocks|up_blocks)\.(\d+)(?:\.|$)/);
+ if(m)return m[1]+"."+m[2];
+ if(name.includes("mid_block"))return "mid_block";
+ if(name.includes("conv_in"))return "input";
+ if(name.includes("conv_out"))return "output";
+ if(name.includes("add_embedding"))return "add_embedding";
+ if(name.includes("time_embedding"))return "time_embedding";
+ return "other";
+}
+
+function shapeText(s){
+ return Array.isArray(s)?"["+s.join("×")+"]":"未知";
+}
+
+function safeCount(obj){
+ return Object.values(obj).reduce((a,b)=>a+b,0);
+}
+
+function collect(){
+ const f=$("file").files[0];
+ if(!f){$("status").textContent="请先选择V6.0 JSON清单";return;}
+
+ $("run").disabled=true;
+ $("status").textContent="正在检查网络阶段与维度……";
+
+ f.text().then(text=>{
+  const data=JSON.parse(text);
+
+  if(data.format!=="DreamLite-UNet-Layer-Binding"||
+     data.version!=="6.0"){
+   throw Error("请选择V6.0网络层绑定JSON清单");
+  }
+
+  const cfg=data.config||{};
+  const tensors=data.tensors||[];
+
+  if(!tensors.length)throw Error("清单没有Tensor记录");
+
+  const expectedChannels=[256,512,896];
+  const actualChannels=cfg.block_out_channels||[];
+
+  const downTypes=cfg.down_block_types||[];
+  const upTypes=cfg.up_block_types||[];
+  const downCount=downTypes.length;
+  const upCount=upTypes.length;
+
+  const stages={};
+  const blocks={};
+  const moduleNames=new Set();
+  const attention=[];
+  const conv=[];
+  const linear=[];
+  const norm=[];
+
+  for(const t of tensors){
+   const name=t.name||"";
+   const stage=stageOf(name);
+   stages[stage]=(stages[stage]||0)+1;
+
+   const dm=name.match(/down_blocks\.(\d+)/);
+   const um=name.match(/up_blocks\.(\d+)/);
+
+   if(dm){
+    const key="down_blocks."+dm[1];
+    blocks[key]=(blocks[key]||0)+1;
+   }
+   if(um){
+    const key="up_blocks."+um[1];
+    blocks[key]=(blocks[key]||0)+1;
+   }
+
+   const module=name.replace(/\.(weight|bias|scale|shift|gamma|beta)$/i,"");
+   moduleNames.add(module);
+
+   if((t.role||"").startsWith("ATTENTION"))attention.push(t);
+   if(t.role==="CONVOLUTION")conv.push(t);
+   if(t.role==="LINEAR")linear.push(t);
+   if(t.role==="NORMALIZATION")norm.push(t);
+  }
+
+  const expectedStages=[];
+  for(let i=0;i<downCount;i++)expectedStages.push("down_blocks."+i);
+  expectedStages.push("mid_block");
+  for(let i=0;i<upCount;i++)expectedStages.push("up_blocks."+i);
+
+  const missingStages=expectedStages.filter(s=>
+   !stages[s]||stages[s]===0
+  );
+
+  const unexpectedStages=Object.keys(stages).filter(s=>
+   /^(down_blocks|up_blocks)\./.test(s)&&
+   !expectedStages.includes(s)
+  );
+
+  const channelMatch=
+   JSON.stringify(actualChannels)===JSON.stringify(expectedChannels);
+
+  const blockConfigMatch=
+   downCount===actualChannels.length&&
+   upCount===actualChannels.length;
+
+  const stageChecks=expectedStages.map(s=>({
+   stage:s,
+   tensor_count:stages[s]||0,
+   present:(stages[s]||0)>0
+  }));
+
+  // 检查Attention投影矩阵的维度线索。
+  // 这里只报告Shape，不推断真实张量执行顺序。
+  const attention2D=attention.filter(t=>
+   Array.isArray(t.shape)&&t.shape.length===2
+  );
+
+  const attentionOther=attention.length-attention2D.length;
+  const attentionInputDims={};
+  const attentionOutputDims={};
+
+  for(const t of attention2D){
+   const s=t.shape;
+   const name=t.name.toLowerCase();
+
+   if(/to_q|q_proj/.test(name))
+    attentionOutputDims.Q=(attentionOutputDims.Q||0)+s[0];
+
+   if(/to_k|k_proj/.test(name))
+    attentionOutputDims.K=(attentionOutputDims.K||0)+s[0];
+
+   if(/to_v|v_proj/.test(name))
+    attentionOutputDims.V=(attentionOutputDims.V||0)+s[0];
+
+   if(/to_out|out_proj|o_proj/.test(name))
+    attentionInputDims.OUT=(attentionInputDims.OUT||0)+s[1];
+  }
+
+  const stageSum=safeCount(stages);
+  const countMatches=stageSum===tensors.length;
+
+  const structuralWarnings=[];
+
+  if(!channelMatch)
+   structuralWarnings.push("配置通道与预期256/512/896不同");
+
+  if(!blockConfigMatch)
+   structuralWarnings.push("Down/Up阶段数量与通道配置数量不一致");
+
+  if(missingStages.length)
+   structuralWarnings.push("有配置阶段没有检测到对应Tensor");
+
+  if(unexpectedStages.length)
+   structuralWarnings.push("发现配置之外的Down/Up阶段");
+
+  if(!countMatches)
+   structuralWarnings.push("阶段统计总数与Tensor总数不一致");
+
+  const passed=
+   channelMatch&&blockConfigMatch&&
+   missingStages.length===0&&
+   unexpectedStages.length===0&&countMatches;
+
+  result={
+   format:"DreamLite-UNet-Connection-Check",
+   version:"6.2",
+   source_file:f.name,
+   created_at:new Date().toISOString(),
+   config:{
+    class_name:cfg.class_name,
+    block_out_channels:actualChannels,
+    down_block_types:downTypes,
+    mid_block_type:cfg.mid_block_type,
+    up_block_types:upTypes,
+    layers_per_block:cfg.layers_per_block,
+    transformer_layers_per_block:cfg.transformer_layers_per_block,
+    attention_head_dim:cfg.attention_head_dim,
+    cross_attention_dim:cfg.cross_attention_dim,
+    encoder_hid_dim:cfg.encoder_hid_dim,
+    sample_size:cfg.sample_size,
+    use_linear_projection:cfg.use_linear_projection,
+    use_sep_conv:cfg.use_sep_conv
+   },
+   summary:{
+    tensor_count:tensors.length,
+    module_count:moduleNames.size,
+    stage_tensor_count:stageSum,
+    stage_count:Object.keys(stages).length,
+    down_block_count:downCount,
+    up_block_count:upCount,
+    channel_config_match:channelMatch,
+    block_config_match:blockConfigMatch,
+    missing_stages:missingStages,
+    unexpected_stages:unexpectedStages,
+    convolution_tensors:conv.length,
+    linear_tensors:linear.length,
+    normalization_tensors:norm.length,
+    attention_tensors:attention.length,
+    attention_2d:attention2D.length,
+    attention_non_2d:attentionOther,
+    passed
+   },
+   stage_counts:stages,
+   stage_checks:stageChecks,
+   attention_dimension_samples:{
+    q_output_dimension_sum:attentionOutputDims.Q||0,
+    k_output_dimension_sum:attentionOutputDims.K||0,
+    v_output_dimension_sum:attentionOutputDims.V||0,
+    out_input_dimension_sum:attentionInputDims.OUT||0
+   },
+   warnings:structuralWarnings,
+   note:"根据配置和权重名称检查阶段覆盖，不代表已经确认真实执行图、Skip Connection数据流或完整UNet推理。"
+  };
+
+  const lines=[
+   "DreamLite V6.2 网络连接检查报告",
+   "",
+   "结果："+(passed?"配置与阶段覆盖检查通过":"发现需要检查的项目"),
+   "Tensor总数："+tensors.length,
+   "网络模块："+moduleNames.size,
+   "阶段统计Tensor："+stageSum,
+   "阶段数量："+Object.keys(stages).length,
+   "",
+   "网络配置：",
+   "通道："+actualChannels.join(" / "),
+   "Down Block："+downCount,
+   "Middle Block："+(cfg.mid_block_type||"未配置"),
+   "Up Block："+upCount,
+   "每个Block层数："+cfg.layers_per_block,
+   "Transformer层配置："+JSON.stringify(cfg.transformer_layers_per_block),
+   "",
+   "阶段覆盖：",
+   ...stageChecks.map(x=>
+    (x.present?"通过 ":"缺失 ")+x.stage+"："+x.tensor_count
+   ),
+   "",
+   "结构统计：",
+   "Conv2D："+conv.length,
+   "Linear："+linear.length,
+   "Normalization："+norm.length,
+   "Attention："+attention.length,
+   "Attention二维："+attention2D.length,
+   "Attention非二维："+attentionOther,
+   "",
+   "配置检查：",
+   "通道配置："+(channelMatch?"匹配":"不匹配"),
+   "Block数量："+(blockConfigMatch?"匹配":"不匹配"),
+   "阶段统计总数："+(countMatches?"匹配":"不匹配"),
+   "缺失阶段："+(missingStages.join(", ")||"无"),
+   "额外阶段："+(unexpectedStages.join(", ")||"无"),
+   "",
+   "Attention维度线索（仅统计，不代表连接已验证）：",
+   "Q输出维度合计："+(attentionOutputDims.Q||0),
+   "K输出维度合计："+(attentionOutputDims.K||0),
+   "V输出维度合计："+(attentionOutputDims.V||0),
+   "OUT输入维度合计："+(attentionInputDims.OUT||0),
+   "",
+   "注意：",
+   "本版本检查配置、阶段覆盖和维度统计。",
+   "尚未读取真实执行顺序，也未验证所有Skip Connection的运行时张量。",
+   "通过不代表完整UNet GPU推理成功。"
+  ];
+
+  if(structuralWarnings.length){
+   lines.push("需要核对：");
+   lines.push(...structuralWarnings);
+  }
+
+  const report=lines.join("\n");
+  $("stats").textContent=report;
+  $("report").value=report;
+  $("status").textContent=passed?
+   "V6.2配置与阶段覆盖检查通过！":
+   "检查完成，请查看报告中的警告。";
+  $("download").disabled=false;
+
+ }).catch(e=>{
+  $("status").textContent="失败："+e.message;
+  $("stats").textContent=e.message;
+ }).finally(()=>{
+  $("run").disabled=false;
+ });
+}
+
+$("run").onclick=collect;
+
+$("copy").onclick=async()=>{
+ const t=$("report");
+ t.focus();t.select();
+ try{
+  await navigator.clipboard.writeText(t.value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  document.execCommand("copy");
+  $("status").textContent="请长按报告文字复制";
+ }
+};
+
+$("download").onclick=()=>{
+ if(!result)return;
+ const blob=new Blob(
+  [JSON.stringify(result,null,2)],
+  {type:"application/json"}
+ );
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download="dreamlite-v6.2-connection-check.json";
+ a.click();
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+};
+</script>
+</body>
+</html>
