@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.69 ResNet1 连续GPU诊断</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:18px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
+h2{color:#ff83bd}button,input{width:100%;padding:14px;margin:10px 0;border-radius:10px;border:1px solid #555;background:#242132;color:white;font-size:15px}
+button{background:#a78bfa;color:#100f18;font-weight:bold}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#191725;padding:14px;border-radius:10px;line-height:1.5;font-size:12px}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.69 · ResNet 1</h2>
+<p>目标权重：down_blocks.1.resnets.1。输入为合成数据；真实Safetensors权重。该模块预期为512→512、无shortcut卷积，若权重结构不符会明确停止。</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始 V6.69 连续 GPU 诊断</button>
+<pre id="log">等待选择 diffusion_pytorch_model.safetensors</pre>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), out=$("log");
+const H=8,W=8,SP=64,CIN=512,CMID=1024,COUT=512,G=32,EPS=1e-5,P="down_blocks.1.resnets.1.";
+let dev=null,buffers=[];
+function log(s){out.textContent+=s+"\n"}
+function stop(s){throw Error(s)}
+function seq(n,k){let a=new Float32Array(n);for(let i=0;i<n;i++)a[i]=Math.sin(i*.017)*k+Math.cos(i*.003)*k*.3;return a}
+function silu(x){return x/(1+Math.exp(-x))}
+function bf16(u){let b=new ArrayBuffer(4),v=new DataView(b);v.setUint32(0,u<<16,true);return v.getFloat32(0,true)}
+function f16(h){let s=h&32768?-1:1,e=(h>>10)&31,m=h&1023;if(e===0)return s*Math.pow(2,-14)*m/1024;if(e===31)return m?NaN:s*Infinity;return s*Math.pow(2,e-15)*(1+m/1024)}
+async function weights(file){
+ let ab=await file.arrayBuffer(),dv=new DataView(ab),hl=Number(dv.getBigUint64(0,true));
+ if(!hl||hl>ab.byteLength-8)stop("Safetensors Header长度错误");
+ let hd=JSON.parse(new TextDecoder().decode(new Uint8Array(ab,8,hl))),base=8+hl;
+ log("Header解析成功；Tensor数量："+Object.keys(hd).filter(k=>k!=="__metadata__").length);
+ function read(key,shape){
+  let t=hd[P+key];if(!t)stop("缺少Tensor："+P+key);
+  if(JSON.stringify(t.shape)!==JSON.stringify(shape))stop("Shape不符："+P+key+"，实际 "+JSON.stringify(t.shape)+"，预期 "+JSON.stringify(shape));
+  let st=base+t.data_offsets[0],en=base+t.data_offsets[1],n=shape.reduce((a,b)=>a*b,1),a=new Float32Array(n);
+  if(st<base||en>ab.byteLength||en<st)stop("Tensor数据范围错误："+key);
+  if(t.dtype==="BF16"){if(en-st!==n*2)stop("BF16长度错误："+key);for(let i=0;i<n;i++)a[i]=bf16(dv.getUint16(st+i*2,true))}
+  else if(t.dtype==="F16"){if(en-st!==n*2)stop("F16长度错误："+key);for(let i=0;i<n;i++)a[i]=f16(dv.getUint16(st+i*2,true))}
+  else if(t.dtype==="F32"){if(en-st!==n*4)stop("F32长度错误："+key);for(let i=0;i<n;i++)a[i]=dv.getFloat32(st+i*4,true)}
+  else stop("不支持dtype："+t.dtype);
+  return a
+ }
+ const keys=["norm1.weight","norm1.bias","conv1.depthwise.weight","conv1.pointwise.weight","time_emb_proj.weight","time_emb_proj.bias","norm2.weight","norm2.bias","conv2.depthwise.weight","conv2.pointwise.weight"];
+ let shapes=[[512],[512],[512,1,3,3],[1024,512,1,1],[1024,1024],[1024],[1024],[1024],[1024,1,3,3],[512,1024,1,1]],w={};
+ keys.forEach((k,i)=>w[k]=read(k,shapes[i]));
+ if(hd[P+"conv_shortcut.weight"])stop("发现 conv_shortcut.weight；该模块不是预期的无shortcut结构，停止以避免错误计算。");
+ log("10组真实权重读取成功；确认无shortcut卷积。");
+ return w
+}
+function gn(x,ga,be,C){let y=new Float32Array(x.length),cpg=C/G,gs=cpg*SP;for(let g=0;g<G;g++){let st=g*gs,m=0;for(let i=0;i<gs;i++)m+=x[st+i];m/=gs;let v=0;for(let i=0;i<gs;i++){let d=x[st+i]-m;v+=d*d}let iv=1/Math.sqrt(v/gs+EPS);for(let c=0;c<cpg;c++)for(let s=0;s<SP;s++){let ch=g*cpg+c,k=st+c*SP+s;y[k]=(x[k]-m)*iv*ga[ch]+be[ch]}}return y}
+function act(x){let y=new Float32Array(x.length);for(let i=0;i<x.length;i++)y[i]=silu(x[i]);return y}
+function dw(x,w,C){let y=new Float32Array(x.length);for(let c=0;c<C;c++)for(let yy=0;yy<H;yy++)for(let xx=0;xx<W;xx++){let z=0;for(let ky=0;ky<3;ky++)for(let kx=0;kx<3;kx++){let iy=yy+ky-1,ix=xx+kx-1;if(iy>=0&&iy<H&&ix>=0&&ix<W)z+=x[c*SP+iy*W+ix]*w[c*9+ky*3+kx]}y[c*SP+yy*W+xx]=z}return y}
+function pw(x,w,bi,ci,co){let y=new Float32Array(co*SP);for(let o=0;o<co;o++)for(let s=0;s<SP;s++){let z=bi?bi[o]:0,b=o*ci;for(let i=0;i<ci;i++)z+=x[i*SP+s]*w[b+i];y[o*SP+s]=z}return y}
+function proj(t,w,b){let y=new Float32Array(1024);for(let o=0;o<1024;o++){let z=b[o],base=o*1024;for(let i=0;i<1024;i++)z+=silu(t[i])*w[base+i];y[o]=z}return y}
+function addgn(x,t,ga,be){let z=new Float32Array(x.length);for(let c=0;c<1024;c++)for(let s=0;s<SP;s++)z[c*SP+s]=x[c*SP+s]+t[c];return gn(z,ga,be,1024)}
+function cmp(a,b){let m=0,ss=0,bad=0,idx=0;for(let i=0;i<a.length;i++){if(!Number.isFinite(b[i])){bad++;continue}let d=Math.abs(a[i]-b[i]);if(d>m){m=d;idx=i}ss+=d*d}let rms=Math.sqrt(ss/a.length);log("输出元素："+a.length+"；最大绝对误差："+m+"；RMS："+rms+"；最大误差位置："+idx+"；NaN/Inf："+bad);let ok=m<.002&&bad===0;log("最终结果："+(ok?"PASS":"FAIL"));return ok}
+function buf(a){let b=dev.createBuffer({size:Math.max(4,Math.ceil(a.byteLength/4)*4),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC});dev.queue.writeBuffer(b,0,a);buffers.push(b);return b}
+function empty(n){return buf(new Float32Array(n))}
+function shader(code,label){return dev.createShaderModule({code})}
+async function pipe(code,label){let m=shader(code,label);if(m.getCompilationInfo){let q=await m.getCompilationInfo(),e=q.messages.filter(x=>x.type==="error");if(e.length)stop(label+" WGSL错误："+e.map(x=>x.message).join("; "))}return dev.createComputePipeline({layout:"auto",compute:{module:m,entryPoint:"main"}})}
+function bind(p,bs){return dev.createBindGroup({layout:p.getBindGroupLayout(0),entries:bs.map((b,i)=>({binding:i,resource:{buffer:b}}))})}
+function submit(p,bs,n){let e=dev.createCommandEncoder(),q=e.beginComputePass();q.setPipeline(p);q.setBindGroup(0,bind(p,bs));q.dispatchWorkgroups(n);q.end();dev.queue.submit([e.finish()])}
+async function read(b,n){let r=dev.createBuffer({size:n*4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});buffers.push(r);let e=dev.createCommandEncoder();e.copyBufferToBuffer(b,0,r,0,n*4);dev.queue.submit([e.finish()]);await r.mapAsync(GPUMapMode.READ);let a=new Float32Array(r.getMappedRange().slice(0));r.unmap();return a}
+function gnWG(C){let cp=C/G,gs=cp*SP;return `@group(0) @binding(0) var<storage,read> x:array<f32>;@group(0) @binding(1) var<storage,read> ga:array<f32>;@group(0) @binding(2) var<storage,read> be:array<f32>;@group(0) @binding(3) var<storage,read_write> y:array<f32>;@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3<u32>){let g=id.x;if(g>=32u){return;}let st=g*${gs}u;var m=0.0;for(var i=0u;i<${gs}u;i++){m+=x[st+i];}m/=f32(${gs});var v=0.0;for(var i=0u;i<${gs}u;i++){let d=x[st+i]-m;v+=d*d;}v/=f32(${gs});let iv=inverseSqrt(v+0.00001);for(var i=0u;i<${gs}u;i++){let c=g*${cp}u+i/${SP}u;let k=st+i;y[k]=(x[k]-m)*iv*ga[c]+be[c];}}`}
+function siluWG(n){return `@group(0) @binding(0) var<storage,read> x:array<f32>;@group(0) @binding(1) var<storage,read_write> y:array<f32>;@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>){let i=id.x;if(i<${n}u){let v=x[i];y[i]=v/(1.0+exp(-v));}}`}
+function dwWG(C){let n=C*SP;return `@group(0) @binding(0) var<storage,read> x:array<f32>;@group(0) @binding(1) var<storage,read> w:array<f32>;@group(0) @binding(2) var<storage,read_write> y:array<f32>;@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>){let k=id.x;if(k>=${n}u){return;}let c=k/${SP}u;let s=k%${SP}u;let yy=s/${W}u;let xx=s%${W}u;var z=0.0;for(var ky=0u;ky<3u;ky++){for(var kx=0u;kx<3u;kx++){let iy=i32(yy)+i32(ky)-1;let ix=i32(xx)+i32(kx)-1;if(iy>=0&&iy<${H}&&ix>=0&&ix<${W}){z+=x[c*${SP}u+u32(iy)*${W}u+u32(ix)]*w[c*9u+ky*3u+kx];}}}y[k]=z;}}`}
+function pwWG(ci,co){let n=co*SP;return `@group(0) @binding(0) var<storage,read> x:array<f32>;@group(0) @binding(1) var<storage,read> w:array<f32>;@group(0) @binding(2) var<storage,read_write> y:array<f32>;@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>){let k=id.x;if(k>=${n}u){return;}let o=k/${SP}u;let s=k%${SP}u;var z=0.0;let b=o*${ci}u;for(var i=0u;i<${ci}u;i++){z+=x[i*${SP}u+s]*w[b+i];}y[k]=z;}}`}
+function projWG(){return `@group(0) @binding(0) var<storage,read> t:array<f32>;@group(0) @binding(1) var<storage,read> w:array<f32>;@group(0) @binding(2) var<storage,read> b:array<f32>;@group(0) @binding(3) var<storage,read_write> y:array<f32>;@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>){let o=id.x;if(o>=1024u){return;}var z=b[o];for(var i=0u;i<1024u;i++){let v=t[i];z+=(v/(1.0+exp(-v)))*w[o*1024u+i];}y[o]=z;}}`}
+function addgnWG(){return `@group(0) @binding(0) var<storage,read> x:array<f32>;@group(0) @binding(1) var<storage,read> t:array<f32>;@group(0) @binding(2) var<storage,read> ga:array<f32>;@group(0) @binding(3) var<storage,read> be:array<f32>;@group(0) @binding(4) var<storage,read_write> y:array<f32>;@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id:vec3<u32>){let g=id.x;if(g>=32u){return;}let st=g*2048u;var m=0.0;for(var i=0u;i<2048u;i++){let c=g*32u+i/64u;m+=x[st+i]+t[c];}m/=2048.0;var v=0.0;for(var i=0u;i<2048u;i++){let c=g*32u+i/64u;let d=x[st+i]+t[c]-m;v+=d*d;}v/=2048.0;let iv=inverseSqrt(v+0.00001);for(var i=0u;i<2048u;i++){let c=g*32u+i/64u;let k=st+i;let a=x[k]+t[c];y[k]=(a-m)*iv*ga[c]+be[c];}}`}
+function addWG(n){return `@group(0) @binding(0) var<storage,read> a:array<f32>;@group(0) @binding(1) var<storage,read> b:array<f32>;@group(0) @binding(2) var<storage,read_write> y:array<f32>;@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3<u32>){let i=id.x;if(i<${n}u){y[i]=a[i]+b[i];}}`}
+async function run(){
+ out.textContent="";buffers=[];
+ try{
+  let f=$("file").files[0];if(!f)stop("请先选择模型文件");
+  log("========== DreamLite V6.69 ==========");log("文件："+f.name);log("文件大小："+f.size+" bytes");
+  let w=await weights(f);if(!navigator.gpu)stop("浏览器不支持WebGPU");
+  let ad=await navigator.gpu.requestAdapter();if(!ad)stop("无法取得GPU Adapter");
+  dev=await ad.requestDevice();log("\nGPU：Apple GPU（浏览器Adapter）");log("maxBufferSize："+dev.limits.maxBufferSize);log("maxStorageBufferBindingSize："+dev.limits.maxStorageBufferBindingSize);
+  if(CIN*SP*4>dev.limits.maxStorageBufferBindingSize||CMID*SP*4>dev.limits.maxStorageBufferBindingSize)stop("Buffer超过Storage Binding限制");
+  let x=seq(CIN*SP,.08),t=seq(1024,.05);log("\n输入：[1,512,8,8]；Time Embedding：[1,1024]；均为合成数据");
+  let bx=buf(x),bt=buf(t),bn1w=buf(w["norm1.weight"]),bn1b=buf(w["norm1.bias"]),bdw1w=buf(w["conv1.depthwise.weight"]),bpw1w=buf(w["conv1.pointwise.weight"]),btw=buf(w["time_emb_proj.weight"]),btb=buf(w["time_emb_proj.bias"]),bn2w=buf(w["norm2.weight"]),bn2b=buf(w["norm2.bias"]),bdw2w=buf(w["conv2.depthwise.weight"]),bpw2w=buf(w["conv2.pointwise.weight"]);
+  let z512=empty(CIN*SP),a512=empty(CIN*SP),d512=empty(CIN*SP),p1024=empty(CMID*SP),time=empty(1024),n1024=empty(CMID*SP),a1024=empty(CMID*SP),d1024=empty(CMID*SP),p512=empty(COUT*SP),final=empty(COUT*SP);
+  log("\n========== 编译WGSL ==========");
+  let ps=[
+   await pipe(gnWG(CIN),"Norm1"),await pipe(siluWG(CIN*SP),"SiLU1"),await pipe(dwWG(CIN),"DW1"),await pipe(pwWG(CIN,CMID),"PW1"),
+   await pipe(projWG(),"TimeProjection"),await pipe(addgnWG(),"TimeAddNorm2"),await pipe(siluWG(CMID*SP),"SiLU2"),await pipe(dwWG(CMID),"DW2"),await pipe(pwWG(CMID,COUT),"PW2"),await pipe(addWG(COUT*SP),"Residual")
+  ];log("10个Shader编译成功");
+  let cpu=gn(x,w["norm1.weight"],w["norm1.bias"],CIN);
+  submit(ps[0],[bx,bn1w,bn1b,z512],32);
+  submit(ps[1],[z512,a512],Math.ceil(CIN*SP/64));cpu=act(cpu);
+  submit(ps[2],[a512,bdw1w,d512],Math.ceil(CIN*SP/64));cpu=dw(cpu,w["conv1.depthwise.weight"],CIN);
+  submit(ps[3],[d512,bpw1w,p1024],Math.ceil(CMID*SP/64));cpu=pw(cpu,w["conv1.pointwise.weight"],null,CIN,CMID);
+  let ct=proj(t,w["time_emb_proj.weight"],w["time_emb_proj.bias"]);submit(ps[4],[bt,btw,btb,time],16);
+  submit(ps[5],[p1024,time,bn2w,bn2b,n1024],32);cpu=addgn(cpu,ct,w["norm2.weight"],w["norm2.bias"]);
+  submit(ps[6],[n1024,a1024],Math.ceil(CMID*SP/64));cpu=act(cpu);
+  submit(ps[7],[a1024,bdw2w,d1024],Math.ceil(CMID*SP/64));cpu=dw(cpu,w["conv2.depthwise.weight"],CMID);
+  submit(ps[8],[d1024,bpw2w,p512],Math.ceil(COUT*SP/64));cpu=pw(cpu,w["conv2.pointwise.weight"],null,CMID,COUT);
+  // ResNet1 预期无shortcut卷积，残差分支直接使用输入
+  submit(ps[9],[p512,bx,final],Math.ceil(COUT*SP/64));
+  let cpuFinal=new Float32Array(COUT*SP);for(let i=0;i<cpuFinal.length;i++)cpuFinal[i]=cpu[i]+x[i];
+  await dev.queue.onSubmittedWorkDone();let gpuFinal=await read(final,COUT*SP);
+  log("\n========== 连续 ResNet1 最终输出 ==========");let ok=cmp(cpuFinal,gpuFinal);
+  log("\n========== V6.69 诊断总结 ==========");log("目标：down_blocks.1.resnets.1");log("权重：真实Safetensors；输入/Time Embedding：合成");log("GPU执行：10阶段连续提交，中间不回读");log("Shortcut：Identity（输入直接残差相加）");log("最终输出Shape：[1,512,8,8]");log("诊断结果："+(ok?"PASS":"FAIL"));log("尚未验证完整Down Block、完整UNet或端到端生图。");
+ }catch(e){log("\nV6.69错误：\n"+(e&&e.stack?e.stack:String(e)))}finally{for(let b of buffers)try{b.destroy()}catch(e){}buffers=[];if(dev){try{dev.destroy()}catch(e){}dev=null}}
+}
+$("run").addEventListener("click",run);
+</script>
+</body>
+</html>
