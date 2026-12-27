@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.55 Architecture Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font:14px -apple-system,BlinkMacSystemFont,Arial;line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#211e2d;padding:15px;border-radius:12px;margin:14px 0}
+button,input{
+ display:block;width:100%;padding:13px;margin:12px 0;
+ border-radius:9px
+}
+button{background:#ff83bd;color:#241321;border:0;font-weight:bold}
+button:disabled{opacity:.5}
+input{background:#171521;color:white;border:1px solid #555}
+textarea{
+ width:100%;height:560px;background:#171521;color:#eee;
+ border:1px solid #555;padding:12px;font-size:12px;line-height:1.5
+}
+#status{color:#71e0ad;overflow-wrap:anywhere}
+.small{font-size:12px;color:#aaa}
+.secondary{background:#a78bfa}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.55 · 真实模型架构审计</h2>
+
+<div class="box">
+<b>第一步：选择真实模型权重</b>
+<p class="small">
+选择 diffusion_pytorch_model.safetensors。
+本工具仅读取 Header，不加载全部权重数据。
+</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="scan">开始真实架构扫描</button>
+<p id="status">等待模型文件</p>
+</div>
+
+<div class="box">
+<b>第二步：审计报告</b>
+<textarea id="report" readonly>等待扫描</textarea>
+<button id="copy" class="secondary">复制完整报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+function log(s){
+ $("report").value+=s+"\n";
+ $("report").scrollTop=$("report").scrollHeight;
+}
+
+function fail(s){throw new Error(s);}
+
+function shape(a){
+ return "["+a.join(",")+"]";
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function classify(name){
+ if(name.startsWith("down_blocks."))return "Down Block";
+ if(name.startsWith("mid_block."))return "Mid Block";
+ if(name.startsWith("up_blocks."))return "Up Block";
+ return "其他位置";
+}
+
+async function parseHeader(file){
+ if(file.size<8)fail("文件太小");
+
+ const first=await file.slice(0,8).arrayBuffer();
+ const view=new DataView(first);
+
+ const headerSize=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerSize)||
+    headerSize<=0||
+    headerSize>file.size-8||
+    headerSize>100*1024*1024){
+  fail("Safetensors Header 长度异常");
+ }
+
+ const dataStart=8+headerSize;
+
+ const raw=await file.slice(8,dataStart).arrayBuffer();
+
+ let header;
+
+ try{
+  header=JSON.parse(new TextDecoder().decode(raw));
+ }catch(e){
+  fail("Header JSON 解析失败："+e.message);
+ }
+
+ return {header,dataStart,headerSize};
+}
+
+function scanBlocks(header){
+ const blocks=new Map();
+
+ for(const [name,t] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+
+  const match=name.match(
+   /^(.*?transformer_blocks)\.(\d+)\.(.+)$/
+  );
+
+  if(!match)continue;
+
+  const root=match[1];
+  const index=Number(match[2]);
+  const suffix=match[3];
+
+  const key=root+"."+index;
+
+  if(!blocks.has(key)){
+   blocks.set(key,{
+    root,
+    index,
+    tensors:[]
+   });
+  }
+
+  blocks.get(key).tensors.push({
+   name,
+   suffix,
+   dtype:t.dtype,
+   shape:t.shape,
+   elements:Array.isArray(t.shape)?product(t.shape):0
+  });
+ }
+
+ return [...blocks.values()].sort((a,b)=>{
+  if(a.root!==b.root)return a.root.localeCompare(b.root);
+  return a.index-b.index;
+ });
+}
+
+function auditBlock(block){
+ const suffixes=block.tensors.map(x=>x.suffix);
+
+ const required=[
+  "norm1.weight",
+  "norm1.bias",
+  "norm2.weight",
+  "norm2.bias",
+  "norm3.weight",
+  "norm3.bias",
+  "attn1.to_q.weight",
+  "attn1.to_k.weight",
+  "attn1.to_v.weight",
+  "attn1.norm_q.weight",
+  "attn1.norm_k.weight",
+  "attn2.to_q.weight",
+  "attn2.to_k.weight",
+  "attn2.to_v.weight",
+  "attn2.norm_q.weight",
+  "attn2.norm_k.weight",
+  "ff.net.0.proj.weight",
+  "ff.net.0.proj.bias",
+  "ff.net.2.weight",
+  "ff.net.2.bias"
+ ];
+
+ const missing=required.filter(x=>!suffixes.includes(x));
+
+ return {
+  count:block.tensors.length,
+  missing
+ };
+}
+
+function runAudit(file,parsed){
+ const header=parsed.header;
+
+ const all=Object.entries(header).filter(
+  ([name])=>name!=="__metadata__"
+ );
+
+ const blocks=scanBlocks(header);
+
+ log("========== DreamLite V6.55 ==========");
+ log("真实模型架构与输入接口审计");
+ log("");
+ log("文件："+file.name);
+ log("文件大小："+file.size+" bytes");
+ log("Header 大小："+parsed.headerSize+" bytes");
+ log("数据区起始位置："+parsed.dataStart);
+ log("Tensor 总数："+all.length);
+ log("");
+
+ const roots=new Map();
+
+ for(const b of blocks){
+  if(!roots.has(b.root))roots.set(b.root,[]);
+  roots.get(b.root).push(b);
+ }
+
+ log("========== 一、Transformer 位置 ==========");
+
+ if(blocks.length===0){
+  log("没有找到 transformer_blocks 层级。");
+ }else{
+  for(const [root,list] of roots){
+   log("");
+   log("位置："+root);
+   log("层数："+list.length);
+   log("分类："+classify(root));
+   log("Block 编号："+list.map(x=>x.index).join(", "));
+  }
+ }
+
+ log("");
+ log("========== 二、逐层权重完整性 ==========");
+
+ let complete=0;
+ let incomplete=0;
+
+ for(const b of blocks){
+  const a=auditBlock(b);
+
+  log("");
+  log("Block："+b.root+"."+b.index);
+  log("分类："+classify(b.root));
+  log("Tensor 数量："+a.count);
+
+  if(a.missing.length===0){
+   complete++;
+   log("必要权重检查：通过");
+  }else{
+   incomplete++;
+   log("必要权重检查：缺少 "+a.missing.length+" 项");
+   for(const m of a.missing)log("缺少："+m);
+  }
+ }
+
+ log("");
+ log("========== 三、前四层实际权重 ==========");
+
+ const firstFour=blocks.slice(0,4);
+
+ if(firstFour.length===0){
+  log("没有可显示的 Transformer Block。");
+ }
+
+ for(const b of firstFour){
+  log("");
+  log("位置："+b.root+"."+b.index);
+
+  for(const t of b.tensors){
+   log(t.suffix);
+   log("  Shape："+shape(t.shape));
+   log("  Dtype："+t.dtype);
+  }
+ }
+
+ log("");
+ log("========== 四、关键网络接口 ==========");
+
+ const keywords=[
+  "conv_in.weight",
+  "conv_out.weight",
+  "time_embedding.linear_1.weight",
+  "time_embedding.linear_2.weight",
+  "add_embedding.linear_1.weight",
+  "add_embedding.linear_2.weight",
+  "norm_out.weight",
+  "proj_in.weight",
+  "proj_out.weight"
+ ];
+
+ for(const keyword of keywords){
+  const found=all.filter(([name])=>name.endsWith(keyword));
+
+  log("");
+  log(keyword+"：");
+
+  if(found.length===0){
+   log("未找到");
+  }else{
+   for(const [name,t] of found.slice(0,12)){
+    log(name);
+    log("  Shape："+shape(t.shape));
+    log("  Dtype："+t.dtype);
+   }
+
+   if(found.length>12){
+    log("其余 "+(found.length-12)+" 项省略");
+   }
+  }
+ }
+
+ log("");
+ log("========== 五、架构统计 ==========");
+ log("Transformer Block 总数："+blocks.length);
+ log("必要权重完整 Block："+complete);
+ log("必要权重不完整 Block："+incomplete);
+
+ log("");
+ log("========== 六、结论 ==========");
+
+ if(blocks.length===0){
+  log("未识别出 Transformer Block，需要检查模型结构。");
+ }else if(incomplete>0){
+  log("发现不完整 Block，暂不能进入真实推理接入。");
+ }else{
+  log("Transformer 权重结构扫描完成。");
+  log("请根据真实前缀和 Shape 确认后续计算接口。");
+ }
+
+ log("");
+ log("注意：本工具只扫描 Header。");
+ log("没有执行 GPU 计算，也没有证明完整 UNet 或生图成功。");
+}
+
+$("scan").addEventListener("click",async()=>{
+ const file=$("file").files[0];
+
+ if(!file){
+  alert("请先选择 diffusion_pytorch_model.safetensors");
+  return;
+ }
+
+ $("scan").disabled=true;
+ $("report").value="";
+ $("status").textContent="正在扫描真实模型 Header...";
+
+ try{
+  const parsed=await parseHeader(file);
+  log("Header 解析成功。");
+  runAudit(file,parsed);
+  $("status").textContent="V6.55 架构扫描完成";
+ }catch(e){
+  log("");
+  log("扫描失败："+(e.message||e));
+  $("status").textContent="扫描失败";
+ }finally{
+  $("scan").disabled=false;
+ }
+});
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText($("report").value);
+  $("status").textContent="报告已复制";
+ }catch(e){
+  $("report").focus();
+  $("report").select();
+  $("status").textContent="请长按报告文字复制";
+ }
+});
+</script>
+</body>
+</html>
