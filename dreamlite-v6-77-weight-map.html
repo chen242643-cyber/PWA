@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.77 Weight Map</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;background:#100f18;color:#eee;
+ font-family:Arial,sans-serif;line-height:1.6
+}
+h2{color:#ff83bd}
+.card{
+ background:#1b1926;border:1px solid #393247;
+ border-radius:12px;padding:15px;margin:12px 0
+}
+button{
+ width:100%;padding:13px;border:0;border-radius:9px;
+ background:#ff83bd;color:#211522;font-weight:bold;
+ font-size:15px
+}
+input{width:100%;margin:12px 0;color:white}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090810;padding:13px;border-radius:9px;
+ font-size:12px;min-height:150px;color:#ddd
+}
+.ok{color:#70e6a1}
+.bad{color:#ff7777}
+.warn{color:#ffd479}
+.small{font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.77</h2>
+<p>真实Transformer权重映射 · 双Block审计 · WebGPU计算准备</p>
+
+<div class="card">
+<b>选择模型文件</b>
+<input id="file" type="file" accept=".safetensors">
+<button onclick="start()">开始V6.77完整审计</button>
+<p class="small">
+只读取Safetensors Header和指定权重数据，不会一次性载入780MB模型。
+</p>
+</div>
+
+<div class="card">
+<b>GPU状态</b>
+<pre id="gpu">检测中...</pre>
+</div>
+
+<div class="card">
+<b>审计结果</b>
+<pre id="log">等待模型文件...</pre>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let output=[];
+
+function say(s){output.push(s);$("log").textContent=output.join("\n")}
+function pass(s){say("✓ PASS "+s)}
+function fail(s){say("✗ FAIL "+s)}
+function warn(s){say("! WARN "+s)}
+function info(s){say("  INFO "+s)}
+
+function equal(a,b){
+ return Array.isArray(a)&&a.length===b.length&&
+ a.every((v,i)=>v===b[i]);
+}
+
+async function initGPU(){
+ if(!navigator.gpu){
+  $("gpu").textContent="WebGPU不可用";
+  return;
+ }
+ try{
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter)throw Error("Adapter为空");
+
+  const device=await adapter.requestDevice();
+  const l=device.limits;
+
+  $("gpu").textContent=
+   "WebGPU：成功\n"+
+   "maxBufferSize："+l.maxBufferSize+"\n"+
+   "maxStorageBufferBindingSize："+l.maxStorageBufferBindingSize+"\n"+
+   "maxComputeWorkgroupSizeX："+l.maxComputeWorkgroupSizeX+"\n"+
+   "Device：成功";
+
+  window.dreamliteDevice=device;
+ }catch(e){
+  $("gpu").textContent="GPU错误："+e.message;
+ }
+}
+initGPU();
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ if(first.byteLength!==8)throw Error("文件头不完整");
+
+ const view=new DataView(first);
+ const length=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(length)||length<=0||
+ length>100*1024*1024)throw Error("Header长度异常");
+
+ const raw=await file.slice(8,8+length).arrayBuffer();
+ return {
+  header:JSON.parse(new TextDecoder().decode(raw)),
+  dataStart:8+length
+ };
+}
+
+function check(header,name,shape){
+ const t=header[name];
+
+ if(!t){
+  fail("缺少："+name);
+  return false;
+ }
+
+ if(!equal(t.shape,shape)){
+  fail("Shape错误："+name+
+  " 实际="+JSON.stringify(t.shape)+
+  " 预期="+JSON.stringify(shape));
+  return false;
+ }
+
+ if(!["BF16","F16","F32"].includes(t.dtype)){
+  fail("dtype异常："+name+" "+t.dtype);
+  return false;
+ }
+
+ pass(name+" "+JSON.stringify(shape)+" "+t.dtype);
+ return true;
+}
+
+function auditTransformer(header,index){
+ const root=
+ "down_blocks.1.attentions.0.transformer_blocks."+index+".";
+
+ info("开始检查 Transformer Block "+index);
+
+ const specs=[
+  ["norm1.weight",[512]],
+  ["norm1.bias",[512]],
+
+  ["norm2.weight",[512]],
+  ["norm2.bias",[512]],
+
+  ["norm3.weight",[512]],
+  ["norm3.bias",[512]],
+
+  ["attn2.norm_q.weight",[64]],
+  ["attn2.norm_k.weight",[64]],
+
+  ["attn2.to_q.weight",[512,512]],
+  ["attn2.to_k.weight",[64,2304]],
+  ["attn2.to_v.weight",[64,2304]],
+
+  ["attn2.to_out.0.weight",[512,512]],
+  ["attn2.to_out.0.bias",[512]],
+
+  ["ff.net.0.proj.weight",[3072,512]],
+  ["ff.net.0.proj.bias",[3072]],
+
+  ["ff.net.2.weight",[512,1536]],
+  ["ff.net.2.bias",[512]]
+ ];
+
+ let good=0;
+
+ for(const [name,shape] of specs){
+  if(check(header,root+name,shape))good++;
+ }
+
+ const names=Object.keys(header);
+ const attn1=names.filter(k=>
+  k.startsWith(root+"attn1.")
+ );
+
+ const attn2=names.filter(k=>
+  k.startsWith(root+"attn2.")
+ );
+
+ if(attn1.length===0){
+  pass("Block "+index+" 没有attn1权重");
+ }else{
+  warn("Block "+index+" 存在attn1权重："+attn1.length);
+ }
+
+ if(attn2.length>0){
+  pass("Block "+index+" attn2权重："+attn2.length);
+ }else{
+  fail("Block "+index+" 缺少attn2");
+ }
+
+ return {good,total:specs.length,attn1:attn1.length,attn2:attn2.length};
+}
+
+function auditOuter(header){
+ const root="down_blocks.1.attentions.0.";
+
+ info("检查外层Transformer2D");
+
+ const specs=[
+  ["norm.weight",[512]],
+  ["norm.bias",[512]],
+  ["proj_in.weight",[512,512]],
+  ["proj_in.bias",[512]],
+  ["proj_out.weight",[512,512]],
+  ["proj_out.bias",[512]]
+ ];
+
+ let good=0;
+ for(const [n,s] of specs){
+  if(check(header,root+n,s))good++;
+ }
+
+ return good;
+}
+
+function auditCount(header){
+ const root="down_blocks.1.attentions.0.";
+ const keys=Object.keys(header).filter(k=>
+  k.startsWith(root)&&k!=="__metadata__"
+ );
+
+ info("目标Attention Tensor数量："+keys.length);
+
+ if(keys.length===40)pass("外层和两个Block共40个Tensor");
+ else warn("Tensor数量与此前记录不同："+keys.length);
+
+ return keys.length;
+}
+
+async function start(){
+ output=[];
+ $("log").textContent="开始审计...";
+
+ const file=$("file").files[0];
+
+ if(!file){
+  fail("请先选择模型文件");
+  return;
+ }
+
+ info("文件："+file.name);
+ info("大小："+file.size+" bytes");
+
+ try{
+  const result=await readHeader(file);
+  const header=result.header;
+
+  const all=Object.keys(header).filter(k=>k!=="__metadata__");
+
+  pass("Safetensors Header解析成功");
+  info("Tensor总数："+all.length);
+  info("数据区起点："+result.dataStart);
+
+  const types={};
+  for(const k of all){
+   const d=header[k].dtype||"UNKNOWN";
+   types[d]=(types[d]||0)+1;
+  }
+  info("dtype统计："+JSON.stringify(types));
+
+  say("\n========== 外层模块 ==========");
+  const outer=auditOuter(header);
+
+  say("\n========== Transformer Block 0 ==========");
+  const b0=auditTransformer(header,0);
+
+  say("\n========== Transformer Block 1 ==========");
+  const b1=auditTransformer(header,1);
+
+  say("\n========== Tensor数量 ==========");
+  const count=auditCount(header);
+
+  say("\n========== 架构汇总 ==========");
+
+  info("外层权重："+outer+"/6");
+  info("Block 0："+b0.good+"/"+b0.total);
+  info("Block 1："+b1.good+"/"+b1.total);
+
+  const total=outer+b0.good+b1.good;
+  const expected=40;
+
+  info("检查通过数量："+total);
+  info("目标检查数量："+expected);
+
+  if(total===expected){
+   pass("全部40项权重检查通过");
+  }else{
+   fail("权重检查不完整");
+  }
+
+  if(b0.attn1===0&&b1.attn1===0&&
+     b0.attn2>0&&b1.attn2>0){
+   pass("两个Block均符合Remove Self-Attention权重结构");
+  }else{
+   warn("Attention结构仍需核对");
+  }
+
+  say("\n========== GPU执行准备 ==========");
+
+  if(window.dreamliteDevice){
+   pass("WebGPU Device已经创建");
+   info("GPU最大Buffer："+window.dreamliteDevice.limits.maxBufferSize);
+   info("GPU最大Storage Binding："+window.dreamliteDevice.limits.maxStorageBufferBindingSize);
+  }else{
+   fail("WebGPU Device不可用");
+  }
+
+  say("\n========== V6.77结论 ==========");
+
+  if(total===expected&&count===40){
+   pass("真实权重映射审计完成");
+  }else{
+   fail("真实权重映射存在异常");
+  }
+
+  warn("本版本完成权重映射和GPU设备准备，尚未执行完整Transformer GPU前向计算。");
+
+ }catch(e){
+  fail("运行异常："+e.message);
+  console.error(e);
+ }
+}
+</script>
+</body>
+</html>
