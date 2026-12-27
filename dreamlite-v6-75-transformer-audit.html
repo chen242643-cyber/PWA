@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.75 Transformer Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif;
+}
+h2{color:#ff83bd}
+.card{
+ background:#1b1926;
+ border:1px solid #393348;
+ border-radius:12px;
+ padding:15px;margin:12px 0;
+}
+button{
+ background:#ff83bd;color:#201522;
+ border:0;border-radius:9px;
+ padding:13px 18px;font-weight:bold;
+ width:100%;margin-top:10px;
+}
+input{width:100%;margin:12px 0}
+#log{
+ white-space:pre-wrap;
+ overflow-wrap:anywhere;
+ background:#090910;
+ border-radius:9px;
+ padding:13px;
+ font-size:12px;
+ line-height:1.65;
+ min-height:250px;
+}
+.good{color:#79e6a3}
+.bad{color:#ff7777}
+.small{color:#aaa;font-size:12px;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.75</h2>
+<p>Transformer Block 真实权重架构审计</p>
+
+<div class="card">
+ <b>选择模型文件</b>
+ <input id="file" type="file"
+ accept=".safetensors,application/octet-stream">
+ <div class="small">
+ 文件：diffusion_pytorch_model.safetensors<br>
+ 本工具只读取 Safetensors Header，不会把780MB模型全部载入内存。
+ </div>
+ <button onclick="runAudit()">开始 V6.75 架构审计</button>
+</div>
+
+<div class="card">
+ <b>审计日志</b>
+ <div id="log">等待选择模型文件……</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+function log(s){
+ $("log").textContent+=s+"\n";
+}
+function section(s){
+ log("\n========== "+s+" ==========");
+}
+
+function shapeText(shape){
+ return "["+shape.join(",")+"]";
+}
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ if(first.byteLength!==8)throw Error("文件不足8字节");
+
+ const dv=new DataView(first);
+ let headerLength;
+
+ if(typeof dv.getBigUint64==="function"){
+  headerLength=Number(dv.getBigUint64(0,true));
+ }else{
+  const low=dv.getUint32(0,true);
+  const high=dv.getUint32(4,true);
+  headerLength=high*4294967296+low;
+ }
+
+ if(!Number.isSafeInteger(headerLength)||
+    headerLength<=0||
+    headerLength>100*1024*1024){
+  throw Error("Header长度异常："+headerLength);
+ }
+
+ const headerBuffer=await file.slice(8,8+headerLength).arrayBuffer();
+
+ if(headerBuffer.byteLength!==headerLength){
+  throw Error("Header读取不完整");
+ }
+
+ const text=new TextDecoder().decode(headerBuffer);
+ return JSON.parse(text);
+}
+
+function auditBlock(header,prefix){
+ const result=[];
+
+ for(const [name,value] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+  if(name.startsWith(prefix)){
+   result.push({
+    name,
+    shape:value.shape||[],
+    dtype:value.dtype||"UNKNOWN",
+    start:value.data_offsets?.[0],
+    end:value.data_offsets?.[1]
+   });
+  }
+ }
+
+ return result.sort((a,b)=>a.name.localeCompare(b.name));
+}
+
+function groupClass(name){
+ if(name.includes(".attn1."))return "SELF_ATTENTION";
+ if(name.includes(".attn2."))return "CROSS_ATTENTION";
+ if(name.includes(".norm1."))return "NORM1";
+ if(name.includes(".norm2."))return "NORM2";
+ if(name.includes(".norm3."))return "NORM3";
+ if(name.includes(".ff."))return "FFN";
+ if(name.includes(".proj_in."))return "PROJ_IN";
+ if(name.includes(".proj_out."))return "PROJ_OUT";
+ return "OTHER";
+}
+
+function printTensors(title,items){
+ section(title);
+ if(!items.length){
+  log("没有找到对应Tensor");
+  return;
+ }
+ for(const x of items){
+  log(x.name);
+  log("  Shape："+shapeText(x.shape));
+  log("  dtype："+x.dtype);
+ }
+ log("Tensor数量："+items.length);
+}
+
+async function runAudit(){
+ $("log").textContent="";
+ const file=$("file").files[0];
+
+ if(!file){
+  log("错误：请先选择模型文件");
+  return;
+ }
+
+ try{
+  section("DreamLite V6.75");
+  log("文件："+file.name);
+  log("文件大小："+file.size+" bytes");
+
+  log("开始读取Safetensors Header……");
+  const header=await readHeader(file);
+
+  const allNames=Object.keys(header).filter(
+   x=>x!=="__metadata__"
+  );
+
+  log("Header解析成功");
+  log("Tensor总数："+allNames.length);
+
+  section("目标Transformer结构");
+
+  const base="down_blocks.1.attentions.0.";
+  const outer=auditBlock(header,base);
+
+  log("目标："+base);
+  log("目标Tensor数量："+outer.length);
+
+  const transformerNames=outer.filter(
+   x=>x.name.includes(".transformer_blocks.")
+  );
+
+  const blockIds=[...new Set(
+   transformerNames.map(x=>{
+    const m=x.name.match(/transformer_blocks\.(\d+)\./);
+    return m?Number(m[1]):-1;
+   })
+  )].filter(x=>x>=0).sort((a,b)=>a-b);
+
+  log("发现Transformer Block："+blockIds.join(", "));
+
+  printTensors("外层Attention权重",
+   outer.filter(x=>
+    !x.name.includes(".transformer_blocks.")
+   )
+  );
+
+  for(const id of blockIds){
+   const prefix=base+"transformer_blocks."+id+".";
+   const items=auditBlock(header,prefix);
+
+   section("Transformer Block "+id);
+   log("Tensor数量："+items.length);
+
+   const groups={};
+
+   for(const item of items){
+    const type=groupClass(item.name);
+    if(!groups[type])groups[type]=[];
+    groups[type].push(item);
+   }
+
+   for(const [type,list] of Object.entries(groups)){
+    log("\n["+type+"]");
+    for(const x of list){
+     log(x.name);
+     log("  "+shapeText(x.shape)+" "+x.dtype);
+    }
+    log("数量："+list.length);
+   }
+
+   const hasSelf=items.some(
+    x=>x.name.includes(".attn1.")
+   );
+   const hasCross=items.some(
+    x=>x.name.includes(".attn2.")
+   );
+
+   log("\nBlock "+id+"结构判断：");
+   log("Self-Attention权重："+(hasSelf?"存在":"未发现"));
+   log("Cross-Attention权重："+(hasCross?"存在":"未发现"));
+
+   const normCount=[1,2,3].map(n=>({
+    n,
+    found:items.some(x=>
+     x.name.includes(".norm"+n+".")
+    )
+   }));
+
+   for(const n of normCount){
+    log("Norm"+n.n+"："+(n.found?"存在":"未发现"));
+   }
+
+   const ff0=items.find(x=>
+    x.name.endsWith(".ff.net.0.proj.weight")
+   );
+   const ff2=items.find(x=>
+    x.name.endsWith(".ff.net.2.weight")
+   );
+
+   if(ff0)log("FFN第一层："+shapeText(ff0.shape));
+   if(ff2)log("FFN第二层："+shapeText(ff2.shape));
+  }
+
+  section("全部Attention模块数量");
+
+  const attentionPrefixes=new Set();
+
+  for(const name of allNames){
+   const m=name.match(
+    /^(.*?\.attentions\.\d+)\./
+   );
+   if(m)attentionPrefixes.add(m[1]);
+  }
+
+  for(const p of [...attentionPrefixes].sort()){
+   log(p);
+  }
+
+  log("Attention模块总数："+attentionPrefixes.size);
+
+  section("架构核查结论");
+
+  const firstBlock=blockIds.length?
+   auditBlock(header,
+    base+"transformer_blocks."+blockIds[0]+"."
+   ):[];
+
+  const hasAttn1=firstBlock.some(
+   x=>x.name.includes(".attn1.")
+  );
+  const hasAttn2=firstBlock.some(
+   x=>x.name.includes(".attn2.")
+  );
+  const hasNorm3=firstBlock.some(
+   x=>x.name.includes(".norm3.")
+  );
+
+  log("Self-Attention："+(hasAttn1?"发现权重":"未发现权重"));
+  log("Cross-Attention："+(hasAttn2?"发现权重":"未发现权重"));
+  log("Norm3："+(hasNorm3?"发现权重":"未发现权重"));
+
+  log("\nV6.75审计完成");
+  log("注意：本版本只读取权重名称、形状和数据类型。");
+  log("尚未执行完整Transformer Block计算。");
+
+ }catch(e){
+  log("\nV6.75错误：");
+  log(e.stack||e.message||String(e));
+ }
+}
+</script>
+</body>
+</html>
