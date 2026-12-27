@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>DreamLite V6.105</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#ff83bd}
+.card{
+ background:#1c1a29;border:1px solid #38334b;
+ border-radius:12px;padding:14px;margin:12px 0
+}
+button{
+ width:100%;padding:14px;margin-top:12px;
+ border:0;border-radius:9px;
+ background:#a78bfa;color:#100f18;
+ font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.4}
+input{
+ width:100%;padding:12px;background:#100f18;
+ color:white;border:1px solid #51486c;border-radius:8px
+}
+#log{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ word-break:break-word;background:#090910;
+ border-radius:8px;padding:12px;
+ font-size:12px;line-height:1.6;min-height:200px
+}
+.pass{color:#75e6a5}
+.fail{color:#ff7777}
+.warn{color:#ffcf70}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.105</h2>
+<div class="small">
+完整512通道卷积 / 真实BF16权重 / CPU-GPU逐元素对照
+</div>
+
+<div class="card">
+ <b>GPU状态</b>
+ <div id="status">等待初始化</div>
+ <button id="init">初始化 WebGPU</button>
+</div>
+
+<div class="card">
+ <b>模型文件</b>
+ <div class="small">
+ 选择 diffusion_pytorch_model.safetensors
+  <br>
+ 目标：
+  down_blocks.1.downsamplers.0.conv
+  <br>
+  Weight：[512,512,3,3]
+  <br>
+  Bias：[512]
+  <br>
+  Input：[1,512,4,4]
+  <br>
+  Output：[1,512,2,2]
+ </div>
+ <input id="file" type="file" accept=".safetensors">
+ <button id="run" disabled>运行完整512通道卷积</button>
+</div>
+
+<div class="card">
+ <b>测试结果</b>
+ <div id="summary">尚未测试</div>
+</div>
+
+<div class="card">
+ <b>完整诊断日志</b>
+ <div id="log">DreamLite V6.105 加载完成。</div>
+ <button id="copy">复制诊断日志</button>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const logs=[];
+
+let device=null;
+let running=false;
+
+const IC=512;
+const OC=512;
+const H=4;
+const W=4;
+const K=3;
+const OH=2;
+const OW=2;
+
+const INPUT_COUNT=IC*H*W;
+const WEIGHT_COUNT=OC*IC*K*K;
+const OUTPUT_COUNT=OC*OH*OW;
+
+function log(s,type=""){
+ s=String(s);
+ logs.push(s);
+ const e=document.createElement("div");
+ e.textContent=s;
+ if(type)e.className=type;
+ $("log").appendChild(e);
+ $("log").scrollTop=$("log").scrollHeight;
+}
+
+function format(x){
+ return Number(x).toPrecision(10);
+}
+
+function check(x,message){
+ if(!x)throw new Error(message);
+}
+
+function makeBuffer(size,usage,label){
+ check(size>0,label+"长度无效");
+ check(size%4===0,label+"长度不是4字节对齐");
+ log(label+"："+size+" bytes");
+ return device.createBuffer({
+  label,
+  size,
+  usage
+ });
+}
+
+async function initialize(){
+ check(!!navigator.gpu,"当前环境不支持WebGPU");
+
+ const adapter=await navigator.gpu.requestAdapter({
+  powerPreference:"high-performance"
+ });
+
+ check(!!adapter,"GPU Adapter获取失败");
+
+ device=await adapter.requestDevice();
+
+ device.lost.then(info=>{
+  log("GPU DEVICE LOST："+info.reason+" "+info.message,"fail");
+ });
+
+ device.addEventListener("uncapturederror",e=>{
+  log("GPU未捕获错误："+e.error.message,"fail");
+ });
+
+ $("status").innerHTML=
+  '<span class="pass">WebGPU初始化成功</span>';
+
+ $("run").disabled=false;
+
+ log("WebGPU初始化成功","pass");
+ log("最大Buffer："+device.limits.maxBufferSize);
+ log("最大Storage Buffer："+device.limits.maxStorageBufferBindingSize);
+ log("最大Workgroup："+device.limits.maxComputeWorkgroupSizeX);
+}
+
+function parseSafeTensors(buffer){
+ check(buffer.byteLength>=8,"文件太小");
+
+ const view=new DataView(buffer);
+ const headerLength=Number(view.getBigUint64(0,true));
+
+ check(Number.isSafeInteger(headerLength),"Header长度无效");
+ check(headerLength>0,"Header为空");
+ check(headerLength<=buffer.byteLength-8,"Header越界");
+
+ const text=new TextDecoder().decode(
+  new Uint8Array(buffer,8,headerLength)
+ );
+
+ return {
+  header:JSON.parse(text),
+  dataStart:8+headerLength,
+  headerLength
+ };
+}
+
+function tensor(header,name,dtype){
+ const t=header[name];
+
+ check(!!t,"找不到Tensor："+name);
+ check(t.dtype===dtype,
+  name+" dtype错误："+t.dtype);
+
+ check(Array.isArray(t.shape),"Tensor Shape无效");
+ check(Array.isArray(t.data_offsets),"Tensor offsets无效");
+
+ return t;
+}
+
+function readBF16(buffer,t,dataStart,name,expectedShape){
+ check(
+  JSON.stringify(t.shape)===JSON.stringify(expectedShape),
+  name+" Shape错误："+JSON.stringify(t.shape)
+ );
+
+ const start=dataStart+t.data_offsets[0];
+ const end=dataStart+t.data_offsets[1];
+
+ check(start>=dataStart,"Tensor起始位置越界");
+ check(end<=buffer.byteLength,"Tensor结束位置越界");
+ check(end>=start,"Tensor offsets错误");
+
+ const count=expectedShape.reduce((a,b)=>a*b,1);
+
+ check(end-start===count*2,
+  name+" BF16字节长度不正确");
+
+ const src=new DataView(buffer,start,end-start);
+ const out=new Float32Array(count);
+
+ for(let i=0;i<count;i++){
+  const bits=src.getUint16(i*2,true)<<16;
+  const temp=new ArrayBuffer(4);
+  const dv=new DataView(temp);
+  dv.setUint32(0,bits,false);
+  out[i]=dv.getFloat32(0,false);
+ }
+
+ log(name+" BF16读取成功，"+count+" values","pass");
+
+ return out;
+}
+
+function createInput(){
+ const input=new Float32Array(INPUT_COUNT);
+
+ for(let i=0;i<input.length;i++){
+  input[i]=Math.sin(i*0.017)*0.1;
+ }
+
+ return input;
+}
+
+/*
+ CPU参考卷积
+
+ NCHW布局
+ Weight [OC,IC,3,3]
+ Stride=2
+ Padding=1
+
+ 这些Stride和Padding仍是测试假设，
+ 尚未通过模型源码最终确认。
+*/
+function cpuConvolution(input,weights,bias){
+ const output=new Float32Array(OUTPUT_COUNT);
+
+ const start=performance.now();
+
+ for(let oc=0;oc<OC;oc++){
+  for(let oy=0;oy<OH;oy++){
+   for(let ox=0;ox<OW;ox++){
+
+    let sum=bias[oc];
+
+    for(let ic=0;ic<IC;ic++){
+     for(let ky=0;ky<K;ky++){
+      for(let kx=0;kx<K;kx++){
+
+       const iy=oy*2+ky-1;
+       const ix=ox*2+kx-1;
+
+       if(iy<0||iy>=H||ix<0||ix>=W){
+        continue;
+       }
+
+       const ii=ic*H*W+iy*W+ix;
+       const wi=oc*IC*K*K+ic*K*K+ky*K+kx;
+
+       sum+=input[ii]*weights[wi];
+      }
+     }
+    }
+
+    const oi=oc*OH*OW+oy*OW+ox;
+    output[oi]=sum;
+   }
+  }
+ }
+
+ return {
+  output,
+  time:performance.now()-start
+ };
+}
+
+async function readGPU(buffer,size,label){
+ const staging=makeBuffer(
+  size,
+  GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ,
+  label+" readback"
+ );
+
+ const encoder=device.createCommandEncoder();
+
+ encoder.copyBufferToBuffer(
+  buffer,0,staging,0,size
+ );
+
+ device.queue.submit([encoder.finish()]);
+
+ await device.queue.onSubmittedWorkDone();
+
+ await staging.mapAsync(GPUMapMode.READ,0,size);
+
+ const copy=staging.getMappedRange(0,size).slice(0);
+
+ staging.unmap();
+ staging.destroy();
+
+ return new Float32Array(copy);
+}
+
+async function gpuConvolution(input,weights,bias){
+ const inputBuffer=makeBuffer(
+  input.byteLength,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+  "GPU Input"
+ );
+
+ const weightBuffer=makeBuffer(
+  weights.byteLength,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+  "GPU Weight"
+ );
+
+ const biasBuffer=makeBuffer(
+  bias.byteLength,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+  "GPU Bias"
+ );
+
+ const outputBuffer=makeBuffer(
+  OUTPUT_COUNT*4,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,
+  "GPU Output"
+ );
+
+ device.queue.writeBuffer(inputBuffer,0,input);
+ device.queue.writeBuffer(weightBuffer,0,weights);
+ device.queue.writeBuffer(biasBuffer,0,bias);
+
+ log("真实权重上传GPU成功","pass");
+
+ const layout=device.createBindGroupLayout({
+  entries:[
+   {
+    binding:0,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"read-only-storage"}
+   },
+   {
+    binding:1,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"read-only-storage"}
+   },
+   {
+    binding:2,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"read-only-storage"}
+   },
+   {
+    binding:3,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"storage"}
+   }
+  ]
+ });
+
+ const shader=`
+
+ @group(0) @binding(0)
+ var<storage,read> inputData:array<f32>;
+
+ @group(0) @binding(1)
+ var<storage,read> weightData:array<f32>;
+
+ @group(0) @binding(2)
+ var<storage,read> biasData:array<f32>;
+
+ @group(0) @binding(3)
+ var<storage,read_write> outputData:array<f32>;
+
+ @compute @workgroup_size(64)
+ fn main(@builtin(global_invocation_id) id:vec3<u32>){
+
+  let index=id.x;
+
+  if(index>=2048u){
+   return;
+  }
+
+  let ox=index%2u;
+  let oy=(index/2u)%2u;
+  let oc=index/4u;
+
+  var sum=biasData[oc];
+
+  for(var ic=0u;ic<512u;ic=ic+1u){
+
+   for(var ky=0u;ky<3u;ky=ky+1u){
+
+    for(var kx=0u;kx<3u;kx=kx+1u){
+
+     let iy=i32(oy*2u+ky)-1;
+     let ix=i32(ox*2u+kx)-1;
+
+     if(iy>=0 && iy<4 && ix>=0 && ix<4){
+
+      let inputIndex=
+       ic*16u+
+       u32(iy)*4u+
+       u32(ix);
+
+      let weightIndex=
+       oc*4608u+
+       ic*9u+
+       ky*3u+
+       kx;
+
+      sum=sum+
+       inputData[inputIndex]*
+       weightData[weightIndex];
+     }
+    }
+   }
+  }
+
+  outputData[index]=sum;
+ }
+ `;
+
+ const module=device.createShaderModule({
+  label:"V6.105 Full Convolution",
+  code:shader
+ });
+
+ const info=await module.getCompilationInfo();
+
+ for(const m of info.messages){
+  log(
+   "WGSL "+m.type+
+   " line "+m.lineNum+
+   ": "+m.message,
+   m.type==="error"?"fail":"warn"
+  );
+ }
+
+ check(
+  !info.messages.some(m=>m.type==="error"),
+  "WGSL Shader编译失败"
+ );
+
+ const pipeline=await device.createComputePipelineAsync({
+  label:"V6.105 Full Conv Pipeline",
+  layout:device.createPipelineLayout({
+   bindGroupLayouts:[layout]
+  }),
+  compute:{
+   module,
+   entryPoint:"main"
+  }
+ });
+
+ const bind=device.createBindGroup({
+  layout,
+  entries:[
+   {binding:0,resource:{buffer:inputBuffer}},
+   {binding:1,resource:{buffer:weightBuffer}},
+   {binding:2,resource:{buffer:biasBuffer}},
+   {binding:3,resource:{buffer:outputBuffer}}
+  ]
+ });
+
+ const start=performance.now();
+
+ const encoder=device.createCommandEncoder();
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bind);
+
+ // 2048个输出，每组64个线程，共32组。
+ pass.dispatchWorkgroups(32);
+
+ pass.end();
+
+ device.queue.submit([encoder.finish()]);
+
+ log("GPU Dispatch：32 Workgroups");
+ log("每组线程：64");
+ log("GPU输出元素：2048");
+ log("GPU命令已提交","pass");
+
+ await device.queue.onSubmittedWorkDone();
+
+ const gpu=await readGPU(
+  outputBuffer,OUTPUT_COUNT*4,"GPU"
+ );
+
+ const time=performance.now()-start;
+
+ inputBuffer.destroy();
+ weightBuffer.destroy();
+ biasBuffer.destroy();
+ outputBuffer.destroy();
+
+ return {output:gpu,time};
+}
+
+async function run(){
+ check(!!device,"请先初始化WebGPU");
+
+ const file=$("file").files[0];
+ check(!!file,"请先选择模型文件");
+
+ $("summary").textContent="正在测试……";
+
+ log("");
+ log("========== DREAMLITE V6.105 ==========");
+ log("文件："+file.name);
+ log("文件大小："+file.size+" bytes");
+
+ const buffer=await file.arrayBuffer();
+
+ log("文件读取成功","pass");
+
+ const parsed=parseSafeTensors(buffer);
+ const header=parsed.header;
+
+ log("Safetensors Header解析成功","pass");
+ log("Header长度："+parsed.headerLength);
+ log("数据区起点："+parsed.dataStart);
+ log("Tensor数量："+Object.keys(header).length);
+
+ const prefix="down_blocks.1.downsamplers.0.conv.";
+
+ const wt=tensor(
+  header,prefix+"weight","BF16"
+ );
+
+ const bt=tensor(
+  header,prefix+"bias","BF16"
+ );
+
+ const weights=readBF16(
+  buffer,wt,parsed.dataStart,
+  prefix+"weight",[512,512,3,3]
+ );
+
+ const bias=readBF16(
+  buffer,bt,parsed.dataStart,
+  prefix+"bias",[512]
+ );
+
+ const input=createInput();
+
+ log("输入Shape：[1,512,4,4]");
+ log("Weight Shape：[512,512,3,3]");
+ log("Bias Shape：[512]");
+ log("目标输出Shape：[1,512,2,2]");
+
+ log("卷积Stride：2（测试假设）");
+ log("卷积Padding：1（测试假设）");
+
+ log("");
+ log("========== CPU完整卷积 ==========");
+
+ const cpu=cpuConvolution(input,weights,bias);
+
+ log("CPU耗时："+cpu.time.toFixed(2)+" ms");
+ log("CPU输出数量："+cpu.output.length);
+ log("CPU前16值："+Array.from(cpu.output.slice(0,16)).map(format).join(", "));
+
+ log("");
+ log("========== GPU完整卷积 ==========");
+
+ const gpu=await gpuConvolution(input,weights,bias);
+
+ log("GPU耗时："+gpu.time.toFixed(2)+" ms");
+ log("GPU输出数量："+gpu.output.length);
+ log("GPU前16值："+Array.from(gpu.output.slice(0,16)).map(format).join(", "));
+
+ log("");
+ log("========== CPU / GPU 对照 ==========");
+
+ let maxError=0;
+ let sumSquare=0;
+ let nonFinite=0;
+ let zeroCount=0;
+ let mismatch=0;
+ let maxIndex=0;
+
+ for(let i=0;i<OUTPUT_COUNT;i++){
+  const a=cpu.output[i];
+  const b=gpu.output[i];
+
+  if(!Number.isFinite(b)){
+   nonFinite++;
+  }
+
+  if(b===0){
+   zeroCount++;
+  }
+
+  const err=Math.abs(a-b);
+
+  if(err>maxError){
+   maxError=err;
+   maxIndex=i;
+  }
+
+  sumSquare+=err*err;
+
+  const tolerance=0.0001+Math.abs(a)*0.0001;
+
+  if(err>tolerance){
+   mismatch++;
+  }
+ }
+
+ const rmse=Math.sqrt(sumSquare/OUTPUT_COUNT);
+
+ log("总输出元素："+OUTPUT_COUNT);
+ log("最大绝对误差："+format(maxError));
+ log("RMSE："+format(rmse));
+ log("最大误差位置："+maxIndex);
+ log("CPU最大误差位置值："+format(cpu.output[maxIndex]));
+ log("GPU最大误差位置值："+format(gpu.output[maxIndex]));
+ log("GPU非有限值："+nonFinite);
+ log("GPU精确零值数量："+zeroCount);
+ log("超过误差阈值数量："+mismatch);
+
+ const pass=
+  mismatch===0 &&
+  nonFinite===0 &&
+  gpu.output.length===OUTPUT_COUNT;
+
+ if(pass){
+  log("========== V6.105 FULL CONV PASS ==========","pass");
+  $("summary").innerHTML=
+   '<span class="pass">完整512通道卷积 PASS</span><br>'+
+   '输出：2048 / 2048<br>'+
+   '最大误差：'+format(maxError)+'<br>'+
+   'RMSE：'+format(rmse)+'<br>'+
+   'GPU耗时：'+gpu.time.toFixed(2)+' ms';
+ }else{
+  log("========== V6.105 FULL CONV FAIL ==========","fail");
+  $("summary").innerHTML=
+   '<span class="fail">卷积测试 FAIL</span><br>'+
+   '误差超标：'+mismatch+'<br>'+
+   '非有限值：'+nonFinite+'<br>'+
+   'GPU零值：'+zeroCount;
+ }
+
+ log("");
+ log("注意：本次使用合成输入，不是完整UNet推理。");
+ log("Stride=2、Padding=1仍需源码确认。");
+ log("尚未执行完整文生图。");
+
+ weights.fill(0);
+ bias.fill(0);
+ input.fill(0);
+ cpu.output.fill(0);
+ gpu.output.fill(0);
+
+ log("CPU测试数据已释放");
+}
+
+async function safeRun(){
+ if(running)return;
+ running=true;
+ $("run").disabled=true;
+
+ try{
+  await run();
+ }catch(e){
+  log("ERROR："+(e.stack||e.message||e),"fail");
+  $("summary").innerHTML=
+   '<span class="fail">运行失败，请查看日志</span>';
+ }finally{
+  running=false;
+  $("run").disabled=!device;
+ }
+}
+
+$("init").onclick=async()=>{
+ $("init").disabled=true;
+ try{
+  await initialize();
+ }catch(e){
+  log("GPU初始化失败："+(e.stack||e.message),"fail");
+ }finally{
+  $("init").disabled=!!device;
+ }
+};
+
+$("run").onclick=safeRun;
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(logs.join("\n"));
+  log("日志复制成功","pass");
+ }catch(e){
+  const area=document.createElement("textarea");
+  area.value=logs.join("\n");
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand("copy");
+  area.remove();
+  log("已尝试复制日志");
+ }
+};
+</script>
+
+</body>
+</html>
