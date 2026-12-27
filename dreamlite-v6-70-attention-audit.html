@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.70 Attention审计</title>
+<style>
+body{background:#100f18;color:#eee;font-family:Arial;padding:18px}
+h2{color:#ff83bd}
+button,input{width:100%;padding:14px;margin:10px 0;border-radius:9px}
+button{background:#a78bfa;color:#100f18;font-weight:bold;border:0}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#201d2c;padding:14px;font-size:12px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.70</h2>
+<p>Down Blocks 1 · Attention 0 权重结构审计</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始真实权重审计</button>
+<pre id="log">等待选择 diffusion_pytorch_model.safetensors</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const out=$("log");
+
+function write(s){
+ out.textContent+=s+"\n";
+}
+
+$("run").onclick=async()=>{
+ out.textContent="";
+ try{
+  const f=$("file").files[0];
+  if(!f)throw Error("请先选择模型文件");
+
+  write("========== DreamLite V6.70 ==========");
+  write("文件："+f.name);
+  write("文件大小："+f.size+" bytes");
+
+  const ab=await f.arrayBuffer();
+  const dv=new DataView(ab);
+  const headerLength=Number(dv.getBigUint64(0,true));
+
+  if(!headerLength||headerLength>ab.byteLength-8){
+   throw Error("Safetensors Header长度错误");
+  }
+
+  const header=JSON.parse(
+   new TextDecoder().decode(
+    new Uint8Array(ab,8,headerLength)
+   )
+  );
+
+  const all=Object.keys(header).filter(k=>k!=="__metadata__");
+  const prefix="down_blocks.1.attentions.0.";
+  const items=all.filter(k=>k.startsWith(prefix));
+
+  write("Header解析成功");
+  write("模型Tensor总数："+all.length);
+  write("目标前缀："+prefix);
+  write("目标Tensor数量："+items.length);
+
+  if(items.length===0){
+   write("\n未找到目标前缀。");
+   write("\n========== down_blocks.1 全部相关名称 ==========");
+
+   all.filter(k=>k.startsWith("down_blocks.1."))
+      .forEach(k=>write(k));
+
+   return;
+  }
+
+  let totalBytes=0;
+  const groups={};
+
+  write("\n========== Attention 0 Tensor清单 ==========");
+
+  for(const key of items){
+   const t=header[key];
+   const bytes=t.data_offsets[1]-t.data_offsets[0];
+   totalBytes+=bytes;
+
+   const shape=JSON.stringify(t.shape);
+   const dtype=t.dtype;
+
+   const group=key.slice(prefix.length).split(".")[0];
+   groups[group]=(groups[group]||0)+1;
+
+   write("\n"+key);
+   write("  Shape："+shape);
+   write("  Dtype："+dtype);
+   write("  Bytes："+bytes);
+  }
+
+  write("\n========== 分类统计 ==========");
+
+  Object.keys(groups).sort().forEach(k=>{
+   write(k+"："+groups[k]+" 个Tensor");
+  });
+
+  write("\nTensor总数："+items.length);
+  write("权重总大小："+totalBytes+" bytes");
+  write("权重总大小："+(totalBytes/1024/1024).toFixed(3)+" MiB");
+
+  write("\n========== 审计结束 ==========");
+  write("已读取真实Safetensors Header。");
+  write("本次只审计结构，尚未执行Attention计算。");
+
+ }catch(e){
+  write("\n审计错误："+(e.stack||e));
+ }
+};
+</script>
+</body>
+</html>
