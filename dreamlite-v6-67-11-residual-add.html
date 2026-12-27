@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.11 Residual Add</title>
+<style>
+body{
+ margin:0;padding:18px;background:#101018;color:#eee;
+ font-family:Arial,sans-serif;
+}
+h2{color:#ff83bd}
+button{
+ background:#a78bfa;color:white;border:0;border-radius:9px;
+ padding:13px 20px;font-size:16px;
+}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#191925;padding:14px;border-radius:10px;
+ line-height:1.55;font-size:12px;
+}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.11</h2>
+<p>ResNet 主分支 + Shortcut 残差相加 GPU 测试</p>
+<button id="run">开始测试</button>
+<pre id="log">等待测试……</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const box=$("log");
+
+function log(s){
+ box.textContent+=s+"\n";
+}
+
+function fail(s){
+ throw new Error(s);
+}
+
+function maxError(a,b){
+ let max=0;
+ for(let i=0;i<a.length;i++){
+  const e=Math.abs(a[i]-b[i]);
+  if(!Number.isFinite(e))return Infinity;
+  if(e>max)max=e;
+ }
+ return max;
+}
+
+function cpuAdd(main,shortcut){
+ const out=new Float32Array(main.length);
+ for(let i=0;i<main.length;i++){
+  out[i]=main[i]+shortcut[i];
+ }
+ return out;
+}
+
+async function gpuAdd(main,shortcut){
+ if(!navigator.gpu)fail("当前浏览器不支持WebGPU");
+
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)fail("无法取得GPU Adapter");
+
+ const device=await adapter.requestDevice();
+
+ log("GPU Adapter："+(adapter.name||"Apple GPU"));
+ log("maxBufferSize："+device.limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+device.limits.maxStorageBufferBindingSize);
+
+ const count=main.length;
+ const byteSize=count*4;
+
+ if(byteSize>device.limits.maxStorageBufferBindingSize){
+  fail("测试Buffer超过GPU存储绑定限制");
+ }
+
+ const shader=`
+@group(0) @binding(0)
+var<storage,read> mainData:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> shortcutData:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read_write> outputData:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;
+ if(i>=${count}u){
+  return;
+ }
+ outputData[i]=mainData[i]+shortcutData[i];
+}
+`;
+
+ const module=device.createShaderModule({code:shader});
+ const compilation=await module.getCompilationInfo();
+
+ for(const m of compilation.messages){
+  if(m.type==="error"){
+   fail("Shader编译错误："+m.message);
+  }
+ }
+
+ log("Residual Add Shader编译成功");
+
+ const inputUsage=
+  GPUBufferUsage.STORAGE|
+  GPUBufferUsage.COPY_DST;
+
+ const mainBuffer=device.createBuffer({
+  size:byteSize,
+  usage:inputUsage
+ });
+
+ const shortcutBuffer=device.createBuffer({
+  size:byteSize,
+  usage:inputUsage
+ });
+
+ const outputBuffer=device.createBuffer({
+  size:byteSize,
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_SRC
+ });
+
+ device.queue.writeBuffer(mainBuffer,0,main);
+ device.queue.writeBuffer(shortcutBuffer,0,shortcut);
+
+ const pipeline=device.createComputePipeline({
+  layout:"auto",
+  compute:{
+   module:module,
+   entryPoint:"main"
+  }
+ });
+
+ const bindGroup=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:mainBuffer}},
+   {binding:1,resource:{buffer:shortcutBuffer}},
+   {binding:2,resource:{buffer:outputBuffer}}
+  ]
+ });
+
+ const encoder=device.createCommandEncoder();
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bindGroup);
+ pass.dispatchWorkgroups(Math.ceil(count/64));
+ pass.end();
+
+ const readBuffer=device.createBuffer({
+  size:byteSize,
+  usage:GPUBufferUsage.COPY_DST|
+        GPUBufferUsage.MAP_READ
+ });
+
+ encoder.copyBufferToBuffer(
+  outputBuffer,0,
+  readBuffer,0,
+  byteSize
+ );
+
+ device.queue.submit([encoder.finish()]);
+
+ await readBuffer.mapAsync(GPUMapMode.READ);
+
+ const result=new Float32Array(
+  readBuffer.getMappedRange().slice(0)
+ );
+
+ readBuffer.unmap();
+
+ mainBuffer.destroy();
+ shortcutBuffer.destroy();
+ outputBuffer.destroy();
+ readBuffer.destroy();
+ device.destroy();
+
+ return result;
+}
+
+async function run(){
+ $("run").disabled=true;
+ box.textContent="";
+
+ try{
+  log("========== DreamLite V6.67.11 ==========");
+  log("测试：ResNet Residual Add");
+  log("输入尺寸：[1,512,8,8]");
+
+  const count=512*8*8;
+
+  /*
+   * 两个分支分别使用合成输入。
+   * 本测试验证残差加法算子，不代表完整分支推理。
+   */
+  const main=new Float32Array(count);
+  const shortcut=new Float32Array(count);
+
+  for(let i=0;i<count;i++){
+   main[i]=Math.sin(i*0.013)*0.5;
+   shortcut[i]=Math.cos(i*0.019)*0.3;
+  }
+
+  log("\n========== CPU参考计算 ==========");
+
+  const cpu=cpuAdd(main,shortcut);
+
+  log("CPU Residual Add完成");
+  log("主分支元素："+main.length);
+  log("Shortcut元素："+shortcut.length);
+  log("CPU输出元素："+cpu.length);
+
+  log("\n========== GPU残差相加 ==========");
+
+  const gpu=await gpuAdd(main,shortcut);
+
+  log("GPU Residual Add执行完成");
+
+  const error=maxError(cpu,gpu);
+
+  log("CPU/GPU最大误差："+error);
+
+  if(error>0.00001){
+   fail("残差相加误差超过阈值");
+  }
+
+  log("PASS Residual Add");
+
+  log("\n========== 输出检查 ==========");
+
+  let nanCount=0;
+  let infCount=0;
+
+  for(let i=0;i<gpu.length;i++){
+   if(Number.isNaN(gpu[i]))nanCount++;
+   if(!Number.isFinite(gpu[i])&&!Number.isNaN(gpu[i]))infCount++;
+  }
+
+  log("NaN数量："+nanCount);
+  log("Inf数量："+infCount);
+
+  if(nanCount||infCount){
+   fail("输出存在NaN或Inf");
+  }
+
+  log("\n========== 最终结果 ==========");
+  log("全部通过：GPU Residual Add测试成功");
+  log("主分支与Shortcut分支均为合成输入。");
+  log("本次验证的是残差相加算子。");
+  log("尚未将真实ResNet各层输出接入此计算链。");
+  log("尚未完成完整ResNet、UNet、Scheduler或VAE生图。");
+
+ }catch(e){
+  log("\nERROR："+(e.message||String(e)));
+  console.error(e);
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+</script>
+</body>
+</html>
