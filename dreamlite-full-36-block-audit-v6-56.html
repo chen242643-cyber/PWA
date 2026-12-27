@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.56</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font:14px -apple-system,Arial;line-height:1.6}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.box{background:#211e2d;padding:15px;border-radius:12px;margin:14px 0}
+button,input{width:100%;padding:13px;margin:10px 0;border-radius:9px}
+button{background:#ff83bd;color:#211321;border:0;font-weight:bold}
+input{background:#171521;color:white;border:1px solid #555}
+textarea{width:100%;height:600px;background:#171521;color:#eee;border:1px solid #555;padding:12px;font-size:12px}
+#status{color:#71e0ad;overflow-wrap:anywhere}
+.small{color:#aaa;font-size:12px}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.56 · 全36层真实权重审计</h2>
+
+<div class="box">
+<b>选择模型文件</b>
+<p class="small">只读取 Safetensors Header，不加载完整权重。</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="scan">扫描全部36层</button>
+<p id="status">等待模型文件</p>
+</div>
+
+<div class="box">
+<b>完整审计报告</b>
+<textarea id="report" readonly>等待扫描</textarea>
+<button id="copy">复制完整报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+function out(s){
+ $("report").value+=s+"\n";
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function shape(a){
+ return "["+a.join(",")+"]";
+}
+
+async function readHeader(file){
+ if(file.size<8)throw Error("文件太小");
+
+ const first=await file.slice(0,8).arrayBuffer();
+ const size=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(size)||size<=0||
+    size>file.size-8||size>100*1024*1024){
+  throw Error("Header长度异常");
+ }
+
+ const start=8+size;
+ const buf=await file.slice(8,start).arrayBuffer();
+ const header=JSON.parse(new TextDecoder().decode(buf));
+
+ return {header,size,start};
+}
+
+function findBlock(name){
+ const m=name.match(/^(.*?transformer_blocks)\.(\d+)\.(.+)$/);
+ if(!m)return null;
+
+ return {
+  root:m[1],
+  index:Number(m[2]),
+  suffix:m[3]
+ };
+}
+
+function classify(root){
+ if(root.startsWith("down_blocks."))return "Down";
+ if(root.startsWith("mid_block."))return "Mid";
+ if(root.startsWith("up_blocks."))return "Up";
+ return "Other";
+}
+
+function inspectTensor(t){
+ const s=t.shape||[];
+ return {
+  shape:shape(s),
+  dtype:t.dtype||"unknown",
+  elements:product(s)
+ };
+}
+
+function run(file,data){
+ const header=data.header;
+ const tensors=Object.entries(header).filter(
+  ([n])=>n!=="__metadata__"
+ );
+
+ const groups=new Map();
+
+ for(const [name,t] of tensors){
+  const b=findBlock(name);
+  if(!b)continue;
+
+  const key=b.root+"."+b.index;
+
+  if(!groups.has(key)){
+   groups.set(key,{
+    root:b.root,
+    index:b.index,
+    items:[]
+   });
+  }
+
+  groups.get(key).items.push({
+   name,
+   suffix:b.suffix,
+   ...inspectTensor(t)
+  });
+ }
+
+ const blocks=[...groups.values()].sort((a,b)=>{
+  const x=a.root.localeCompare(b.root);
+  return x||a.index-b.index;
+ });
+
+ $("report").value="";
+
+ out("========== DreamLite V6.56 ==========");
+ out("全部36层真实权重结构审计");
+ out("");
+ out("文件："+file.name);
+ out("文件大小："+file.size);
+ out("Header大小："+data.size);
+ out("数据区起始位置："+data.start);
+ out("Tensor总数："+tensors.length);
+ out("扫描到的Transformer Block："+blocks.length);
+
+ out("");
+ out("========== 一、各网络位置层数 ==========");
+
+ const locations=new Map();
+
+ for(const b of blocks){
+  if(!locations.has(b.root))locations.set(b.root,[]);
+  locations.get(b.root).push(b);
+ }
+
+ for(const [root,list] of locations){
+  out("");
+  out(root);
+  out("类型："+classify(root));
+  out("层数："+list.length);
+  out("编号："+list.map(x=>x.index).join(","));
+ }
+
+ out("");
+ out("========== 二、全部Block结构 ==========");
+
+ let selfCount=0;
+ let crossCount=0;
+ let bothCount=0;
+ let neitherCount=0;
+
+ for(const b of blocks){
+  const names=b.items.map(x=>x.suffix);
+
+  const hasSelf=names.some(x=>x.startsWith("attn1."));
+  const hasCross=names.some(x=>x.startsWith("attn2."));
+  const hasFFN=names.some(x=>x.startsWith("ff."));
+
+  if(hasSelf)selfCount++;
+  if(hasCross)crossCount++;
+  if(hasSelf&&hasCross)bothCount++;
+  if(!hasSelf&&!hasCross)neitherCount++;
+
+  out("");
+  out("---- "+b.root+"."+b.index+" ----");
+  out("分类："+classify(b.root));
+  out("Tensor数量："+b.items.length);
+  out("Self Attention："+(hasSelf?"存在":"未发现"));
+  out("Cross Attention："+(hasCross?"存在":"未发现"));
+  out("FFN："+(hasFFN?"存在":"未发现"));
+
+  for(const t of b.items){
+   out(t.suffix+" | "+t.shape+" | "+t.dtype);
+  }
+ }
+
+ out("");
+ out("========== 三、注意力结构统计 ==========");
+ out("总Block："+blocks.length);
+ out("含Self Attention："+selfCount);
+ out("含Cross Attention："+crossCount);
+ out("同时含Self和Cross："+bothCount);
+ out("两种注意力均未发现："+neitherCount);
+
+ out("");
+ out("========== 四、关键维度统计 ==========");
+
+ const patterns=[
+  "attn1.to_q.weight",
+  "attn1.to_k.weight",
+  "attn1.to_v.weight",
+  "attn1.norm_q.weight",
+  "attn1.norm_k.weight",
+  "attn2.to_q.weight",
+  "attn2.to_k.weight",
+  "attn2.to_v.weight",
+  "attn2.norm_q.weight",
+  "attn2.norm_k.weight",
+  "attn2.to_out.0.weight",
+  "ff.net.0.proj.weight",
+  "ff.net.2.weight",
+  "proj_in.weight",
+  "proj_out.weight"
+ ];
+
+ for(const p of patterns){
+  const matches=tensors.filter(([n])=>n.endsWith(p));
+
+  out("");
+  out(p+"：数量 "+matches.length);
+
+  const counts=new Map();
+
+  for(const [name,t] of matches){
+   const k=shape(t.shape||[]);
+   counts.set(k,(counts.get(k)||0)+1);
+  }
+
+  for(const [s,n] of counts){
+   out("  "+s+" × "+n);
+  }
+ }
+
+ out("");
+ out("========== 五、UNet关键接口 ==========");
+
+ const interfaces=[
+  "conv_in.weight",
+  "conv_out.weight",
+  "time_embedding.linear_1.weight",
+  "time_embedding.linear_2.weight",
+  "add_embedding.linear_1.weight",
+  "add_embedding.linear_2.weight",
+  "conv_norm_out.weight"
+ ];
+
+ for(const p of interfaces){
+  out("");
+  out(p);
+
+  const found=tensors.filter(([n])=>n===p||n.endsWith("."+p));
+
+  if(!found.length){
+   out("未找到");
+   continue;
+  }
+
+  for(const [name,t] of found){
+   out(name+" | "+shape(t.shape||[])+" | "+t.dtype);
+  }
+ }
+
+ out("");
+ out("========== 六、最终检查 ==========");
+
+ const expected=36;
+
+ out("目标Block数："+expected);
+ out("实际扫描Block数："+blocks.length);
+
+ if(blocks.length===expected){
+  out("Block数量检查：PASS");
+ }else{
+  out("Block数量检查：需要核对");
+ }
+
+ out("");
+ out("注意：本次只扫描权重名称和Shape。");
+ out("没有执行GPU计算，也没有证明完整UNet推理成功。");
+ out("未发现attn1不等于模型文件损坏。");
+}
+
+$("scan").addEventListener("click",async()=>{
+ const file=$("file").files[0];
+
+ if(!file){
+  alert("请先选择模型文件");
+  return;
+ }
+
+ $("scan").disabled=true;
+ $("status").textContent="正在扫描全部权重...";
+
+ try{
+  const data=await readHeader(file);
+  run(file,data);
+  $("status").textContent="V6.56扫描完成";
+ }catch(e){
+  $("status").textContent="失败："+e.message;
+  $("report").value+="\n扫描失败："+e.message;
+ }finally{
+  $("scan").disabled=false;
+ }
+});
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText($("report").value);
+  $("status").textContent="报告已复制";
+ }catch(e){
+  $("report").focus();
+  $("report").select();
+  $("status").textContent="请长按报告复制";
+ }
+});
+</script>
+</body>
+</html>
