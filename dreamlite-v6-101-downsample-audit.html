@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.101 Downsampler Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+h2{color:#ff83bd}
+.card{
+ background:#1b1927;
+ border:1px solid #393347;
+ border-radius:12px;
+ padding:14px;margin:12px 0
+}
+button{
+ background:#ff83bd;color:#21101b;
+ border:0;padding:13px;
+ border-radius:9px;font-weight:bold;
+ margin:5px 3px
+}
+button.secondary{background:#a78bfa}
+input{
+ width:100%;margin:12px 0;
+ color:white
+}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090910;padding:12px;
+ border-radius:8px;font-size:12px;
+ line-height:1.6;color:#b8f5cf
+}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+.status{white-space:pre-wrap;line-height:1.7}
+table{
+ width:100%;border-collapse:collapse;
+ font-size:12px;margin-top:10px
+}
+th,td{
+ padding:8px 5px;
+ border-bottom:1px solid #393347;
+ text-align:left;word-break:break-word
+}
+th{color:#ff83bd}
+.good{color:#70e6a0}
+.bad{color:#ff7777}
+.result{overflow-x:auto}
+select{
+ width:100%;padding:12px;
+ background:#292536;color:white;
+ border:1px solid #655879;border-radius:8px
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.101</h2>
+
+<div class="small">
+Downsampler真实权重审计器<br>
+Safetensors Header解析<br>
+检查名称、Shape、Dtype、Bias、Kernel<br>
+不读取完整模型权重
+</div>
+
+<div class="card">
+<h3>① 选择模型文件</h3>
+<input id="file" type="file" accept=".safetensors">
+<div id="fileInfo" class="small">等待选择模型文件</div>
+<button onclick="scan()">开始审计</button>
+</div>
+
+<div class="card">
+<h3>② 选择审计范围</h3>
+<select id="scope">
+<option value="down_blocks.1.downsamplers.0.">
+down_blocks.1.downsamplers.0
+</option>
+<option value="down_blocks.0.downsamplers.0.">
+down_blocks.0.downsamplers.0
+</option>
+<option value="down_blocks.2.downsamplers.0.">
+down_blocks.2.downsamplers.0
+</option>
+<option value="all">
+全部Downsampler
+</option>
+</select>
+</div>
+
+<div class="card">
+<h3>③ 审计状态</h3>
+<div id="status" class="status">等待选择模型文件</div>
+</div>
+
+<div class="card">
+<h3>④ 真实Tensor列表</h3>
+<div id="table" class="result">等待扫描</div>
+</div>
+
+<div class="card">
+<h3>⑤ 架构分析</h3>
+<pre id="analysis">等待扫描</pre>
+</div>
+
+<div class="card">
+<h3>⑥ 完整审计报告</h3>
+<button class="secondary" onclick="copyReport()">复制报告</button>
+<button class="secondary" onclick="downloadReport()">导出TXT</button>
+<pre id="report">等待扫描</pre>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+let file=null;
+let reportText="";
+let scanData=null;
+
+$("file").addEventListener("change",e=>{
+ file=e.target.files[0]||null;
+
+ if(file){
+  $("fileInfo").textContent=
+   file.name+" · "+file.size.toLocaleString()+" bytes";
+  $("status").textContent="文件已选择："+file.name;
+ }
+});
+
+function escapeHTML(s){
+ return String(s).replace(/[&<>"']/g,c=>({
+  "&":"&amp;",
+  "<":"&lt;",
+  ">":"&gt;",
+  '"':"&quot;",
+  "'":"&#39;"
+ }[c]));
+}
+
+function fmtBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1048576)return (n/1024).toFixed(2)+" KB";
+ if(n<1073741824)return (n/1048576).toFixed(2)+" MB";
+ return (n/1073741824).toFixed(3)+" GB";
+}
+
+function shapeText(a){
+ return "["+a.join(",")+"]";
+}
+
+function product(shape){
+ return shape.reduce((a,b)=>a*BigInt(b),1n);
+}
+
+function dtypeBytes(dtype){
+ const map={
+  F64:8,I64:8,U64:8,
+  F32:4,I32:4,U32:4,
+  F16:2,BF16:2,I16:2,U16:2,
+  I8:1,U8:1,BOOL:1
+ };
+ return map[dtype]||0;
+}
+
+async function readHeader(f){
+
+ if(f.size<8)throw Error("文件太小");
+
+ const first=await f.slice(0,8).arrayBuffer();
+ const len=new DataView(first).getBigUint64(0,true);
+
+ if(len<=0n||len>100000000n)
+  throw Error("Header长度无效");
+
+ if(len>BigInt(f.size-8))
+  throw Error("Header超过文件大小");
+
+ const size=Number(len);
+ const buffer=await f.slice(8,8+size).arrayBuffer();
+
+ const text=new TextDecoder("utf-8",{fatal:true}).decode(buffer);
+ const header=JSON.parse(text);
+
+ return {
+  header,
+  headerLength:size,
+  dataStart:8+size
+ };
+}
+
+function getTargets(all,scope){
+
+ if(scope==="all"){
+  return all.filter(t=>
+   /(?:^|\.)downsamplers\.\d+\./.test(t.name)
+  );
+ }
+
+ return all.filter(t=>t.name.startsWith(scope));
+}
+
+function renderTable(list){
+
+ if(!list.length)
+  return '<p class="bad">没有找到匹配的Tensor</p>';
+
+ let html=`
+ <table>
+ <thead>
+ <tr>
+ <th>完整名称</th>
+ <th>Shape</th>
+ <th>Dtype</th>
+ <th>大小</th>
+ </tr>
+ </thead><tbody>`;
+
+ for(const t of list){
+  html+=`
+  <tr>
+   <td>${escapeHTML(t.name)}</td>
+   <td>${escapeHTML(shapeText(t.shape))}</td>
+   <td>${escapeHTML(t.dtype)}</td>
+   <td>${escapeHTML(fmtBytes(t.bytes))}</td>
+  </tr>`;
+ }
+
+ return html+"</tbody></table>";
+}
+
+function analyze(list){
+
+ if(!list.length)
+  return "没有发现目标Tensor，不能推断模块结构。";
+
+ const lines=[];
+
+ lines.push("Tensor数量："+list.length);
+
+ const weights=list.filter(t=>t.name.endsWith(".weight"));
+ const biases=list.filter(t=>t.name.endsWith(".bias"));
+
+ lines.push("Weight数量："+weights.length);
+ lines.push("Bias数量："+biases.length);
+
+ lines.push("");
+ lines.push("========== 卷积权重分析 ==========");
+
+ for(const t of list){
+
+  const n=t.name.toLowerCase();
+
+  if(n.includes("conv")||n.includes("downsample")){
+   lines.push(t.name);
+   lines.push("Shape："+shapeText(t.shape));
+   lines.push("Dtype："+t.dtype);
+  }
+ }
+
+ lines.push("");
+ lines.push("========== 可能的卷积结构 ==========");
+
+ for(const t of weights){
+
+  if(t.name.toLowerCase().includes("conv")){
+   const s=t.shape;
+
+   lines.push(t.name);
+   lines.push("Shape："+shapeText(s));
+
+   if(s.length===4){
+    lines.push("四维卷积权重");
+    lines.push("维度1："+s[0]);
+    lines.push("维度2："+s[1]);
+    lines.push("Kernel维度："+s[2]+" × "+s[3]);
+   }else{
+    lines.push("非四维权重，不按普通2D卷积推断");
+   }
+  }
+ }
+
+ lines.push("");
+ lines.push("========== 重要限制 ==========");
+ lines.push("Stride：不能仅凭权重Shape确定");
+ lines.push("Padding：不能仅凭权重Shape确定");
+ lines.push("Downsample执行方式：需要结合源码确认");
+ lines.push("以上Shape只表示文件中实际记录的权重维度");
+
+ return lines.join("\n");
+}
+
+async function scan(){
+
+ if(!file){
+  $("status").textContent="请先选择模型文件";
+  return;
+ }
+
+ try{
+
+  $("status").textContent="正在读取Safetensors Header……";
+  $("table").innerHTML="正在扫描……";
+  $("analysis").textContent="正在分析……";
+
+  const parsed=await readHeader(file);
+  const header=parsed.header;
+
+  const all=[];
+
+  for(const [name,item] of Object.entries(header)){
+
+   if(name==="__metadata__")continue;
+
+   if(!item||!Array.isArray(item.shape))continue;
+   if(!Array.isArray(item.data_offsets))continue;
+
+   const start=Number(item.data_offsets[0]);
+   const end=Number(item.data_offsets[1]);
+
+   all.push({
+    name,
+    shape:item.shape,
+    dtype:item.dtype||"UNKNOWN",
+    start,
+    end,
+    bytes:end-start
+   });
+  }
+
+  const scope=$("scope").value;
+  const targets=getTargets(all,scope);
+
+  targets.sort((a,b)=>a.name.localeCompare(b.name));
+
+  const lines=[];
+
+  lines.push("========== DreamLite V6.101 ==========");
+  lines.push("文件："+file.name);
+  lines.push("文件大小："+file.size+" bytes");
+  lines.push("Header长度："+parsed.headerLength);
+  lines.push("数据区起点："+parsed.dataStart);
+  lines.push("Safetensors Header：PASS");
+  lines.push("全部Tensor："+all.length);
+  lines.push("");
+
+  lines.push("========== 审计范围 ==========");
+  lines.push(scope==="all"?"全部Downsampler":scope);
+  lines.push("目标Tensor数量："+targets.length);
+  lines.push("");
+
+  const metadata=header.__metadata__||{};
+
+  lines.push("========== Metadata ==========");
+
+  for(const [k,v] of Object.entries(metadata)){
+   lines.push(k+"："+v);
+  }
+
+  lines.push("");
+  lines.push("========== 真实Tensor详情 ==========");
+
+  if(!targets.length){
+   lines.push("没有找到目标Tensor");
+  }
+
+  for(const t of targets){
+
+   lines.push("");
+   lines.push("Tensor："+t.name);
+   lines.push("Shape："+shapeText(t.shape));
+   lines.push("Dtype："+t.dtype);
+   lines.push("大小："+fmtBytes(t.bytes));
+   lines.push("Data Offset："+t.start+" - "+t.end);
+
+   const expected=dtypeBytes(t.dtype);
+
+   if(expected){
+    const calculated=product(t.shape)*BigInt(expected);
+    lines.push("Shape计算字节数："+calculated);
+    lines.push(
+     calculated===BigInt(t.bytes)
+     ?"数据长度检查：PASS"
+     :"数据长度检查：FAIL"
+    );
+   }else{
+    lines.push("数据长度检查：未知Dtype");
+   }
+  }
+
+  const weights=targets.filter(t=>t.name.endsWith(".weight"));
+  const biases=targets.filter(t=>t.name.endsWith(".bias"));
+
+  lines.push("");
+  lines.push("========== 结构统计 ==========");
+  lines.push("Weight数量："+weights.length);
+  lines.push("Bias数量："+biases.length);
+
+  lines.push("");
+  lines.push("========== 完整Downsampler列表 ==========");
+
+  const allDown=getTargets(all,"all");
+
+  for(const t of allDown){
+   lines.push(
+    t.name+" | "+
+    shapeText(t.shape)+" | "+
+    t.dtype+" | "+
+    fmtBytes(t.bytes)
+   );
+  }
+
+  lines.push("");
+  lines.push("========== 审计结论 ==========");
+  lines.push("Header解析：PASS");
+  lines.push("权重数据读取：未执行");
+  lines.push("Stride：待源码确认");
+  lines.push("Padding：待源码确认");
+  lines.push("GPU前向：尚未执行");
+  lines.push("完整UNet：尚未执行");
+  lines.push("文生图：尚未执行");
+
+  reportText=lines.join("\n");
+
+  scanData={
+   file:file.name,
+   all,
+   targets,
+   scope
+  };
+
+  $("status").innerHTML=
+   `<span class="good">Safetensors Header解析成功</span>
+文件：${escapeHTML(file.name)}
+文件大小：${file.size} bytes
+Header长度：${parsed.headerLength}
+全部Tensor：${all.length}
+目标Tensor：${targets.length}
+审计范围：${escapeHTML(scope)}`;
+
+  $("table").innerHTML=renderTable(targets);
+  $("analysis").textContent=analyze(targets);
+  $("report").textContent=reportText;
+
+ }catch(e){
+
+  $("status").innerHTML=
+   '<span class="bad">审计失败：'+escapeHTML(e.message)+'</span>';
+
+  $("report").textContent=e.stack||e.message;
+ }
+}
+
+async function copyReport(){
+
+ if(!reportText){
+  alert("请先完成审计");
+  return;
+ }
+
+ try{
+  await navigator.clipboard.writeText(reportText);
+  alert("报告已复制");
+ }catch(e){
+  const area=document.createElement("textarea");
+  area.value=reportText;
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand("copy");
+  area.remove();
+  alert("已尝试复制报告");
+ }
+}
+
+function downloadReport(){
+
+ if(!reportText){
+  alert("请先完成审计");
+  return;
+ }
+
+ const blob=new Blob(
+  ["\uFEFF"+reportText],
+  {type:"text/plain;charset=utf-8"}
+ );
+
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+
+ a.href=url;
+ a.download="DreamLite-V6.101-Downsampler-Audit.txt";
+ a.click();
+
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+}
+</script>
+
+</body>
+</html>
