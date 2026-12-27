@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.4 GPU Buffer Fix</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:#100f18;color:#eee;font-family:Arial}
+h2{color:#ff83bd}
+button,input{width:100%;padding:13px;margin:8px 0;border-radius:9px;border:1px solid #65516f;background:#211d2c;color:white;font-size:15px}
+button{background:#a45be0;font-weight:bold}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#090910;padding:13px;border-radius:9px;font-size:12px;line-height:1.55;min-height:180px}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.4</h2>
+<p>GPU Buffer 写入权限修复与数据链路测试</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始 GPU 诊断</button>
+<pre id="log">等待开始……</pre>
+<script>
+const $=id=>document.getElementById(id);
+const box=$("log");
+function log(s){
+ box.textContent+=s+"\n";
+ box.scrollTop=box.scrollHeight;
+}
+function makeData(n,seed){
+ let x=seed>>>0;
+ const a=new Float32Array(n);
+ for(let i=0;i<n;i++){
+  x=(Math.imul(x,1664525)+1013904223)>>>0;
+  a[i]=(x/4294967296*2-1)*0.1;
+ }
+ return a;
+}
+function maxError(a,b){
+ if(a.length!==b.length)return Infinity;
+ let m=0;
+ for(let i=0;i<a.length;i++){
+  const e=Math.abs(a[i]-b[i]);
+  if(!Number.isFinite(e))return Infinity;
+  m=Math.max(m,e);
+ }
+ return m;
+}
+function check(name,e){
+ const ok=Number.isFinite(e)&&e<=0.0002;
+ log((ok?"PASS ":"FAIL ")+name+"：误差 "+e.toExponential(8));
+ return ok;
+}
+function stats(name,a){
+ let min=Infinity,max=-Infinity;
+ for(const v of a){min=Math.min(min,v);max=Math.max(max,v);}
+ log(name+" min="+min+" max="+max+" length="+a.length);
+}
+/* 修复重点：所有通过 writeBuffer 写入的 Buffer 都包含 COPY_DST */
+function makeGPUBuffer(device,data,usage){
+ const finalUsage=usage|GPUBufferUsage.COPY_DST;
+ const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+ const b=device.createBuffer({size,usage:finalUsage});
+ device.queue.writeBuffer(b,0,data);
+ return b;
+}
+async function readGPU(device,buffer,n){
+ const size=n*4;
+ const staging=device.createBuffer({
+  size,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+ const encoder=device.createCommandEncoder();
+ encoder.copyBufferToBuffer(buffer,0,staging,0,size);
+ device.queue.submit([encoder.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ await staging.mapAsync(GPUMapMode.READ);
+ const result=new Float32Array(staging.getMappedRange().slice(0));
+ staging.unmap();
+ staging.destroy();
+ return result;
+}
+async function readWeights(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ const len=Number(new DataView(first).getBigUint64(0,true));
+ if(!Number.isSafeInteger(len)||len<=0||len>100000000)
+  throw Error("Safetensors Header 长度异常");
+ const header=JSON.parse(await file.slice(8,8+len).text());
+ const dataStart=8+len;
+ async function tensor(name){
+  const t=header[name];
+  if(!t)throw Error("缺少权重："+name);
+  const count=t.shape.reduce((a,b)=>a*b,1);
+  const start=dataStart+t.data_offsets[0];
+  const end=dataStart+t.data_offsets[1];
+  if(end-start!==count*2)throw Error("权重不是预期的BF16："+name);
+  const buf=await file.slice(start,end).arrayBuffer();
+  const view=new DataView(buf);
+  const out=new Float32Array(count);
+  for(let i=0;i<count;i++){
+   const bits=view.getUint16(i*2,true)<<16;
+   out[i]=new Float32Array(new Uint32Array([bits]).buffer)[0];
+  }
+  return out;
+ }
+ const prefix="down_blocks.1.resnets.0.norm1.";
+ return {
+  gamma:await tensor(prefix+"weight"),
+  beta:await tensor(prefix+"bias")
+ };
+}
+async function run(){
+ box.textContent="";
+ log("========== DreamLite V6.67.4 ==========");
+ if(!navigator.gpu)throw Error("浏览器不支持WebGPU");
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("GPU Adapter获取失败");
+ const device=await adapter.requestDevice();
+ device.addEventListener("uncapturederror",e=>{
+  log("GPU未捕获错误："+e.error.message);
+ });
+ log("GPU："+(adapter.name||"WebGPU"));
+ log("maxBufferSize："+adapter.limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+adapter.limits.maxStorageBufferBindingSize);
+ const file=$("file").files[0];
+ let gamma,beta;
+ if(file){
+  log("读取模型："+file.name);
+  log("文件大小："+file.size);
+  const w=await readWeights(file);
+  gamma=w.gamma;
+  beta=w.beta;
+  log("真实Norm权重读取成功");
+ }else{
+  log("未选择模型，使用合成权重");
+  gamma=makeData(256,202);
+  beta=makeData(256,303);
+ }
+ const input=makeData(16384,101);
+ stats("CPU Input",input);
+ stats("CPU Gamma",gamma);
+ stats("CPU Beta",beta);
+ log("\n========== CPU 写入 GPU ==========");
+ const x=makeGPUBuffer(device,input,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ const g=makeGPUBuffer(device,gamma,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ const b=makeGPUBuffer(device,beta,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ await device.queue.onSubmittedWorkDone();
+ const rx=await readGPU(device,x,input.length);
+ const rg=await readGPU(device,g,gamma.length);
+ const rb=await readGPU(device,b,beta.length);
+ const p1=check("Input Buffer 回读",maxError(input,rx));
+ const p2=check("Gamma Buffer 回读",maxError(gamma,rg));
+ const p3=check("Beta Buffer 回读",maxError(beta,rb));
+ log("\n========== GPU Copy ==========");
+ const cp=device.createBuffer({
+  size:input.length*4,
+  usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST|GPUBufferUsage.STORAGE
+ });
+ const enc=device.createCommandEncoder();
+ enc.copyBufferToBuffer(x,0,cp,0,input.length*4);
+ device.queue.submit([enc.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ const rcp=await readGPU(device,cp,input.length);
+ const p4=check("GPU Copy 回读",maxError(input,rcp));
+ log("\n========== GPU Shader ==========");
+ const output=device.createBuffer({
+  size:input.length*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+ const shader=`
+struct Params{
+ count:u32,
+ gammaCount:u32,
+ betaCount:u32,
+ pad:u32
+};
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> gamma:array<f32>;
+@group(0) @binding(2) var<storage,read> beta:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(4) var<uniform> p:Params;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let i=id.x;
+ if(i>=p.count){return;}
+ y[i]=x[i]+gamma[i%p.gammaCount]+beta[i%p.betaCount];
+}`;
+ const module=device.createShaderModule({code:shader});
+ const compilation=await module.getCompilationInfo();
+ for(const m of compilation.messages){
+  if(m.type==="error")throw Error("Shader编译失败："+m.message);
+ }
+ const pipeline=await device.createComputePipelineAsync({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+ const params=new Uint32Array([input.length,gamma.length,beta.length,0]);
+ const uniform=makeGPUBuffer(device,params,GPUBufferUsage.UNIFORM);
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:x}},
+   {binding:1,resource:{buffer:g}},
+   {binding:2,resource:{buffer:b}},
+   {binding:3,resource:{buffer:output}},
+   {binding:4,resource:{buffer:uniform}}
+  ]
+ });
+ const ce=device.createCommandEncoder();
+ const pass=ce.beginComputePass();
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bind);
+ pass.dispatchWorkgroups(Math.ceil(input.length/64));
+ pass.end();
+ device.queue.submit([ce.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ const expected=new Float32Array(input.length);
+ for(let i=0;i<input.length;i++)
+  expected[i]=input[i]+gamma[i%gamma.length]+beta[i%beta.length];
+ const actual=await readGPU(device,output,input.length);
+ stats("CPU Expected",expected);
+ stats("GPU Output",actual);
+ const p5=check("GPU Shader 计算",maxError(expected,actual));
+ log("\n========== 最终报告 ==========");
+ const all=[p1,p2,p3,p4,p5].every(Boolean);
+ log(all?"全部通过：GPU Buffer 数据链路正常":"仍有失败：请发送完整报告");
+ log("本测试不代表完整ResNet推理，也没有执行生图。");
+ for(const v of [x,g,b,cp,output,uniform])v.destroy();
+ device.destroy();
+}
+$("run").onclick=async()=>{
+ $("run").disabled=true;
+ try{await run();}
+ catch(e){log("\n中断："+(e.stack||e.message||e));}
+ finally{$("run").disabled=false;}
+};
+</script>
+</body>
+</html>
