@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.76 Transformer Block</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;background:#100f18;color:#eee;
+ font-family:Arial,sans-serif;line-height:1.6
+}
+h2{color:#ff83bd;margin:0 0 8px}
+.sub{color:#aaa;font-size:13px;margin-bottom:18px}
+.card{
+ background:#1b1926;border:1px solid #393247;
+ border-radius:12px;padding:15px;margin:12px 0
+}
+button{
+ background:#ff83bd;color:#211522;border:0;
+ border-radius:9px;padding:12px 16px;
+ font-weight:bold;width:100%;font-size:15px
+}
+input{width:100%;margin:10px 0;color:#ddd}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090810;padding:13px;border-radius:9px;
+ font-size:12px;color:#d9d4e8;min-height:160px
+}
+.ok{color:#70e6a1}
+.bad{color:#ff7777}
+.warn{color:#ffd479}
+.flow{
+ padding:10px;background:#242031;border-radius:8px;
+ margin:6px 0;text-align:center;font-size:13px
+}
+.small{font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.76</h2>
+<div class="sub">真实 Transformer Block 架构审计 · Safetensors Header · iPhone WebGPU</div>
+
+<div class="card">
+ <b>模型文件</b>
+ <input id="modelFile" type="file" accept=".safetensors">
+ <button onclick="runAudit()">读取并审计真实模型</button>
+ <p class="small">
+  本版本只读取 Safetensors 文件头，不会一次性把 780MB 模型加载进内存。
+ </p>
+</div>
+
+<div class="card">
+ <b>目标计算结构</b>
+ <div class="flow">Hidden States [1,16,512]</div>
+ <div class="flow">Norm1 · LayerNorm</div>
+ <div class="flow">跳过 Self-Attention</div>
+ <div class="flow">Norm2 · LayerNorm</div>
+ <div class="flow">Cross-Attention · GQA</div>
+ <div class="flow">Residual Add</div>
+ <div class="flow">Norm3 · LayerNorm</div>
+ <div class="flow">FFN · GEGLU 候选路径</div>
+ <div class="flow">Residual Add</div>
+ <div class="flow">Output [1,16,512]</div>
+</div>
+
+<div class="card">
+ <b>审计日志</b>
+ <pre id="log">等待选择模型文件...</pre>
+</div>
+
+<div class="card">
+ <b>WebGPU 信息</b>
+ <pre id="gpu">等待检测...</pre>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let logs=[];
+
+function log(s){
+ logs.push(s);
+ $("log").textContent=logs.join("\n");
+}
+
+function pass(s){log("✓ PASS  "+s)}
+function fail(s){log("✗ FAIL  "+s)}
+function info(s){log("  INFO  "+s)}
+function warn(s){log("! WARN  "+s)}
+
+function sameShape(a,b){
+ return Array.isArray(a)&&
+ a.length===b.length&&
+ a.every((v,i)=>v===b[i]);
+}
+
+async function gpuCheck(){
+ const out=$("gpu");
+
+ if(!navigator.gpu){
+  out.textContent="WebGPU不可用";
+  return null;
+ }
+
+ try{
+  const adapter=await navigator.gpu.requestAdapter();
+
+  if(!adapter){
+   out.textContent="无法获取GPU Adapter";
+   return null;
+  }
+
+  const device=await adapter.requestDevice();
+  const limits=device.limits;
+
+  out.textContent=
+   "GPU：Apple / WebGPU Adapter\n"+
+   "maxBufferSize："+limits.maxBufferSize+"\n"+
+   "maxStorageBufferBindingSize："+
+   limits.maxStorageBufferBindingSize+"\n"+
+   "maxComputeWorkgroupSizeX："+
+   limits.maxComputeWorkgroupSizeX+"\n"+
+   "设备创建：成功";
+
+  return device;
+
+ }catch(e){
+  out.textContent="GPU初始化失败："+e.message;
+  return null;
+ }
+}
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+
+ if(first.byteLength!==8){
+  throw new Error("文件头不足8字节");
+ }
+
+ const view=new DataView(first);
+ const headerLength=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerLength)||
+ headerLength<=0||
+ headerLength>100*1024*1024){
+  throw new Error("Safetensors Header长度异常："+headerLength);
+ }
+
+ if(8+headerLength>file.size){
+  throw new Error("Header长度超过文件大小");
+ }
+
+ const headerBuffer=await file.slice(
+  8,8+headerLength
+ ).arrayBuffer();
+
+ const headerText=new TextDecoder().decode(headerBuffer);
+ return JSON.parse(headerText);
+}
+
+function tensor(header,name){
+ const t=header[name];
+ if(!t)return null;
+ return t;
+}
+
+function checkTensor(header,name,shape){
+ const t=tensor(header,name);
+
+ if(!t){
+  fail("缺少Tensor："+name);
+  return false;
+ }
+
+ if(!sameShape(t.shape,shape)){
+  fail(name+" Shape错误，实际："+JSON.stringify(t.shape)+
+  "，预期："+JSON.stringify(shape));
+  return false;
+ }
+
+ if(t.dtype!=="BF16"&&t.dtype!=="F16"&&t.dtype!=="F32"){
+  fail(name+" dtype异常："+t.dtype);
+  return false;
+ }
+
+ pass(name+" "+JSON.stringify(t.shape)+" "+t.dtype);
+ return true;
+}
+
+function checkPrefix(header,prefix){
+ return Object.keys(header).filter(
+  k=>k.startsWith(prefix)&&k!=="__metadata__"
+ );
+}
+
+function auditBlock(header){
+ const prefix="down_blocks.1.attentions.0.";
+ const names=checkPrefix(header,prefix);
+
+ info("目标模块："+prefix);
+ info("找到Tensor数量："+names.length);
+
+ if(names.length!==40){
+  warn("目标模块Tensor数量不是预期的40，实际："+names.length);
+ }else{
+  pass("目标模块40个Tensor数量符合此前审计结果");
+ }
+
+ const checks=[
+  ["norm1.weight",[512]],
+  ["norm1.bias",[512]],
+  ["norm2.weight",[512]],
+  ["norm2.bias",[512]],
+  ["norm3.weight",[512]],
+  ["norm3.bias",[512]],
+
+  ["attn2.norm_q.weight",[64]],
+  ["attn2.norm_k.weight",[64]],
+
+  ["attn2.to_q.weight",[512,512]],
+  ["attn2.to_k.weight",[64,2304]],
+  ["attn2.to_v.weight",[64,2304]],
+
+  ["attn2.to_out.0.weight",[512,512]],
+  ["attn2.to_out.0.bias",[512]],
+
+  ["ff.net.0.proj.weight",[3072,512]],
+  ["ff.net.0.proj.bias",[3072]],
+
+  ["ff.net.2.weight",[512,1536]],
+  ["ff.net.2.bias",[512]]
+ ];
+
+ let success=0;
+
+ for(const [name,shape] of checks){
+  if(checkTensor(header,prefix+name,shape)){
+   success++;
+  }
+ }
+
+ info("关键Tensor检查："+success+"/"+checks.length);
+
+ const attn1=names.filter(k=>k.includes(".attn1."));
+ const attn2=names.filter(k=>k.includes(".attn2."));
+
+ if(attn1.length===0){
+  pass("没有发现attn1权重");
+  pass("与关闭Self-Attention的结构相符");
+ }else{
+  warn("发现attn1相关权重："+attn1.length);
+ }
+
+ if(attn2.length>0){
+  pass("发现attn2 Cross-Attention权重："+attn2.length);
+ }else{
+  fail("没有发现attn2权重");
+ }
+
+ const blocks=[
+  "transformer_blocks.0.",
+  "transformer_blocks.1."
+ ];
+
+ for(const b of blocks){
+  const count=names.filter(k=>k.includes(b)).length;
+  info(b+" Tensor数量："+count);
+ }
+
+ const hasNorm1=names.some(k=>k.endsWith("norm1.weight"));
+ const hasNorm2=names.some(k=>k.endsWith("norm2.weight"));
+ const hasNorm3=names.some(k=>k.endsWith("norm3.weight"));
+
+ if(hasNorm1&&hasNorm2&&hasNorm3){
+  pass("Norm1 / Norm2 / Norm3均存在");
+ }else{
+  fail("Norm权重不完整");
+ }
+
+ return {
+  total:names.length,
+  success,
+  attn1:attn1.length,
+  attn2:attn2.length
+ };
+}
+
+async function runAudit(){
+ logs=[];
+ $("log").textContent="开始审计...";
+
+ const file=$("modelFile").files[0];
+
+ if(!file){
+  fail("请先选择 diffusion_pytorch_model.safetensors");
+  return;
+ }
+
+ info("文件："+file.name);
+ info("大小："+file.size+" bytes");
+
+ if(file.size!==780074688){
+  warn("文件大小与此前记录的780074688 bytes不同");
+ }
+
+ try{
+  log("\n========== Safetensors Header ==========");
+
+  const header=await readHeader(file);
+
+  const keys=Object.keys(header).filter(
+   k=>k!=="__metadata__"
+  );
+
+  pass("Header解析成功");
+  info("Tensor总数："+keys.length);
+
+  const dtypeCount={};
+
+  for(const k of keys){
+   const d=header[k].dtype||"UNKNOWN";
+   dtypeCount[d]=(dtypeCount[d]||0)+1;
+  }
+
+  info("数据类型统计："+JSON.stringify(dtypeCount));
+
+  log("\n========== Transformer Block ==========");
+
+  const result=auditBlock(header);
+
+  log("\n========== 架构结论 ==========");
+
+  if(result.attn1===0&&result.attn2>0){
+   pass("权重结构符合Remove Self-Attention路径");
+  }else{
+   warn("Self-Attention结构需要进一步核对");
+  }
+
+  if(result.success===17){
+   pass("17项关键权重Shape全部符合");
+  }else{
+   warn("关键权重未全部通过");
+  }
+
+  log("\n========== 计算顺序 ==========");
+  info("Norm1");
+  info("跳过attn1");
+  info("Norm2");
+  info("attn2 Cross-Attention");
+  info("Residual Add");
+  info("Norm3");
+  info("FeedForward");
+  info("Residual Add");
+
+  log("\n========== V6.76 结果 ==========");
+
+  if(result.success===17&&result.attn1===0&&result.attn2>0){
+   pass("Transformer Block权重架构审计通过");
+  }else{
+   fail("架构审计未全部通过，请检查上方日志");
+  }
+
+  warn("本页只做真实权重架构审计，不代表已完成GPU完整Block推理。");
+
+ }catch(e){
+  fail("审计异常："+e.message);
+  console.error(e);
+ }
+}
+
+gpuCheck();
+</script>
+</body>
+</html>
