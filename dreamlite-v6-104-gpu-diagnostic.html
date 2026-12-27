@@ -1,0 +1,974 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>DreamLite V6.104 GPU Diagnostic</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;
+ background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h2{color:#ff83bd;margin:8px 0}
+.card{
+ background:#1c1a29;border:1px solid #38334b;
+ border-radius:12px;padding:14px;margin:12px 0;
+}
+button{
+ width:100%;padding:14px;margin-top:10px;
+ border:0;border-radius:9px;
+ background:#a78bfa;color:#100f18;
+ font-size:16px;font-weight:bold;
+}
+button:disabled{opacity:.4}
+input{
+ width:100%;padding:12px;
+ background:#100f18;color:white;
+ border:1px solid #51486c;border-radius:8px;
+}
+#log{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090910;border-radius:8px;
+ padding:12px;font-size:12px;line-height:1.55;
+ min-height:180px;overflow-wrap:anywhere;
+}
+.pass{color:#75e6a5}
+.fail{color:#ff7777}
+.warn{color:#ffcf70}
+.small{font-size:12px;color:#aaa;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.104</h2>
+<div class="small">WebGPU 底层诊断 / GPU写入 / Uniform / 真实权重卷积</div>
+
+<div class="card">
+ <b>GPU设备</b>
+ <div id="gpuStatus">等待初始化</div>
+ <button id="initBtn">1. 初始化 WebGPU</button>
+</div>
+
+<div class="card">
+ <b>测试一：GPU基础写入</b>
+ <div class="small">
+ 不使用Uniform，不读取模型，不使用任何外部数据。
+ GPU直接向输出缓冲区写入1.25，再复制到CPU读取。
+ </div>
+ <button id="test1" disabled>运行 GPU 写入测试</button>
+</div>
+
+<div class="card">
+ <b>测试二：Uniform参数读取</b>
+ <div class="small">
+ 使用16字节Uniform Buffer，GPU读取参数1.25并写入输出。
+ </div>
+ <button id="test2" disabled>运行 Uniform 测试</button>
+</div>
+
+<div class="card">
+ <b>测试三：真实模型权重卷积</b>
+ <div class="small">
+ 选择 diffusion_pytorch_model.safetensors。
+ 读取真实BF16权重和Bias，转换为Float32后交给GPU。
+ <br><br>
+ 测试目标：
+ down_blocks.1.downsamplers.0.conv.weight
+ <br>
+ 计算一个输出通道、一个空间位置。
+ <br>
+ 注意：Stride=2、Padding=1仅为本次诊断假设，不代表已确认模型源码配置。
+ </div>
+ <input id="modelFile" type="file" accept=".safetensors">
+ <button id="test3" disabled>读取真实权重并测试卷积</button>
+</div>
+
+<div class="card">
+ <b>诊断日志</b>
+ <div id="log">DreamLite V6.104 等待开始...</div>
+ <button id="copyBtn">复制全部诊断日志</button>
+</div>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+let device = null;
+let adapter = null;
+let test1Passed = false;
+let test2Passed = false;
+let busy = false;
+
+const logs = [];
+
+function log(message,type=""){
+ const line = String(message);
+ logs.push(line);
+ const el = document.createElement("div");
+ el.textContent = line;
+ if(type) el.className=type;
+ $("log").appendChild(el);
+ $("log").scrollTop=$("log").scrollHeight;
+}
+
+function clearLog(){
+ logs.length=0;
+ $("log").textContent="";
+}
+
+function fmt(n){
+ return Number(n).toPrecision(9);
+}
+
+function assert(condition,message){
+ if(!condition) throw new Error(message);
+}
+
+async function scoped(label,fn){
+ device.pushErrorScope("out-of-memory");
+ device.pushErrorScope("validation");
+
+ let result;
+ let thrown=null;
+
+ try{
+  result=await fn();
+ }catch(e){
+  thrown=e;
+ }
+
+ let validation=null;
+ let oom=null;
+
+ try{
+  validation=await device.popErrorScope();
+ }catch(e){
+  log(label+" validation scope读取失败："+e);
+ }
+
+ try{
+  oom=await device.popErrorScope();
+ }catch(e){
+  log(label+" OOM scope读取失败："+e);
+ }
+
+ if(validation){
+  log(label+" WebGPU Validation Error："+validation.message,"fail");
+ }
+
+ if(oom){
+  log(label+" WebGPU Out Of Memory："+oom.message,"fail");
+ }
+
+ if(thrown) throw thrown;
+
+ if(validation || oom){
+  throw new Error(label+" 出现WebGPU错误");
+ }
+
+ return result;
+}
+
+function createBuffer(size,usage,label){
+ assert(size>0,label+" buffer size无效");
+ assert(size%4===0,label+" buffer size不是4字节对齐");
+ const b=device.createBuffer({
+  label,
+  size,
+  usage
+ });
+ log(label+" size="+size+" bytes");
+ return b;
+}
+
+async function readBuffer(gpuBuffer,size,label){
+ const staging=createBuffer(
+  size,
+  GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ,
+  label+" readback"
+ );
+
+ const encoder=device.createCommandEncoder({
+  label:label+" readback encoder"
+ });
+
+ encoder.copyBufferToBuffer(
+  gpuBuffer,0,
+  staging,0,
+  size
+ );
+
+ device.queue.submit([encoder.finish()]);
+
+ await staging.mapAsync(GPUMapMode.READ,0,size);
+
+ const result=staging.getMappedRange(0,size).slice(0);
+
+ staging.unmap();
+ staging.destroy();
+
+ return result;
+}
+
+async function makePipeline(code,label,bindLayout){
+ return await scoped(label+" pipeline",async()=>{
+  const module=device.createShaderModule({
+   label,
+   code
+  });
+
+  const info=await module.getCompilationInfo();
+
+  for(const m of info.messages){
+   const message=
+    label+" shader "+m.type+
+    " line="+m.lineNum+
+    " column="+m.linePos+
+    " "+m.message;
+
+   log(message,m.type==="error"?"fail":"warn");
+  }
+
+  const errors=info.messages.filter(x=>x.type==="error");
+
+  if(errors.length){
+   throw new Error(label+" WGSL编译失败");
+  }
+
+  const layout=device.createPipelineLayout({
+   bindGroupLayouts:[bindLayout]
+  });
+
+  return await device.createComputePipelineAsync({
+   label,
+   layout,
+   compute:{
+    module,
+    entryPoint:"main"
+   }
+  });
+ });
+}
+
+async function initialize(){
+ if(!navigator.gpu){
+  throw new Error("navigator.gpu不存在，当前环境没有WebGPU");
+ }
+
+ log("navigator.gpu：可用","pass");
+
+ adapter=await navigator.gpu.requestAdapter({
+  powerPreference:"high-performance"
+ });
+
+ if(!adapter){
+  throw new Error("无法获取GPU Adapter");
+ }
+
+ log("GPU Adapter取得成功","pass");
+
+ const info=adapter.info||{};
+
+ log("GPU架构："+(info.architecture||"未知"));
+ log("GPU设备："+(info.device||"未知"));
+ log("GPU厂商："+(info.vendor||"未知"));
+ log("GPU描述："+(info.description||"未知"));
+
+ const required=[];
+
+ device=await adapter.requestDevice({
+  requiredFeatures:required
+ });
+
+ log("GPU Device创建成功","pass");
+
+ log("最大Buffer："+device.limits.maxBufferSize);
+ log("最大Storage Buffer："+device.limits.maxStorageBufferBindingSize);
+ log("最大Workgroup："+device.limits.maxComputeWorkgroupSizeX);
+
+ device.lost.then(info=>{
+  log(
+   "GPU DEVICE LOST："+
+   info.reason+" / "+info.message,
+   "fail"
+  );
+ });
+
+ device.addEventListener("uncapturederror",event=>{
+  log(
+   "GPU未捕获错误："+event.error.message,
+   "fail"
+  );
+ });
+
+ $("gpuStatus").innerHTML=
+  '<span class="pass">WebGPU初始化成功</span>';
+
+ $("test1").disabled=false;
+ $("test2").disabled=false;
+
+ log("WebGPU初始化完成","pass");
+}
+
+async function runTest1(){
+ log("");
+ log("========== TEST 1 GPU基础写入 ==========");
+
+ const count=4;
+ const size=count*4;
+
+ const output=createBuffer(
+  size,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,
+  "T1 output"
+ );
+
+ const layout=device.createBindGroupLayout({
+  entries:[{
+   binding:0,
+   visibility:GPUShaderStage.COMPUTE,
+   buffer:{type:"storage"}
+  }]
+ });
+
+ const shader=`
+ @group(0) @binding(0)
+ var<storage,read_write> outputData:array<f32>;
+
+ @compute @workgroup_size(4)
+ fn main(@builtin(global_invocation_id) id:vec3<u32>){
+  if(id.x<4u){
+   outputData[id.x]=1.25;
+  }
+ }
+ `;
+
+ const pipeline=await makePipeline(
+  shader,"T1 constant write",layout
+ );
+
+ const bind=device.createBindGroup({
+  layout,
+  entries:[{
+   binding:0,
+   resource:{buffer:output}
+  }]
+ });
+
+ log("Dispatch数量：1");
+ log("Workgroup数量：1");
+ log("每组线程：4");
+ log("输出Buffer："+size+" bytes");
+
+ await scoped("T1 dispatch",async()=>{
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bind);
+  pass.dispatchWorkgroups(1);
+
+  pass.end();
+
+  device.queue.submit([encoder.finish()]);
+ });
+
+ log("GPU命令已提交","pass");
+
+ await device.queue.onSubmittedWorkDone();
+
+ log("GPU Queue完成","pass");
+
+ const raw=await readBuffer(output,size,"T1");
+
+ const values=new Float32Array(raw);
+
+ log("GPU实际读回："+Array.from(values).join(", "));
+
+ const ok=Array.from(values).every(
+  x=>Math.abs(x-1.25)<0.00001
+ );
+
+ if(!ok){
+  test1Passed=false;
+  log("TEST 1 FAIL：GPU基础写入失败","fail");
+  throw new Error("GPU基础写入没有得到预期结果");
+ }
+
+ test1Passed=true;
+
+ log("TEST 1 PASS：GPU成功写入并读回1.25","pass");
+
+ output.destroy();
+}
+
+async function runTest2(){
+ log("");
+ log("========== TEST 2 Uniform参数 ==========");
+
+ if(!test1Passed){
+  throw new Error("测试一没有通过，不能继续测试二");
+ }
+
+ const output=createBuffer(
+  16,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,
+  "T2 output"
+ );
+
+ const uniform=createBuffer(
+  16,
+  GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST,
+  "T2 uniform"
+ );
+
+ const params=new ArrayBuffer(16);
+ const view=new DataView(params);
+
+ view.setFloat32(0,1.25,true);
+ view.setUint32(4,0,true);
+ view.setUint32(8,0,true);
+ view.setUint32(12,0,true);
+
+ device.queue.writeBuffer(uniform,0,params);
+
+ const layout=device.createBindGroupLayout({
+  entries:[
+   {
+    binding:0,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"uniform"}
+   },
+   {
+    binding:1,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"storage"}
+   }
+  ]
+ });
+
+ const shader=`
+ struct Params{
+  value:f32,
+  pad0:u32,
+  pad1:u32,
+  pad2:u32
+ };
+
+ @group(0) @binding(0)
+ var<uniform> params:Params;
+
+ @group(0) @binding(1)
+ var<storage,read_write> outputData:array<f32>;
+
+ @compute @workgroup_size(4)
+ fn main(@builtin(global_invocation_id) id:vec3<u32>){
+  if(id.x<4u){
+   outputData[id.x]=params.value;
+  }
+ }
+ `;
+
+ const pipeline=await makePipeline(
+  shader,"T2 uniform read",layout
+ );
+
+ const bind=device.createBindGroup({
+  layout,
+  entries:[
+   {binding:0,resource:{buffer:uniform}},
+   {binding:1,resource:{buffer:output}}
+  ]
+ });
+
+ log("Uniform Buffer：16 bytes");
+ log("Uniform value：1.25");
+ log("Dispatch数量：1");
+
+ await scoped("T2 dispatch",async()=>{
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bind);
+  pass.dispatchWorkgroups(1);
+
+  pass.end();
+
+  device.queue.submit([encoder.finish()]);
+ });
+
+ await device.queue.onSubmittedWorkDone();
+
+ const raw=await readBuffer(output,16,"T2");
+ const values=new Float32Array(raw);
+
+ log("Uniform GPU读回："+Array.from(values).join(", "));
+
+ const ok=Array.from(values).every(
+  x=>Math.abs(x-1.25)<0.00001
+ );
+
+ if(!ok){
+  test2Passed=false;
+  log("TEST 2 FAIL：Uniform读取异常","fail");
+  throw new Error("Uniform读取结果不正确");
+ }
+
+ test2Passed=true;
+
+ log("TEST 2 PASS：Uniform读取正确","pass");
+
+ output.destroy();
+ uniform.destroy();
+}
+
+function parseSafeTensors(buffer){
+ const view=new DataView(buffer);
+
+ if(buffer.byteLength<8){
+  throw new Error("文件长度不足");
+ }
+
+ const headerLength=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerLength) ||
+    headerLength<=0 ||
+    headerLength>buffer.byteLength-8){
+  throw new Error("Safetensors Header长度无效");
+ }
+
+ const headerText=new TextDecoder().decode(
+  new Uint8Array(buffer,8,headerLength)
+ );
+
+ const header=JSON.parse(headerText);
+
+ return {
+  header,
+  dataStart:8+headerLength,
+  headerLength
+ };
+}
+
+function getTensor(header,name){
+ const t=header[name];
+
+ if(!t){
+  throw new Error("缺少Tensor："+name);
+ }
+
+ if(t.dtype!=="BF16"){
+  throw new Error(
+   name+" dtype不是BF16，而是"+t.dtype
+  );
+ }
+
+ if(!Array.isArray(t.shape) ||
+    !Array.isArray(t.data_offsets) ||
+    t.data_offsets.length!==2){
+  throw new Error(name+" Tensor元数据不完整");
+ }
+
+ return t;
+}
+
+function bf16ToFloat32(buffer,start,end,count){
+ const byteLength=end-start;
+
+ if(byteLength!==count*2){
+  throw new Error(
+   "BF16数据长度不匹配："+byteLength+
+   " / 预期 "+(count*2)
+  );
+ }
+
+ const source=new DataView(buffer,start,byteLength);
+ const result=new Float32Array(count);
+
+ for(let i=0;i<count;i++){
+  const bits=source.getUint16(i*2,true)<<16;
+
+  const temp=new ArrayBuffer(4);
+  new DataView(temp).setUint32(0,bits,false);
+
+  result[i]=new DataView(temp).getFloat32(0,false);
+ }
+
+ return result;
+}
+
+async function runTest3(){
+ log("");
+ log("========== TEST 3 真实权重卷积 ==========");
+
+ if(!test1Passed || !test2Passed){
+  throw new Error("测试一和测试二必须全部通过");
+ }
+
+ const file=$("modelFile").files[0];
+
+ if(!file){
+  throw new Error("请先选择模型safetensors文件");
+ }
+
+ log("文件："+file.name);
+ log("文件大小："+file.size+" bytes");
+
+ const buffer=await file.arrayBuffer();
+
+ log("文件读取完成","pass");
+
+ const parsed=parseSafeTensors(buffer);
+ const header=parsed.header;
+ const dataStart=parsed.dataStart;
+
+ log("Safetensors Header解析成功","pass");
+ log("Header长度："+parsed.headerLength);
+ log("数据区起点："+dataStart);
+ log("Tensor数量："+Object.keys(header).length);
+
+ const weightName=
+  "down_blocks.1.downsamplers.0.conv.weight";
+
+ const biasName=
+  "down_blocks.1.downsamplers.0.conv.bias";
+
+ const wt=getTensor(header,weightName);
+ const bt=getTensor(header,biasName);
+
+ log("Weight Shape："+JSON.stringify(wt.shape));
+ log("Bias Shape："+JSON.stringify(bt.shape));
+
+ const expectedWeightShape=[512,512,3,3];
+
+ assert(
+  JSON.stringify(wt.shape)===JSON.stringify(expectedWeightShape),
+  "Weight Shape不符合[512,512,3,3]"
+ );
+
+ assert(
+  JSON.stringify(bt.shape)==="[512]",
+  "Bias Shape不符合[512]"
+ );
+
+ const wStart=dataStart+wt.data_offsets[0];
+ const wEnd=dataStart+wt.data_offsets[1];
+
+ const bStart=dataStart+bt.data_offsets[0];
+ const bEnd=dataStart+bt.data_offsets[1];
+
+ assert(wStart>=dataStart && wEnd<=buffer.byteLength,
+  "Weight数据越界");
+
+ assert(bStart>=dataStart && bEnd<=buffer.byteLength,
+  "Bias数据越界");
+
+ const weightCount=512*512*3*3;
+ const biasCount=512;
+
+ log("Weight字节数："+(wEnd-wStart));
+ log("Bias字节数："+(bEnd-bStart));
+
+ const weights=bf16ToFloat32(
+  buffer,wStart,wEnd,weightCount
+ );
+
+ const biases=bf16ToFloat32(
+  buffer,bStart,bEnd,biasCount
+ );
+
+ log("真实BF16 Weight读取成功","pass");
+ log("真实BF16 Bias读取成功","pass");
+
+ log("Weight[0]："+fmt(weights[0]));
+ log("Bias[0]："+fmt(biases[0]));
+
+ const input=new Float32Array(512*4*4);
+
+ for(let i=0;i<input.length;i++){
+  input[i]=Math.sin(i*0.017)*0.1;
+ }
+
+ log("合成输入Shape：[1,512,4,4]");
+
+ /*
+  测试一个输出：
+  N=0, OC=0, Y=0, X=0
+
+  卷积假设：
+  Kernel=3
+  Stride=2
+  Padding=1
+
+  只计算一个输出点，避免一次运行整个卷积。
+ */
+
+ let cpu=biases[0];
+
+ for(let ic=0;ic<512;ic++){
+  for(let ky=0;ky<3;ky++){
+   for(let kx=0;kx<3;kx++){
+
+    const iy=ky-1;
+    const ix=kx-1;
+
+    if(iy<0 || iy>=4 || ix<0 || ix>=4){
+     continue;
+    }
+
+    const inputIndex=ic*16+iy*4+ix;
+
+    const weightIndex=
+     ((0*512+ic)*3+ky)*3+kx;
+
+    cpu+=input[inputIndex]*weights[weightIndex];
+   }
+  }
+ }
+
+ log("CPU参考结果："+fmt(cpu));
+
+ const inputBuffer=createBuffer(
+  input.byteLength,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+  "T3 input"
+ );
+
+ const weightBuffer=createBuffer(
+  weights.byteLength,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+  "T3 weights"
+ );
+
+ const biasBuffer=createBuffer(
+  biases.byteLength,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+  "T3 bias"
+ );
+
+ const outputBuffer=createBuffer(
+  16,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC,
+  "T3 output"
+ );
+
+ device.queue.writeBuffer(inputBuffer,0,input);
+ device.queue.writeBuffer(weightBuffer,0,weights);
+ device.queue.writeBuffer(biasBuffer,0,biases);
+
+ log("真实权重已上传GPU","pass");
+
+ const layout=device.createBindGroupLayout({
+  entries:[
+   {
+    binding:0,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"read-only-storage"}
+   },
+   {
+    binding:1,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"read-only-storage"}
+   },
+   {
+    binding:2,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"read-only-storage"}
+   },
+   {
+    binding:3,
+    visibility:GPUShaderStage.COMPUTE,
+    buffer:{type:"storage"}
+   }
+  ]
+ });
+
+ const shader=`
+ @group(0) @binding(0)
+ var<storage,read> inputData:array<f32>;
+
+ @group(0) @binding(1)
+ var<storage,read> weightData:array<f32>;
+
+ @group(0) @binding(2)
+ var<storage,read> biasData:array<f32>;
+
+ @group(0) @binding(3)
+ var<storage,read_write> outputData:array<f32>;
+
+ @compute @workgroup_size(1)
+ fn main(@builtin(global_invocation_id) id:vec3<u32>){
+
+  if(id.x!=0u){
+   return;
+  }
+
+  var sum:f32=biasData[0];
+
+  for(var ic:u32=0u;ic<512u;ic=ic+1u){
+
+   for(var ky:u32=0u;ky<3u;ky=ky+1u){
+
+    for(var kx:u32=0u;kx<3u;kx=kx+1u){
+
+     let iy=i32(ky)-1;
+     let ix=i32(kx)-1;
+
+     if(iy>=0 && iy<4 && ix>=0 && ix<4){
+
+      let inputIndex=ic*16u+
+       u32(iy)*4u+
+       u32(ix);
+
+      let weightIndex=
+       ((ic*3u+ky)*3u+kx);
+
+      sum=sum+
+       inputData[inputIndex]*
+       weightData[weightIndex];
+     }
+    }
+   }
+  }
+
+  outputData[0]=sum;
+ }
+ `;
+
+ const pipeline=await makePipeline(
+  shader,"T3 real weight convolution",layout
+ );
+
+ const bind=device.createBindGroup({
+  layout,
+  entries:[
+   {binding:0,resource:{buffer:inputBuffer}},
+   {binding:1,resource:{buffer:weightBuffer}},
+   {binding:2,resource:{buffer:biasBuffer}},
+   {binding:3,resource:{buffer:outputBuffer}}
+  ]
+ });
+
+ log("卷积Dispatch数量：1");
+ log("Workgroup数量：1");
+ log("每组线程：1");
+ log("本次只计算一个输出元素");
+
+ await scoped("T3 convolution dispatch",async()=>{
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bind);
+  pass.dispatchWorkgroups(1);
+
+  pass.end();
+
+  device.queue.submit([encoder.finish()]);
+ });
+
+ log("GPU卷积命令已提交","pass");
+
+ await device.queue.onSubmittedWorkDone();
+
+ log("GPU Queue完成","pass");
+
+ const raw=await readBuffer(
+  outputBuffer,16,"T3"
+ );
+
+ const gpu=new Float32Array(raw)[0];
+
+ log("GPU实际结果："+fmt(gpu));
+
+ const error=Math.abs(cpu-gpu);
+
+ log("绝对误差："+fmt(error));
+
+ const tolerance=0.0001+Math.abs(cpu)*0.0001;
+
+ log("误差阈值："+fmt(tolerance));
+
+ if(!Number.isFinite(gpu)){
+  throw new Error("GPU结果不是有限数字");
+ }
+
+ if(error>tolerance){
+  log("TEST 3 FAIL：CPU/GPU结果不一致","fail");
+  log("CPU："+fmt(cpu));
+  log("GPU："+fmt(gpu));
+ }else{
+  log("TEST 3 PASS：真实权重卷积对照成功","pass");
+ }
+
+ inputBuffer.destroy();
+ weightBuffer.destroy();
+ biasBuffer.destroy();
+ outputBuffer.destroy();
+
+ weights.fill(0);
+ biases.fill(0);
+ input.fill(0);
+
+ log("测试缓冲区已释放");
+}
+
+async function runButton(button,fn){
+ if(busy)return;
+
+ busy=true;
+ button.disabled=true;
+
+ try{
+  await fn();
+ }catch(e){
+  log("ERROR："+(e.stack||e.message||e),"fail");
+ }finally{
+  button.disabled=false;
+  busy=false;
+ }
+}
+
+$("initBtn").addEventListener("click",()=>{
+ runButton($("initBtn"),initialize);
+});
+
+$("test1").addEventListener("click",()=>{
+ runButton($("test1"),runTest1);
+});
+
+$("test2").addEventListener("click",()=>{
+ runButton($("test2"),runTest2);
+});
+
+$("test3").addEventListener("click",()=>{
+ runButton($("test3"),runTest3);
+});
+
+$("copyBtn").addEventListener("click",async()=>{
+ const text=logs.join("\n");
+
+ try{
+  await navigator.clipboard.writeText(text);
+  log("诊断日志已复制","pass");
+ }catch(e){
+  const area=document.createElement("textarea");
+  area.value=text;
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand("copy");
+  area.remove();
+  log("已尝试复制诊断日志");
+ }
+});
+
+$("test3").disabled=false;
+
+log("V6.104页面加载完成");
+log("请先初始化GPU，再按测试一、测试二、测试三的顺序运行。");
+</script>
+</body>
+</html>
