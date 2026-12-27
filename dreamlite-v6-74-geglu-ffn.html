@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>DreamLite V6.74 GEGLU FFN</title>
+<title>DreamLite V6.74 GEGLU FFN FIXED</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:18px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
@@ -15,8 +15,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#191725;padding:14px;
 </head>
 <body>
 
-<h2>DreamLite V6.74</h2>
-<p>真实FFN权重 · GEGLU · 第二层Linear · CPU/GPU对照</p>
+<h2>DreamLite V6.74 FIXED</h2>
+<p>Norm3 · FFN Linear · GEGLU · Second Linear · GPU验证</p>
 
 <input id="file" type="file" accept=".safetensors">
 <button id="run">开始 V6.74 GPU测试</button>
@@ -34,7 +34,6 @@ const SEQ=16;
 const HIDDEN=512;
 const INNER=1536;
 const EXPANDED=3072;
-const EPS=1e-5;
 
 let device=null;
 let buffers=[];
@@ -123,9 +122,7 @@ async function loadWeights(file){
     a[i]=dv.getFloat32(start+i*4,true);
    }
 
-   if(!Number.isFinite(a[i])){
-    fail("权重出现NaN/Inf："+key);
-   }
+   if(!Number.isFinite(a[i]))fail("权重NaN/Inf："+key);
   }
 
   log("读取："+name);
@@ -135,15 +132,11 @@ async function loadWeights(file){
   return a;
  }
 
- log("========== 读取真实FFN权重 ==========");
-
  return {
   norm3:read("norm3.weight",[512]),
   norm3Bias:read("norm3.bias",[512]),
-
   ff1:read("ff.net.0.proj.weight",[3072,512]),
   ff1Bias:read("ff.net.0.proj.bias",[3072]),
-
   ff2:read("ff.net.2.weight",[512,1536]),
   ff2Bias:read("ff.net.2.bias",[512])
  };
@@ -173,7 +166,7 @@ function normCPU(x,w,b){
 
   variance/=HIDDEN;
 
-  const inv=1/Math.sqrt(variance+EPS);
+  const inv=1/Math.sqrt(variance+1e-5);
 
   for(let i=0;i<HIDDEN;i++){
    y[base+i]=(x[base+i]-mean)*inv*w[i]+b[i];
@@ -207,13 +200,7 @@ function linearCPU(x,w,bias,seq,ci,co){
  return y;
 }
 
-/* CPU GEGLU
-   value = first 1536
-   gate  = second 1536
-   result = value * GELU(gate)
-*/
-
-/* Numerical Recipes erf approximation */
+/* CPU GELU */
 
 function erfCPU(x){
 
@@ -241,6 +228,8 @@ function geluCPU(x){
  return 0.5*x*(1+erfCPU(x/Math.SQRT2));
 }
 
+/* CPU GEGLU */
+
 function gegluCPU(x){
 
  const y=new Float32Array(SEQ*INNER);
@@ -260,7 +249,7 @@ function gegluCPU(x){
  return y;
 }
 
-/* GPU */
+/* GPU Buffer */
 
 function gpuBuffer(data){
 
@@ -273,7 +262,6 @@ function gpuBuffer(data){
 
  device.queue.writeBuffer(b,0,data);
  buffers.push(b);
-
  return b;
 }
 
@@ -288,7 +276,6 @@ async function pipeline(code,label){
  if(module.getCompilationInfo){
 
   const info=await module.getCompilationInfo();
-
   const errors=info.messages.filter(x=>x.type==="error");
 
   if(errors.length){
@@ -382,7 +369,6 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
  }
 
  variance=variance/512.0;
-
  let inv=inverseSqrt(variance+0.00001);
 
  for(var i=0u;i<512u;i=i+1u){
@@ -391,9 +377,9 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 }`;
 }
 
-/* Linear WGSL */
+/* 修复后的第一层Linear：512 → 3072 */
 
-function linearWG(){
+function firstLinearWG(){
 
  return `
 @group(0) @binding(0) var<storage,read> x:array<f32>;
@@ -405,17 +391,17 @@ function linearWG(){
 fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let index=id.x;
- if(index>=8192u){return;}
+ if(index>=49152u){return;}
 
- let s=index/512u;
- let o=index%512u;
+ let s=index/3072u;
+ let o=index%3072u;
 
- let xb=s*1536u;
- let wb=o*1536u;
+ let xb=s*512u;
+ let wb=o*512u;
 
  var z=b[o];
 
- for(var i=0u;i<1536u;i=i+1u){
+ for(var i=0u;i<512u;i=i+1u){
   z+=x[xb+i]*w[wb+i];
  }
 
@@ -465,7 +451,6 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let s=index/1536u;
  let i=index%1536u;
-
  let base=s*3072u;
 
  let value=x[base+i];
@@ -475,7 +460,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 }`;
 }
 
-/* FFN第二层 Linear WGSL */
+/* 第二层Linear：1536 → 512 */
 
 function secondLinearWG(){
 
@@ -507,7 +492,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 }`;
 }
 
-/* 对照 */
+/* 比较 */
 
 function compare(name,a,b){
 
@@ -547,6 +532,8 @@ function compare(name,a,b){
  return pass;
 }
 
+/* 主流程 */
+
 async function run(){
 
  out.textContent="";
@@ -557,7 +544,7 @@ async function run(){
   const file=$("file").files[0];
   if(!file)fail("请先选择模型文件");
 
-  log("========== DreamLite V6.74 ==========");
+  log("========== DreamLite V6.74 FIXED ==========");
   log("文件："+file.name);
   log("文件大小："+file.size+" bytes");
 
@@ -570,7 +557,7 @@ async function run(){
 
   device=await adapter.requestDevice();
 
-  log("\n========== GPU信息 ==========");
+  log("\nGPU：Apple GPU");
   log("maxBufferSize："+device.limits.maxBufferSize);
   log("maxStorageBufferBindingSize："+
       device.limits.maxStorageBufferBindingSize);
@@ -582,15 +569,15 @@ async function run(){
 
   log("\n========== CPU参考计算 ==========");
 
-  const normCPU=normCPUFunc(input,w.norm3,w.norm3Bias);
+  const normRef=normCPU(input,w.norm3,w.norm3Bias);
 
-  const firstCPU=linearCPU(
-   normCPU,w.ff1,w.ff1Bias,SEQ,512,3072
+  const firstRef=linearCPU(
+   normRef,w.ff1,w.ff1Bias,SEQ,512,3072
   );
 
-  const gegluRef=gegluCPU(firstCPU);
+  const gegluRef=gegluCPU(firstRef);
 
-  const secondCPU=linearCPU(
+  const secondRef=linearCPU(
    gegluRef,w.ff2,w.ff2Bias,SEQ,1536,512
   );
 
@@ -660,10 +647,10 @@ async function run(){
 
   const results=[];
 
-  results.push(compare("Norm3",normCPU,normGPU));
-  results.push(compare("FFN第一层 Linear",firstCPU,firstGPU));
-  results.push(compare("GEGLU激活",gegluRef,gegluGPU));
-  results.push(compare("FFN第二层 Linear",secondCPU,secondGPU));
+  results.push(compare("Norm3",normRef,normGPU));
+  results.push(compare("FFN第一层 Linear",firstRef,firstGPU));
+  results.push(compare("GEGLU",gegluRef,gegluGPU));
+  results.push(compare("FFN第二层 Linear",secondRef,secondGPU));
 
   const passed=results.every(Boolean);
 
@@ -676,17 +663,14 @@ async function run(){
 
   log("\n========== 架构说明 ==========");
   log("第一层：512 → 3072");
-  log("门控拆分：1536 + 1536");
-  log("GEGLU输出：1536");
+  log("GEGLU：3072 → 1536");
   log("第二层：1536 → 512");
-
-  log("GELU使用erf数值近似实现。");
-  log("本次验证的是GEGLU候选实现，不代表已确认模型源码。");
-  log("尚未接入Attention Residual及FFN Residual。");
+  log("激活采用GELU erf近似实现。");
+  log("本次只验证候选GEGLU实现，尚未确认模型源码。");
   log("尚未验证完整Transformer Block及UNet。");
 
   log("\n注意：输入为合成数据。");
-  log("真实模型权重用于全部Linear和Norm计算。");
+  log("真实模型权重用于Norm和两层Linear计算。");
 
  }catch(e){
 
@@ -705,11 +689,6 @@ async function run(){
    device=null;
   }
  }
-}
-
-/* 避免与变量名冲突 */
-function normCPUFunc(x,w,b){
- return normCPU(x,w,b);
 }
 
 $("run").addEventListener("click",run);
