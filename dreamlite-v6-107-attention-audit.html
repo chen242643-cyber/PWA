@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.107 Attention Audit</title>
+<style>
+:root {
+  --bg:#100f18;
+  --panel:#1b1927;
+  --pink:#ff83bd;
+  --green:#55d69e;
+  --red:#ff6b78;
+  --muted:#aaa5b8;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;padding:18px;
+  background:var(--bg);color:#f5f2fa;
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h1{color:var(--pink);font-size:23px}
+.panel{
+  background:var(--panel);
+  border:1px solid #393348;
+  border-radius:14px;
+  padding:15px;margin:15px 0
+}
+button{
+  width:100%;padding:15px;
+  border:0;border-radius:10px;
+  background:var(--pink);color:#241322;
+  font-size:16px;font-weight:700;margin-top:12px
+}
+button:disabled{opacity:.4}
+input{width:100%;margin-top:12px}
+.subtitle{color:var(--muted);font-size:13px;line-height:1.7}
+.log{
+  white-space:pre-wrap;overflow-wrap:anywhere;
+  background:#09080e;border-radius:10px;
+  padding:13px;font:11px/1.65 monospace;
+  max-height:70vh;overflow:auto
+}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V6.107</h1>
+
+<div class="subtitle">
+Attention真实权重结构审计<br>
+目标：down_blocks.0.attentions.0<br>
+真实Safetensors / BF16 / Tensor Shape / 数据边界检查
+</div>
+
+<div class="panel">
+<b>选择模型文件</b>
+<div class="subtitle">
+diffusion_pytorch_model.safetensors
+</div>
+<input id="file" type="file" accept=".safetensors">
+<div id="status" class="subtitle">等待选择文件</div>
+<button id="run" disabled>开始 V6.107 审计</button>
+</div>
+
+<div class="panel">
+<b>审计日志</b>
+<div id="log" class="log">DreamLite V6.107 Ready.</div>
+</div>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+let selectedFile = null;
+
+function log(s, cls=""){
+  const d=document.createElement("div");
+  if(cls)d.className=cls;
+  d.textContent=s;
+  $("log").appendChild(d);
+  $("log").scrollTop=$("log").scrollHeight;
+}
+
+function assert(v,m){
+  if(!v)throw new Error(m);
+}
+
+function formatBytes(n){
+  if(n<1024)return n+" B";
+  if(n<1024*1024)return (n/1024).toFixed(2)+" KB";
+  return (n/1024/1024).toFixed(2)+" MB";
+}
+
+$("file").addEventListener("change",e=>{
+  selectedFile=e.target.files[0]||null;
+  if(!selectedFile)return;
+
+  $("status").textContent=
+    "已选择："+selectedFile.name+
+    "，大小："+formatBytes(selectedFile.size);
+
+  $("run").disabled=false;
+});
+
+async function audit(){
+
+  $("run").disabled=true;
+  $("log").innerHTML="";
+
+  try{
+
+    assert(selectedFile,"请先选择模型文件");
+
+    log("========== DREAMLITE V6.107 ==========");
+    log("文件："+selectedFile.name);
+    log("文件大小："+selectedFile.size+" bytes");
+
+    const buffer=await selectedFile.arrayBuffer();
+
+    assert(buffer.byteLength>=8,"文件长度错误");
+
+    const view=new DataView(buffer);
+
+    const headerLength=Number(
+      view.getBigUint64(0,true)
+    );
+
+    assert(
+      Number.isSafeInteger(headerLength),
+      "Header长度非法"
+    );
+
+    assert(
+      headerLength>0 &&
+      headerLength<=buffer.byteLength-8,
+      "Header超出文件范围"
+    );
+
+    const dataStart=8+headerLength;
+
+    const headerText=new TextDecoder().decode(
+      new Uint8Array(buffer,8,headerLength)
+    );
+
+    const header=JSON.parse(headerText);
+
+    const allNames=Object.keys(header).filter(
+      n=>n!=="__metadata__"
+    );
+
+    log("");
+    log("========== Safetensors ==========");
+    log("Header长度："+headerLength);
+    log("数据区起点："+dataStart);
+    log("Tensor总数："+allNames.length);
+
+    const prefix="down_blocks.0.attentions.0.";
+
+    const names=allNames.filter(
+      n=>n.startsWith(prefix)
+    ).sort();
+
+    log("");
+    log("========== Attention Tensor审计 ==========");
+    log("目标前缀："+prefix);
+    log("找到Tensor："+names.length);
+
+    assert(names.length>0,"没有找到目标Attention权重");
+
+    let totalBytes=0;
+    let validCount=0;
+    let invalidCount=0;
+
+    const categories={
+      projection:[],
+      attention:[],
+      norm:[],
+      ffn:[],
+      other:[]
+    };
+
+    for(const name of names){
+
+      const item=header[name];
+
+      const shape=item.shape;
+      const dtype=item.dtype;
+
+      assert(
+        Array.isArray(shape) &&
+        shape.every(x=>Number.isSafeInteger(x)&&x>=0),
+        "Shape非法："+name
+      );
+
+      const elements=shape.reduce(
+        (a,b)=>a*b,1
+      );
+
+      const start=dataStart+item.data_offsets[0];
+      const end=dataStart+item.data_offsets[1];
+      const bytes=end-start;
+
+      let expectedBytes=null;
+
+      if(dtype==="BF16" || dtype==="F16"){
+        expectedBytes=elements*2;
+      }else if(dtype==="F32"){
+        expectedBytes=elements*4;
+      }else if(dtype==="F64"){
+        expectedBytes=elements*8;
+      }else if(dtype==="I64" || dtype==="U64"){
+        expectedBytes=elements*8;
+      }else if(dtype==="I32" || dtype==="U32"){
+        expectedBytes=elements*4;
+      }else if(dtype==="I16" || dtype==="U16"){
+        expectedBytes=elements*2;
+      }else if(dtype==="I8" || dtype==="U8" || dtype==="BOOL"){
+        expectedBytes=elements;
+      }
+
+      const inBounds=
+        start>=dataStart &&
+        end>=start &&
+        end<=buffer.byteLength;
+
+      const sizeValid=
+        expectedBytes===null ||
+        bytes===expectedBytes;
+
+      const valid=inBounds&&sizeValid;
+
+      if(valid)validCount++;
+      else invalidCount++;
+
+      totalBytes+=bytes;
+
+      const lower=name.toLowerCase();
+
+      let category="other";
+
+      if(
+        lower.includes("proj_in")||
+        lower.includes("proj_out")
+      ){
+        category="projection";
+      }else if(
+        lower.includes("attn")||
+        lower.includes("to_q")||
+        lower.includes("to_k")||
+        lower.includes("to_v")||
+        lower.includes("to_out")
+      ){
+        category="attention";
+      }else if(
+        lower.includes("norm")
+      ){
+        category="norm";
+      }else if(
+        lower.includes("ff")||
+        lower.includes("feed_forward")||
+        lower.includes("geglu")
+      ){
+        category="ffn";
+      }
+
+      categories[category].push(name);
+
+      log(
+        (valid?"PASS ":"FAIL ")+
+        name+
+        " | "+dtype+
+        " | "+JSON.stringify(shape)+
+        " | "+formatBytes(bytes),
+        valid?"good":"bad"
+      );
+    }
+
+    log("");
+    log("========== 分类统计 ==========");
+    log("Projection Tensor："+categories.projection.length);
+    log("Attention Tensor："+categories.attention.length);
+    log("Norm Tensor："+categories.norm.length);
+    log("FFN Tensor："+categories.ffn.length);
+    log("其他 Tensor："+categories.other.length);
+
+    log("");
+    log("========== 数据完整性 ==========");
+    log("有效Tensor："+validCount);
+    log("无效Tensor："+invalidCount);
+    log("权重总大小："+formatBytes(totalBytes));
+
+    // 关键模块存在性检查
+    const has=(part)=>names.some(n=>n.includes(part));
+
+    const checks=[
+      ["proj_in",has("proj_in")],
+      ["proj_out",has("proj_out")],
+      ["Transformer Block 0",has("transformer_blocks.0")],
+      ["Cross Attention Q",has("to_q")],
+      ["Cross Attention K",has("to_k")],
+      ["Cross Attention V",has("to_v")],
+      ["Attention Output",has("to_out")],
+      ["FFN",has("ff")],
+      ["RMSNorm",has("norm")]
+    ];
+
+    log("");
+    log("========== 关键结构检查 ==========");
+
+    let passedChecks=0;
+
+    for(const [label,ok] of checks){
+      log(
+        label+"："+(ok?"FOUND":"NOT FOUND"),
+        ok?"good":"bad"
+      );
+      if(ok)passedChecks++;
+    }
+
+    log("");
+    log("关键结构通过："+passedChecks+"/"+checks.length);
+
+    if(invalidCount===0 && names.length>0){
+
+      log("");
+      log("========== V6.107 WEIGHT AUDIT PASS ==========","good");
+
+    }else{
+
+      log("");
+      log("========== V6.107 WEIGHT AUDIT FAIL ==========","bad");
+    }
+
+    log("");
+    log("注意：本次只审计真实权重和结构。");
+    log("尚未执行Attention GPU计算。");
+    log("尚未执行完整Down Block推理。");
+
+  }catch(e){
+
+    log("");
+    log("========== 审计失败 ==========","bad");
+    log(e.message,"bad");
+
+    if(e.stack)log(e.stack);
+  }
+
+  $("run").disabled=false;
+}
+
+$("run").addEventListener("click",audit);
+
+</script>
+</body>
+</html>
