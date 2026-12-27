@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V6.61 Down1结构审计</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#211e2d;border:1px solid #393348;
+ border-radius:13px;padding:15px;margin:13px 0
+}
+button,input{
+ width:100%;padding:13px;margin:9px 0;
+ border-radius:9px
+}
+button{
+ background:#a78bfa;color:#171222;
+ border:0;font-weight:bold;font-size:16px
+}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#171521;padding:12px;border-radius:9px;
+ font-size:12px;line-height:1.6;max-height:70vh;overflow:auto
+}
+.note{font-size:12px;color:#bdb2d7;line-height:1.7}
+#status{color:#8fe5ad;font-weight:bold}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.61</h2>
+
+<div class="card">
+<b>Down1 四层 Transformer 真实结构审计</b>
+<p class="note">
+读取本地 diffusion_pytorch_model.safetensors。<br>
+检查 Down1 的四层 Transformer、真实 BF16 权重、
+ResNet、下采样模块和张量维度。<br>
+本版本只审计结构，不执行推理。
+</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始 V6.61 结构审计</button>
+<div id="status">等待选择模型文件</div>
+</div>
+
+<div class="card">
+<b>审计报告</b>
+<pre id="report">等待模型文件……</pre>
+<button id="copy">复制完整报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+function log(s){
+ $("report").textContent+=s+"\n";
+}
+
+function fail(s){
+ throw new Error(s);
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function fmt(n){
+ return (n/1024/1024).toFixed(3)+" MiB";
+}
+
+async function parseSafe(file){
+ if(file.size<8)fail("文件太小");
+
+ const first=await file.slice(0,8).arrayBuffer();
+ const len=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(len)||
+    len<=0||
+    len>64*1024*1024||
+    len+8>file.size){
+  fail("Safetensors Header 长度异常");
+ }
+
+ const header=JSON.parse(
+  new TextDecoder().decode(
+   await file.slice(8,8+len).arrayBuffer()
+  )
+ );
+
+ return{
+  header,
+  dataStart:8+len
+ };
+}
+
+function tensorBytes(t){
+ return Number(t.data_offsets[1])-
+        Number(t.data_offsets[0]);
+}
+
+function isTensor(k){
+ return k!=="__metadata__";
+}
+
+function inspectBlock(header,block){
+ const prefix="down_blocks."+block+".";
+ const keys=Object.keys(header).filter(
+  k=>isTensor(k)&&k.startsWith(prefix)
+ );
+
+ const layers={};
+
+ for(const key of keys){
+  const rest=key.slice(prefix.length);
+  const m=rest.match(
+   /^attentions\.(\d+)\.transformer_blocks\.(\d+)\./
+  );
+
+  if(m){
+   const id=m[1]+"."+m[2];
+   if(!layers[id])layers[id]=[];
+   layers[id].push(key);
+  }
+ }
+
+ return{keys,layers};
+}
+
+function layerType(keys){
+ const hasSelf=keys.some(
+  k=>k.includes(".attn1.")
+ );
+ const hasCross=keys.some(
+  k=>k.includes(".attn2.")
+ );
+ const hasFFN=keys.some(
+  k=>k.includes(".ff.")
+ );
+
+ return{
+  hasSelf,
+  hasCross,
+  hasFFN
+ };
+}
+
+function printTensor(header,key){
+ const t=header[key];
+ const bytes=tensorBytes(t);
+
+ log("  "+key);
+ log("    dtype："+t.dtype);
+ log("    shape："+JSON.stringify(t.shape));
+ log("    bytes："+bytes);
+}
+
+function auditLayer(header,id,keys){
+ const type=layerType(keys);
+
+ log("");
+ log("---------- Transformer "+id+" ----------");
+ log("Tensor数量："+keys.length);
+ log("Self Attention："+(type.hasSelf?"有":"无"));
+ log("Cross Attention："+(type.hasCross?"有":"无"));
+ log("FFN："+(type.hasFFN?"有":"无"));
+
+ const groups={
+  Norm:[],
+  Attention:[],
+  FFN:[],
+  Other:[]
+ };
+
+ for(const key of keys){
+  if(key.includes(".norm")){
+   groups.Norm.push(key);
+  }else if(key.includes(".attn")){
+   groups.Attention.push(key);
+  }else if(key.includes(".ff.")){
+   groups.FFN.push(key);
+  }else{
+   groups.Other.push(key);
+  }
+ }
+
+ for(const name of Object.keys(groups)){
+  if(!groups[name].length)continue;
+  log("");
+  log("["+name+"]");
+  for(const key of groups[name]){
+   printTensor(header,key);
+  }
+ }
+
+ return type;
+}
+
+function audit(file,p){
+ const header=p.header;
+ const tensorKeys=Object.keys(header).filter(isTensor);
+
+ log("========== DreamLite V6.61 ==========");
+ log("文件："+file.name);
+ log("文件大小："+file.size+" bytes");
+ log("Header解析成功");
+ log("模型Tensor总数："+tensorKeys.length);
+ log("数据区起点："+p.dataStart);
+
+ const metadata=header.__metadata__;
+
+ if(metadata){
+  log("");
+  log("========== 模型Metadata ==========");
+  for(const [k,v] of Object.entries(metadata)){
+   log(k+"："+v);
+  }
+ }
+
+ log("");
+ log("========== Down0 / Down1 区域统计 ==========");
+
+ for(const block of [0,1]){
+  const result=inspectBlock(header,block);
+  let totalBytes=0;
+
+  for(const key of result.keys){
+   totalBytes+=tensorBytes(header[key]);
+  }
+
+  log("");
+  log("Down"+block+" Tensor数量："+result.keys.length);
+  log("Down"+block+" 权重大小："+fmt(totalBytes));
+  log("Down"+block+" Transformer层数："+Object.keys(result.layers).length);
+ }
+
+ const d0=inspectBlock(header,0);
+ const d1=inspectBlock(header,1);
+
+ log("");
+ log("================================");
+ log("          Down1 详细审计");
+ log("================================");
+
+ log("Down1 Tensor总数："+d1.keys.length);
+ log("Down1 Transformer层数："+Object.keys(d1.layers).length);
+
+ const ids=Object.keys(d1.layers).sort((a,b)=>{
+  const x=a.split(".").map(Number);
+  const y=b.split(".").map(Number);
+  return x[0]-y[0]||x[1]-y[1];
+ });
+
+ let totalLayerTensors=0;
+ let totalLayerBytes=0;
+ let layerFailure=0;
+
+ for(const id of ids){
+  const keys=d1.layers[id].sort();
+  totalLayerTensors+=keys.length;
+
+  for(const key of keys){
+   totalLayerBytes+=tensorBytes(header[key]);
+  }
+
+  const type=auditLayer(header,id,keys);
+
+  if(!type.hasCross||!type.hasFFN){
+   layerFailure++;
+  }
+ }
+
+ log("");
+ log("========== Down1 非Transformer模块 ==========");
+
+ const other=d1.keys.filter(
+  k=>!/^down_blocks\.1\.attentions\.\d+\.transformer_blocks\.\d+\./.test(k)
+ );
+
+ let otherBytes=0;
+
+ for(const key of other){
+  otherBytes+=tensorBytes(header[key]);
+  printTensor(header,key);
+ }
+
+ log("");
+ log("========== Down1 最终统计 ==========");
+ log("Transformer层数："+ids.length);
+ log("Transformer Tensor总数："+totalLayerTensors);
+ log("Transformer权重大小："+fmt(totalLayerBytes));
+ log("其他模块Tensor："+other.length);
+ log("其他模块权重大小："+fmt(otherBytes));
+ log("缺少Cross Attention或FFN的层："+layerFailure);
+
+ log("");
+ log("========== Down0 / Down1 连接检查 ==========");
+
+ const transitionKeys=tensorKeys.filter(k=>
+  k.startsWith("down_blocks.0.")||
+  k.startsWith("down_blocks.1.")
+ );
+
+ const interesting=transitionKeys.filter(k=>
+  /downsamplers|resnets|attentions/.test(k)
+ );
+
+ log("相关模块Tensor数量："+interesting.length);
+
+ for(const key of interesting){
+  const t=header[key];
+
+  if(
+   key.includes("downsamplers")||
+   key.includes("resnets")
+  ){
+   log(key+" | "+t.dtype+" | "+JSON.stringify(t.shape));
+  }
+ }
+
+ log("");
+ log("========== V6.61 结果 ==========");
+
+ if(ids.length===4&&layerFailure===0){
+  log("Down1 四层 Transformer 结构检查通过。");
+ }else{
+  log("Down1 结构与预期不同，需要根据报告调整计算方案。");
+ }
+
+ log("");
+ log("重要说明：");
+ log("1. 本版本只读取Safetensors Header。");
+ log("2. 没有读取全部权重数据。");
+ log("3. 没有执行GPU推理。");
+ log("4. 没有验证Down0到Down1的真实张量传递。");
+ log("5. 需要根据ResNet和Downsampler维度确定正确连接方式。");
+ log("6. 本测试不代表已经完成UNet或生成图片。");
+}
+
+async function run(){
+ const file=$("file").files[0];
+
+ if(!file){
+  alert("请先选择 diffusion_pytorch_model.safetensors");
+  return;
+ }
+
+ $("run").disabled=true;
+ $("report").textContent="";
+ $("status").textContent="正在解析模型结构……";
+
+ try{
+  const p=await parseSafe(file);
+  audit(file,p);
+  $("status").textContent="V6.61 结构审计完成";
+ }catch(e){
+  log("");
+  log("[运行异常]");
+  log(e.stack||e.message||String(e));
+  $("status").textContent="审计失败，请复制报告";
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ const value=$("report").textContent;
+
+ try{
+  await navigator.clipboard.writeText(value);
+  $("status").textContent="报告已复制";
+ }catch(e){
+  const t=document.createElement("textarea");
+  t.value=value;
+  document.body.appendChild(t);
+  t.select();
+  document.execCommand("copy");
+  t.remove();
+  $("status").textContent="报告已复制";
+ }
+});
+</script>
+</body>
+</html>
