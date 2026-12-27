@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.85 Projection Test</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif;
+}
+h2{color:#ff83bd;margin-bottom:8px}
+.panel{
+ background:#1c1a29;
+ border:1px solid #39344b;
+ border-radius:12px;
+ padding:14px;margin:12px 0;
+}
+button{
+ width:100%;padding:14px;
+ border:0;border-radius:9px;
+ background:#ff83bd;color:#160f18;
+ font-weight:bold;font-size:15px;
+ margin-top:10px;
+}
+input{width:100%;margin-top:10px}
+#log{
+ white-space:pre-wrap;
+ overflow-wrap:anywhere;
+ background:#090810;
+ border:1px solid #39344b;
+ border-radius:10px;
+ padding:13px;
+ min-height:240px;
+ font-size:12px;
+ line-height:1.6;
+ color:#b9f6ca;
+}
+.small{color:#aaa;font-size:12px;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.85</h2>
+<div class="small">
+真实 Projection 权重读取 · BF16 · WebGPU Linear · CPU/GPU 对照
+</div>
+
+<div class="panel">
+<b>第一步：选择模型权重文件</b>
+<input id="file" type="file" accept=".safetensors">
+<div class="small">
+选择 diffusion_pytorch_model.safetensors。
+程序只读取 Safetensors Header 和 proj_in / proj_out 对应权重数据。
+不会把整个模型加载进内存。
+</div>
+</div>
+
+<div class="panel">
+<b>第二步：运行 GPU 测试</b>
+<button id="run">开始 V6.85 测试</button>
+</div>
+
+<div class="panel">
+<b>测试日志</b>
+<div id="log">等待选择模型文件...</div>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+
+function log(s){
+ logBox.textContent+=s+"\n";
+ logBox.scrollTop=logBox.scrollHeight;
+}
+
+function clearLog(){
+ logBox.textContent="";
+}
+
+function assert(ok,msg){
+ if(!ok)throw new Error(msg);
+}
+
+function align4(n){
+ return Math.ceil(n/4)*4;
+}
+
+function shapeText(s){
+ return "["+s.join(",")+"]";
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function makeParams(rows,inDim,outDim){
+ const b=new ArrayBuffer(16);
+ const d=new DataView(b);
+ d.setUint32(0,rows,true);
+ d.setUint32(4,inDim,true);
+ d.setUint32(8,outDim,true);
+ d.setUint32(12,0,true);
+ return b;
+}
+
+/* =========================
+   Safetensors Header
+========================= */
+
+async function readHeader(file){
+
+ const first=await file.slice(0,8).arrayBuffer();
+
+ assert(first.byteLength===8,"文件不足8字节");
+
+ const view=new DataView(first);
+ const headerLength=Number(view.getBigUint64(0,true));
+
+ assert(
+  Number.isSafeInteger(headerLength)&&
+  headerLength>0&&
+  headerLength<100*1024*1024,
+  "Safetensors Header长度异常："+headerLength
+ );
+
+ const headerBuffer=await file.slice(8,8+headerLength).arrayBuffer();
+
+ assert(
+  headerBuffer.byteLength===headerLength,
+  "Header读取不完整"
+ );
+
+ const decoder=new TextDecoder();
+ const headerText=decoder.decode(headerBuffer);
+
+ const header=JSON.parse(headerText);
+
+ return {
+  header,
+  dataStart:8+headerLength,
+  headerLength
+ };
+}
+
+/* =========================
+   Tensor查找
+========================= */
+
+function findTensor(header,name){
+
+ const t=header[name];
+
+ if(!t)return null;
+
+ return t;
+}
+
+function inspectTensor(header,name){
+
+ const t=findTensor(header,name);
+
+ if(!t){
+  log("缺少Tensor："+name);
+  return null;
+ }
+
+ log("Tensor："+name);
+ log("Shape："+shapeText(t.shape));
+ log("Dtype："+t.dtype);
+ log("Offset："+t.data_offsets.join(" ~ "));
+
+ return t;
+}
+
+/* =========================
+   读取指定Tensor
+========================= */
+
+async function readTensor(file,dataStart,tensor){
+
+ const start=dataStart+tensor.data_offsets[0];
+ const end=dataStart+tensor.data_offsets[1];
+
+ const buffer=await file.slice(start,end).arrayBuffer();
+
+ assert(
+  buffer.byteLength===end-start,
+  "Tensor数据读取长度错误"
+ );
+
+ const count=product(tensor.shape);
+
+ assert(
+  buffer.byteLength===count*2,
+  "当前程序只处理BF16 Tensor"
+ );
+
+ assert(
+  tensor.dtype==="BF16",
+  "不支持的dtype："+tensor.dtype
+ );
+
+ const src=new DataView(buffer);
+ const out=new Float32Array(count);
+
+ for(let i=0;i<count;i++){
+  const bf=src.getUint16(i*2,true);
+  const bits=bf<<16;
+
+  const temp=new ArrayBuffer(4);
+  const dv=new DataView(temp);
+
+  dv.setUint32(0,bits,true);
+  out[i]=dv.getFloat32(0,true);
+ }
+
+ return out;
+}
+
+/* =========================
+   CPU Linear
+   W[out,in]
+========================= */
+
+function cpuLinear(input,weight,bias,rows,inDim,outDim){
+
+ const output=new Float32Array(rows*outDim);
+
+ for(let r=0;r<rows;r++){
+
+  for(let o=0;o<outDim;o++){
+
+   let sum=bias?bias[o]:0;
+   const wbase=o*inDim;
+   const xbase=r*inDim;
+
+   for(let k=0;k<inDim;k++){
+    sum+=input[xbase+k]*weight[wbase+k];
+   }
+
+   output[r*outDim+o]=sum;
+  }
+ }
+
+ return output;
+}
+
+/* =========================
+   WebGPU Shader
+========================= */
+
+const shader=`
+
+struct Params {
+ rows:u32,
+ inDim:u32,
+ outDim:u32,
+ pad:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> inputData:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> weightData:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> biasData:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> outputData:array<f32>;
+
+@group(0) @binding(4)
+var<uniform> params:Params;
+
+@compute @workgroup_size(64)
+fn main(
+ @builtin(global_invocation_id) gid:vec3u
+){
+
+ let idx=gid.x;
+ let total=params.rows*params.outDim;
+
+ if(idx>=total){
+  return;
+ }
+
+ let row=idx/params.outDim;
+ let col=idx%params.outDim;
+
+ var sum=biasData[col];
+
+ let xbase=row*params.inDim;
+ let wbase=col*params.inDim;
+
+ for(var k=0u;k<params.inDim;k++){
+  sum+=inputData[xbase+k]*weightData[wbase+k];
+ }
+
+ outputData[idx]=sum;
+}
+`;
+
+/* =========================
+   GPU Buffer
+========================= */
+
+function createBuffer(device,data,usage){
+
+ const buffer=device.createBuffer({
+  size:align4(data.byteLength),
+  usage
+ });
+
+ device.queue.writeBuffer(buffer,0,data);
+
+ return buffer;
+}
+
+/* =========================
+   GPU Linear
+========================= */
+
+async function gpuLinear(
+ device,pipeline,
+ input,weight,bias,
+ rows,inDim,outDim
+){
+
+ const inputBuffer=createBuffer(
+  device,input,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+ );
+
+ const weightBuffer=createBuffer(
+  device,weight,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+ );
+
+ const biasBuffer=createBuffer(
+  device,bias,
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+ );
+
+ const outputSize=rows*outDim*4;
+
+ const outputBuffer=device.createBuffer({
+  size:align4(outputSize),
+  usage:
+   GPUBufferUsage.STORAGE|
+   GPUBufferUsage.COPY_SRC
+ });
+
+ const staging=device.createBuffer({
+  size:align4(outputSize),
+  usage:
+   GPUBufferUsage.MAP_READ|
+   GPUBufferUsage.COPY_DST
+ });
+
+ const paramsBuffer=device.createBuffer({
+  size:16,
+  usage:GPUBufferUsage.UNIFORM|
+        GPUBufferUsage.COPY_DST
+ });
+
+ device.queue.writeBuffer(
+  paramsBuffer,
+  0,
+  makeParams(rows,inDim,outDim)
+ );
+
+ const bindGroup=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:inputBuffer}},
+   {binding:1,resource:{buffer:weightBuffer}},
+   {binding:2,resource:{buffer:biasBuffer}},
+   {binding:3,resource:{buffer:outputBuffer}},
+   {binding:4,resource:{buffer:paramsBuffer}}
+  ]
+ });
+
+ const encoder=device.createCommandEncoder();
+
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bindGroup);
+
+ pass.dispatchWorkgroups(
+  Math.ceil(rows*outDim/64)
+ );
+
+ pass.end();
+
+ encoder.copyBufferToBuffer(
+  outputBuffer,0,
+  staging,0,
+  outputSize
+ );
+
+ device.queue.submit([encoder.finish()]);
+
+ await staging.mapAsync(GPUMapMode.READ);
+
+ const result=new Float32Array(
+  staging.getMappedRange().slice(0)
+ );
+
+ staging.unmap();
+
+ inputBuffer.destroy();
+ weightBuffer.destroy();
+ biasBuffer.destroy();
+ outputBuffer.destroy();
+ staging.destroy();
+ paramsBuffer.destroy();
+
+ return result;
+}
+
+/* =========================
+   比较结果
+========================= */
+
+function compare(cpu,gpu){
+
+ assert(cpu.length===gpu.length,"CPU/GPU长度不一致");
+
+ let max=0;
+ let sumSq=0;
+ let nan=0;
+ let inf=0;
+
+ for(let i=0;i<cpu.length;i++){
+
+  const a=cpu[i];
+  const b=gpu[i];
+
+  if(Number.isNaN(b))nan++;
+  if(!Number.isFinite(b))inf++;
+
+  const e=Math.abs(a-b);
+
+  if(e>max)max=e;
+
+  sumSq+=e*e;
+ }
+
+ return {
+  max,
+  rms:Math.sqrt(sumSq/cpu.length),
+  nan,
+  inf,
+  count:cpu.length
+ };
+}
+
+/* =========================
+   随机测试输入
+========================= */
+
+function makeInput(rows,dim){
+
+ const a=new Float32Array(rows*dim);
+
+ for(let i=0;i<a.length;i++){
+  a[i]=Math.sin(i*0.013)*0.1;
+ }
+
+ return a;
+}
+
+/* =========================
+   测试单个Projection
+========================= */
+
+async function testProjection(
+ file,
+ dataStart,
+ header,
+ device,
+ pipeline,
+ prefix,
+ input
+){
+
+ log("");
+ log("========== "+prefix+" ==========");
+
+ const wn=prefix+".weight";
+ const bn=prefix+".bias";
+
+ const wt=inspectTensor(header,wn);
+
+ assert(wt,"找不到权重："+wn);
+
+ assert(
+  wt.shape.length===2,
+  "Weight不是二维矩阵"
+ );
+
+ assert(
+  wt.shape[0]===512&&wt.shape[1]===512,
+  "权重Shape与当前512维测试不匹配："+shapeText(wt.shape)
+ );
+
+ const bt=inspectTensor(header,bn);
+
+ assert(bt,"找不到Bias："+bn);
+
+ assert(
+  bt.shape.length===1&&bt.shape[0]===512,
+  "Bias Shape不匹配"
+ );
+
+ const weight=await readTensor(file,dataStart,wt);
+ const bias=await readTensor(file,dataStart,bt);
+
+ log("真实Weight元素："+weight.length);
+ log("真实Bias元素："+bias.length);
+
+ const rows=16;
+ const inDim=512;
+ const outDim=512;
+
+ log("测试输入："+shapeText([1,rows,inDim]));
+ log("计算矩阵："+shapeText([outDim,inDim]));
+
+ const cpuStart=performance.now();
+
+ const cpu=cpuLinear(
+  input,weight,bias,
+  rows,inDim,outDim
+ );
+
+ const cpuTime=performance.now()-cpuStart;
+
+ log("CPU计算完成："+cpuTime.toFixed(2)+" ms");
+
+ const gpuStart=performance.now();
+
+ const gpu=await gpuLinear(
+  device,pipeline,
+  input,weight,bias,
+  rows,inDim,outDim
+ );
+
+ const gpuTime=performance.now()-gpuStart;
+
+ log("GPU计算完成："+gpuTime.toFixed(2)+" ms");
+
+ const result=compare(cpu,gpu);
+
+ log("输出元素："+result.count);
+ log("最大绝对误差："+result.max);
+ log("RMS误差："+result.rms);
+ log("NaN："+result.nan);
+ log("Inf："+result.inf);
+
+ const pass=
+  result.max<0.0001&&
+  result.rms<0.00001&&
+  result.nan===0&&
+  result.inf===0;
+
+ log(prefix+"结果："+(pass?"PASS":"FAIL"));
+
+ return pass;
+}
+
+/* =========================
+   主程序
+========================= */
+
+async function main(){
+
+ clearLog();
+
+ try{
+
+  const file=$("file").files[0];
+
+  assert(file,"请先选择safetensors文件");
+
+  log("========== DreamLite V6.85 ==========");
+  log("文件："+file.name);
+  log("大小："+file.size+" bytes");
+
+  assert(
+   file.name.endsWith(".safetensors"),
+   "请选择.safetensors文件"
+  );
+
+  log("");
+  log("========== Safetensors Header ==========");
+
+  const parsed=await readHeader(file);
+
+  const header=parsed.header;
+  const dataStart=parsed.dataStart;
+
+  log("Header解析成功");
+  log("Header长度："+parsed.headerLength);
+  log("数据区起点："+dataStart);
+
+  const keys=Object.keys(header).filter(
+   k=>k!=="__metadata__"
+  );
+
+  log("Tensor总数："+keys.length);
+
+  log("");
+  log("========== Projection结构检查 ==========");
+
+  const projInName=
+   "down_blocks.1.attentions.0.proj_in";
+
+  const projOutName=
+   "down_blocks.1.attentions.0.proj_out";
+
+  assert(
+   findTensor(header,projInName+".weight"),
+   "缺少proj_in.weight"
+  );
+
+  assert(
+   findTensor(header,projOutName+".weight"),
+   "缺少proj_out.weight"
+  );
+
+  log("proj_in.weight：找到");
+  log("proj_out.weight：找到");
+
+  log("");
+  log("========== WebGPU初始化 ==========");
+
+  assert(
+   !!navigator.gpu,
+   "当前浏览器不支持WebGPU"
+  );
+
+  const adapter=await navigator.gpu.requestAdapter();
+
+  assert(adapter,"GPU Adapter获取失败");
+
+  const device=await adapter.requestDevice();
+
+  log("GPU设备："+(adapter.info?.description||"WebGPU"));
+  log("GPU初始化成功");
+
+  device.addEventListener("uncapturederror",e=>{
+   log("GPU错误："+e.error.message);
+  });
+
+  const module=device.createShaderModule({
+   code:shader
+  });
+
+  const info=await module.getCompilationInfo();
+
+  for(const m of info.messages){
+   if(m.type==="error"){
+    log("Shader错误："+m.message);
+   }
+  }
+
+  assert(
+   !info.messages.some(m=>m.type==="error"),
+   "WGSL Shader编译失败"
+  );
+
+  const pipeline=await device.createComputePipelineAsync({
+   layout:"auto",
+   compute:{
+    module,
+    entryPoint:"main"
+   }
+  });
+
+  log("Compute Pipeline创建成功");
+
+  log("");
+  log("========== 生成合成输入 ==========");
+
+  const input=makeInput(16,512);
+
+  log("Hidden：[1,16,512]");
+  log("输入类型：合成测试数据");
+
+  log("");
+  log("========== proj_in GPU测试 ==========");
+
+  const passIn=await testProjection(
+   file,dataStart,header,
+   device,pipeline,
+   projInName,input
+  );
+
+  log("");
+  log("========== proj_out GPU测试 ==========");
+
+  const passOut=await testProjection(
+   file,dataStart,header,
+   device,pipeline,
+   projOutName,input
+  );
+
+  await device.queue.onSubmittedWorkDone();
+
+  log("");
+  log("========== V6.85最终报告 ==========");
+
+  log("proj_in："+(passIn?"PASS":"FAIL"));
+  log("proj_out："+(passOut?"PASS":"FAIL"));
+
+  log("GPU：Apple WebGPU");
+  log("Weight：真实BF16");
+  log("Input：合成数据");
+  log("CPU/GPU：逐元素对照");
+
+  if(passIn&&passOut){
+
+   log("");
+   log("V6.85 PROJECTION TEST：PASS");
+
+  }else{
+
+   log("");
+   log("V6.85 PROJECTION TEST：FAIL");
+
+  }
+
+  log("");
+  log("========== 测试范围 ==========");
+  log("1. 真实proj_in权重读取");
+  log("2. 真实proj_out权重读取");
+  log("3. BF16转换FP32");
+  log("4. GPU Linear执行");
+  log("5. CPU/GPU数值对照");
+  log("6. 输入为合成测试数据");
+  log("7. 尚未接入双Block连续链路");
+  log("8. 尚未完成完整Attention前向");
+  log("9. 尚未完成完整UNet或端到端生图");
+
+ }catch(e){
+
+  log("");
+  log("========== 测试失败 ==========");
+  log(e.stack||e.message||String(e));
+
+ }
+
+}
+
+$("run").addEventListener("click",main);
+
+</script>
+</body>
+</html>
