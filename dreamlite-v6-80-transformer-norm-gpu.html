@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.80 Transformer Norm GPU</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif;
+}
+h2{color:#ff83bd;font-size:22px}
+.panel{
+ background:#1c1928;
+ border:1px solid #393247;
+ border-radius:12px;
+ padding:14px;margin:12px 0;
+}
+button,select,input{
+ width:100%;padding:13px;
+ margin:7px 0;
+ border-radius:8px;border:1px solid #554761;
+ background:#292438;color:white;
+ font-size:15px;
+}
+button{
+ background:#ff83bd;color:#211421;
+ font-weight:bold;border:0;
+}
+button:disabled{opacity:.45}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090810;padding:12px;
+ border-radius:8px;
+ color:#c9f7d2;font-size:12px;
+ line-height:1.55;min-height:220px;
+}
+.small{font-size:12px;color:#aaa;line-height:1.6}
+.good{color:#8cffb0}
+.bad{color:#ff7777}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.80</h2>
+<div class="small">
+Transformer Block LayerNorm GPU 验证<br>
+真实 BF16 权重读取 · CPU/GPU 对照 · WebGPU
+</div>
+
+<div class="panel">
+ <b>① 选择模型权重</b>
+ <input id="file" type="file" accept=".safetensors">
+ <div id="fileInfo" class="small">尚未选择模型文件</div>
+</div>
+
+<div class="panel">
+ <b>② 选择 Transformer Block</b>
+ <select id="block">
+  <option value="0">Transformer Block 0</option>
+  <option value="1">Transformer Block 1</option>
+ </select>
+ <button id="run" disabled>开始 V6.80 GPU 验证</button>
+</div>
+
+<div class="panel">
+ <b>③ 测试日志</b>
+ <pre id="log">DreamLite V6.80 等待模型文件...</pre>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+
+function log(s){
+ logBox.textContent+=s+"\n";
+ logBox.scrollTop=logBox.scrollHeight;
+}
+
+function clearLog(){
+ logBox.textContent="";
+}
+
+let modelFile=null;
+let header=null;
+let dataStart=0;
+let device=null;
+let pipeline=null;
+
+const DIM=512;
+const ROWS=16;
+const EPS=1e-5;
+
+function assert(v,msg){
+ if(!v)throw new Error(msg);
+}
+
+function formatBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1024*1024)return (n/1024).toFixed(2)+" KB";
+ if(n<1024*1024*1024)return (n/1024/1024).toFixed(2)+" MB";
+ return (n/1024/1024/1024).toFixed(3)+" GB";
+}
+
+/* =========================
+   Safetensors Header
+========================= */
+
+async function parseHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ const dv=new DataView(first);
+ const headerLength=Number(dv.getBigUint64(0,true));
+
+ assert(headerLength>0,"Header长度无效");
+ assert(headerLength<100*1024*1024,"Header异常过大");
+
+ const jsonBuffer=await file.slice(8,8+headerLength).arrayBuffer();
+ const jsonText=new TextDecoder().decode(jsonBuffer);
+
+ header=JSON.parse(jsonText);
+ dataStart=8+headerLength;
+
+ return {
+  headerLength,
+  tensorCount:Object.keys(header).filter(k=>k!=="__metadata__").length
+ };
+}
+
+/* =========================
+   BF16 -> FP32
+========================= */
+
+function bf16ToFloat32(buffer){
+ const dv=new DataView(buffer);
+ const count=buffer.byteLength/2;
+ const out=new Float32Array(count);
+ const tmp=new DataView(new ArrayBuffer(4));
+
+ for(let i=0;i<count;i++){
+  const bits=dv.getUint16(i*2,true)<<16;
+  tmp.setUint32(0,bits,true);
+  out[i]=tmp.getFloat32(0,true);
+ }
+ return out;
+}
+
+/* =========================
+   Read Tensor
+========================= */
+
+async function readTensor(name){
+ const t=header[name];
+ assert(t,"找不到Tensor："+name);
+
+ assert(t.dtype==="BF16",
+  name+" dtype不是BF16："+t.dtype);
+
+ const shape=t.shape;
+ const count=shape.reduce((a,b)=>a*b,1);
+
+ const begin=Number(t.data_offsets[0]);
+ const end=Number(t.data_offsets[1]);
+
+ assert(end>begin,"Tensor数据范围错误："+name);
+ assert(end-begin===count*2,
+  "Tensor字节数与Shape不匹配："+name);
+
+ const buffer=await modelFile.slice(
+  dataStart+begin,
+  dataStart+end
+ ).arrayBuffer();
+
+ return bf16ToFloat32(buffer);
+}
+
+/* =========================
+   找到权重名称
+========================= */
+
+function findTensorName(name){
+ if(header[name])return name;
+ return null;
+}
+
+async function loadNorm(block,normName){
+ const prefix=
+  "down_blocks.1.attentions.0.transformer_blocks."+
+  block+"."+normName+".";
+
+ const weightName=findTensorName(prefix+"weight");
+ const biasName=findTensorName(prefix+"bias");
+
+ assert(weightName,"缺少权重："+prefix+"weight");
+ assert(biasName,"缺少偏置："+prefix+"bias");
+
+ const weight=await readTensor(weightName);
+ const bias=await readTensor(biasName);
+
+ assert(weight.length===DIM,
+  normName+" weight维度错误："+weight.length);
+
+ assert(bias.length===DIM,
+  normName+" bias维度错误："+bias.length);
+
+ return {weight,bias,weightName,biasName};
+}
+
+/* =========================
+   CPU LayerNorm
+   population variance
+========================= */
+
+function cpuLayerNorm(input,weight,bias,rows,dim,eps){
+ const output=new Float32Array(input.length);
+
+ for(let r=0;r<rows;r++){
+  const base=r*dim;
+  let mean=0;
+
+  for(let j=0;j<dim;j++){
+   mean+=input[base+j];
+  }
+
+  mean/=dim;
+
+  let variance=0;
+
+  for(let j=0;j<dim;j++){
+   const d=input[base+j]-mean;
+   variance+=d*d;
+  }
+
+  variance/=dim;
+
+  const inv=1/Math.sqrt(variance+eps);
+
+  for(let j=0;j<dim;j++){
+   output[base+j]=
+    (input[base+j]-mean)*inv*weight[j]+bias[j];
+  }
+ }
+
+ return output;
+}
+
+/* =========================
+   WebGPU Shader
+========================= */
+
+const shader=`
+struct Params {
+ rows:u32,
+ dim:u32,
+ eps:f32,
+ pad:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> X:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> W:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> B:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> Y:array<f32>;
+
+@group(0) @binding(4)
+var<uniform> P:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let idx=gid.x;
+ let total=P.rows*P.dim;
+
+ if(idx>=total){return;}
+
+ let row=idx/P.dim;
+ let col=idx%P.dim;
+ let base=row*P.dim;
+
+ var mean:f32=0.0;
+
+ for(var j:u32=0u;j<P.dim;j=j+1u){
+  mean=mean+X[base+j];
+ }
+
+ mean=mean/f32(P.dim);
+
+ var variance:f32=0.0;
+
+ for(var j:u32=0u;j<P.dim;j=j+1u){
+  let d=X[base+j]-mean;
+  variance=variance+d*d;
+ }
+
+ variance=variance/f32(P.dim);
+
+ let inv=inverseSqrt(variance+P.eps);
+
+ Y[idx]=(X[idx]-mean)*inv*W[col]+B[col];
+}
+`;
+
+async function initGPU(){
+ assert(navigator.gpu,"当前Safari不支持WebGPU");
+
+ const adapter=await navigator.gpu.requestAdapter();
+ assert(adapter,"无法获取GPU Adapter");
+
+ device=await adapter.requestDevice();
+
+ pipeline=device.createComputePipeline({
+  layout:"auto",
+  compute:{
+   module:device.createShaderModule({code:shader}),
+   entryPoint:"main"
+  }
+ });
+
+ return adapter;
+}
+
+/* =========================
+   GPU LayerNorm
+========================= */
+
+async function gpuLayerNorm(input,weight,bias){
+ const total=input.length;
+ const bytes=total*4;
+ const weightBytes=weight.byteLength;
+ const biasBytes=bias.byteLength;
+
+ const usage=GPUBufferUsage;
+
+ const x=device.createBuffer({
+  size:bytes,
+  usage:usage.STORAGE|usage.COPY_DST
+ });
+
+ const w=device.createBuffer({
+  size:weightBytes,
+  usage:usage.STORAGE|usage.COPY_DST
+ });
+
+ const b=device.createBuffer({
+  size:biasBytes,
+  usage:usage.STORAGE|usage.COPY_DST
+ });
+
+ const y=device.createBuffer({
+  size:bytes,
+  usage:usage.STORAGE|usage.COPY_SRC
+ });
+
+ const params=device.createBuffer({
+  size:16,
+  usage:usage.UNIFORM|usage.COPY_DST
+ });
+
+ const readback=device.createBuffer({
+  size:bytes,
+  usage:usage.COPY_DST|usage.MAP_READ
+ });
+
+ device.queue.writeBuffer(x,0,input);
+ device.queue.writeBuffer(w,0,weight);
+ device.queue.writeBuffer(b,0,bias);
+
+ const paramBuffer=new ArrayBuffer(16);
+ const pd=new DataView(paramBuffer);
+
+ pd.setUint32(0,ROWS,true);
+ pd.setUint32(4,DIM,true);
+ pd.setFloat32(8,EPS,true);
+ pd.setUint32(12,0,true);
+
+ device.queue.writeBuffer(params,0,paramBuffer);
+
+ const bindGroup=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:x}},
+   {binding:1,resource:{buffer:w}},
+   {binding:2,resource:{buffer:b}},
+   {binding:3,resource:{buffer:y}},
+   {binding:4,resource:{buffer:params}}
+  ]
+ });
+
+ const encoder=device.createCommandEncoder();
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bindGroup);
+ pass.dispatchWorkgroups(Math.ceil(total/64));
+
+ pass.end();
+
+ encoder.copyBufferToBuffer(y,0,readback,0,bytes);
+
+ device.queue.submit([encoder.finish()]);
+ await device.queue.onSubmittedWorkDone();
+
+ await readback.mapAsync(GPUMapMode.READ);
+
+ const result=new Float32Array(
+  readback.getMappedRange().slice(0)
+ );
+
+ readback.unmap();
+
+ x.destroy();
+ w.destroy();
+ b.destroy();
+ y.destroy();
+ params.destroy();
+ readback.destroy();
+
+ return result;
+}
+
+/* =========================
+   Deterministic Input
+========================= */
+
+function makeInput(seed){
+ const out=new Float32Array(ROWS*DIM);
+ let state=seed>>>0;
+
+ for(let i=0;i<out.length;i++){
+  state=(Math.imul(state,1664525)+1013904223)>>>0;
+  const v=state/4294967296;
+  out[i]=(v-0.5)*2;
+ }
+
+ return out;
+}
+
+/* =========================
+   Compare
+========================= */
+
+function compare(cpu,gpu){
+ let max=0;
+ let sum=0;
+ let nan=0;
+ let inf=0;
+
+ for(let i=0;i<cpu.length;i++){
+  if(Number.isNaN(gpu[i]))nan++;
+  if(!Number.isFinite(gpu[i]))inf++;
+
+  const d=Math.abs(cpu[i]-gpu[i]);
+  if(d>max)max=d;
+  sum+=d*d;
+ }
+
+ return {
+  max,
+  rms:Math.sqrt(sum/cpu.length),
+  nan,
+  inf,
+  pass:max<0.0001&&nan===0&&inf===0
+ };
+}
+
+/* =========================
+   Main Test
+========================= */
+
+async function runTest(){
+ $("run").disabled=true;
+ clearLog();
+
+ try{
+  log("========== DreamLite V6.80 ==========");
+  log("文件："+modelFile.name);
+  log("文件大小："+modelFile.size+" bytes");
+  log("");
+
+  log("========== WebGPU 初始化 ==========");
+
+  const adapter=await initGPU();
+  const info=await adapter.requestAdapterInfo();
+
+  log("GPU初始化成功");
+  log("GPU："+(info.description||info.device||"WebGPU"));
+  log("LayerNorm维度："+DIM);
+  log("输入Shape：["+ROWS+","+DIM+"]");
+  log("epsilon："+EPS);
+  log("");
+
+  const block=Number($("block").value);
+
+  log("========== 真实权重读取 ==========");
+  log("Transformer Block："+block);
+
+  const names=["norm1","norm2","norm3"];
+  let passed=0;
+
+  for(let i=0;i<names.length;i++){
+   const name=names[i];
+
+   log("");
+   log("---------- "+name+" ----------");
+
+   const norm=await loadNorm(block,name);
+
+   log("Weight："+norm.weightName);
+   log("Bias："+norm.biasName);
+   log("Weight元素："+norm.weight.length);
+   log("Bias元素："+norm.bias.length);
+
+   const input=makeInput(20261228+i*100);
+
+   log("CPU LayerNorm计算中...");
+   const t0=performance.now();
+
+   const cpu=cpuLayerNorm(
+    input,norm.weight,norm.bias,
+    ROWS,DIM,EPS
+   );
+
+   const cpuTime=performance.now()-t0;
+
+   log("GPU LayerNorm计算中...");
+   const t1=performance.now();
+
+   const gpu=await gpuLayerNorm(
+    input,norm.weight,norm.bias
+   );
+
+   const gpuTime=performance.now()-t1;
+
+   const result=compare(cpu,gpu);
+
+   log("CPU耗时："+cpuTime.toFixed(2)+" ms");
+   log("GPU耗时："+gpuTime.toFixed(2)+" ms");
+   log("最大绝对误差："+result.max);
+   log("RMS误差："+result.rms);
+   log("NaN："+result.nan);
+   log("Inf："+result.inf);
+
+   if(result.pass){
+    log("结果：PASS");
+    passed++;
+   }else{
+    log("结果：FAIL");
+   }
+  }
+
+  log("");
+  log("========== V6.80 最终报告 ==========");
+  log("真实权重测试："+passed+"/3");
+
+  if(passed===3){
+   log("三组LayerNorm CPU/GPU对照全部PASS");
+   log("V6.80 RESULT：PASS");
+  }else{
+   log("存在未通过的LayerNorm测试");
+   log("V6.80 RESULT：FAIL");
+  }
+
+  log("");
+  log("注意：输入为合成数据。");
+  log("本测试只验证真实LayerNorm权重的GPU计算，");
+  log("不代表完整Transformer Block已经通过。");
+
+ }catch(e){
+  log("");
+  log("========== ERROR ==========");
+  log(e.stack||e.message||String(e));
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+/* =========================
+   File Selection
+========================= */
+
+$("file").addEventListener("change",async e=>{
+ const file=e.target.files[0];
+ if(!file)return;
+
+ $("run").disabled=true;
+ modelFile=file;
+ header=null;
+
+ $("fileInfo").textContent=
+  file.name+" · "+formatBytes(file.size);
+
+ clearLog();
+
+ try{
+  log("正在解析Safetensors Header...");
+  const info=await parseHeader(file);
+
+  log("Header解析成功");
+  log("Header长度："+info.headerLength);
+  log("数据区起点："+dataStart);
+  log("Tensor数量："+info.tensorCount);
+
+  const prefix=
+   "down_blocks.1.attentions.0.transformer_blocks.0.";
+
+  for(const n of ["norm1","norm2","norm3"]){
+   log(n+" weight："+(header[prefix+n+".weight"]?"找到":"未找到"));
+   log(n+" bias："+(header[prefix+n+".bias"]?"找到":"未找到"));
+  }
+
+  $("run").disabled=false;
+
+ }catch(err){
+  log("文件解析失败："+(err.message||err));
+  $("run").disabled=true;
+ }
+});
+
+$("run").addEventListener("click",runTest);
+
+</script>
+</body>
+</html>
