@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>DreamLite V6.74 GEGLU FFN FIXED</title>
+<title>DreamLite V6.74.1 Shader Diagnostic</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;padding:18px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
@@ -15,11 +15,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#191725;padding:14px;
 </head>
 <body>
 
-<h2>DreamLite V6.74 FIXED</h2>
-<p>Norm3 · FFN Linear · GEGLU · Second Linear · GPU验证</p>
+<h2>DreamLite V6.74.1</h2>
+<p>FFN · GEGLU · Shader逐项诊断</p>
 
 <input id="file" type="file" accept=".safetensors">
-<button id="run">开始 V6.74 GPU测试</button>
+<button id="run">开始 V6.74.1 GPU测试</button>
 <pre id="log">等待选择 diffusion_pytorch_model.safetensors</pre>
 
 <script>
@@ -38,8 +38,13 @@ const EXPANDED=3072;
 let device=null;
 let buffers=[];
 
-function log(s){out.textContent+=s+"\n";}
-function fail(s){throw Error(s);}
+function log(s){
+ out.textContent+=s+"\n";
+}
+
+function fail(s){
+ throw Error(s);
+}
 
 function inputData(n,scale){
  const a=new Float32Array(n);
@@ -68,6 +73,10 @@ function f16(h){
  return s*Math.pow(2,e-15)*(1+m/1024);
 }
 
+/* =========================
+   Safetensors读取
+========================= */
+
 async function loadWeights(file){
 
  const ab=await file.arrayBuffer();
@@ -75,7 +84,9 @@ async function loadWeights(file){
 
  const hl=Number(dv.getBigUint64(0,true));
 
- if(!hl||hl>ab.byteLength-8)fail("Header长度错误");
+ if(!hl||hl>ab.byteLength-8){
+  fail("Header长度错误");
+ }
 
  const header=JSON.parse(
   new TextDecoder().decode(new Uint8Array(ab,8,hl))
@@ -102,9 +113,13 @@ async function loadWeights(file){
 
   let bytes;
 
-  if(t.dtype==="BF16"||t.dtype==="F16")bytes=2;
-  else if(t.dtype==="F32")bytes=4;
-  else fail("不支持dtype："+t.dtype);
+  if(t.dtype==="BF16"||t.dtype==="F16"){
+   bytes=2;
+  }else if(t.dtype==="F32"){
+   bytes=4;
+  }else{
+   fail("不支持dtype："+t.dtype);
+  }
 
   if(start<base||end>ab.byteLength||end-start!==n*bytes){
    fail("数据范围或长度错误："+key);
@@ -122,7 +137,9 @@ async function loadWeights(file){
     a[i]=dv.getFloat32(start+i*4,true);
    }
 
-   if(!Number.isFinite(a[i]))fail("权重NaN/Inf："+key);
+   if(!Number.isFinite(a[i])){
+    fail("权重NaN/Inf："+key);
+   }
   }
 
   log("读取："+name);
@@ -142,7 +159,9 @@ async function loadWeights(file){
  };
 }
 
-/* CPU LayerNorm */
+/* =========================
+   CPU LayerNorm
+========================= */
 
 function normCPU(x,w,b){
 
@@ -153,7 +172,9 @@ function normCPU(x,w,b){
   const base=s*HIDDEN;
   let mean=0;
 
-  for(let i=0;i<HIDDEN;i++)mean+=x[base+i];
+  for(let i=0;i<HIDDEN;i++){
+   mean+=x[base+i];
+  }
 
   mean/=HIDDEN;
 
@@ -176,7 +197,9 @@ function normCPU(x,w,b){
  return y;
 }
 
-/* CPU Linear */
+/* =========================
+   CPU Linear
+========================= */
 
 function linearCPU(x,w,bias,seq,ci,co){
 
@@ -200,7 +223,9 @@ function linearCPU(x,w,bias,seq,ci,co){
  return y;
 }
 
-/* CPU GELU */
+/* =========================
+   CPU GELU
+========================= */
 
 function erfCPU(x){
 
@@ -228,7 +253,9 @@ function geluCPU(x){
  return 0.5*x*(1+erfCPU(x/Math.SQRT2));
 }
 
-/* CPU GEGLU */
+/* =========================
+   CPU GEGLU
+========================= */
 
 function gegluCPU(x){
 
@@ -249,12 +276,16 @@ function gegluCPU(x){
  return y;
 }
 
-/* GPU Buffer */
+/* =========================
+   GPU Buffer
+========================= */
 
 function gpuBuffer(data){
 
+ const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+
  const b=device.createBuffer({
-  size:Math.max(4,Math.ceil(data.byteLength/4)*4),
+  size:size,
   usage:GPUBufferUsage.STORAGE|
         GPUBufferUsage.COPY_DST|
         GPUBufferUsage.COPY_SRC
@@ -262,6 +293,7 @@ function gpuBuffer(data){
 
  device.queue.writeBuffer(b,0,data);
  buffers.push(b);
+
  return b;
 }
 
@@ -269,26 +301,133 @@ function empty(n){
  return gpuBuffer(new Float32Array(n));
 }
 
+/* =========================
+   Shader详细诊断
+========================= */
+
 async function pipeline(code,label){
 
- const module=device.createShaderModule({code});
+ log("\n--------------------------------");
+ log("开始编译："+label);
+ log("--------------------------------");
 
- if(module.getCompilationInfo){
+ let module;
 
-  const info=await module.getCompilationInfo();
-  const errors=info.messages.filter(x=>x.type==="error");
+ try{
 
-  if(errors.length){
-   fail(label+" WGSL错误："+
-    errors.map(x=>x.message).join("; "));
-  }
+  module=device.createShaderModule({
+   label:label,
+   code:code
+  });
+
+  log(label+" ShaderModule已创建");
+
+ }catch(e){
+
+  log(label+" ShaderModule创建失败");
+  log(e.name||"Error");
+  log(e.message||String(e));
+
+  throw e;
  }
 
- return device.createComputePipeline({
-  layout:"auto",
-  compute:{module,entryPoint:"main"}
- });
+ /* WGSL编译信息 */
+
+ try{
+
+  if(module.getCompilationInfo){
+
+   const info=await module.getCompilationInfo();
+
+   log(label+" 编译消息数量："+info.messages.length);
+
+   for(const m of info.messages){
+
+    log(
+     "["+m.type+"] "+
+     "行："+m.lineNum+
+     " 列："+m.linePos+
+     " "+m.message
+    );
+   }
+
+   const errors=info.messages.filter(
+    x=>x.type==="error"
+   );
+
+   if(errors.length){
+    fail(label+" WGSL编译失败");
+   }
+
+  }else{
+
+   log("当前浏览器没有getCompilationInfo接口");
+  }
+
+ }catch(e){
+
+  log(label+" 编译信息检查失败："+e.message);
+  throw e;
+ }
+
+ /* Pipeline验证 */
+
+ try{
+
+  device.pushErrorScope("validation");
+
+  let p;
+
+  if(device.createComputePipelineAsync){
+
+   p=await device.createComputePipelineAsync({
+    label:label,
+    layout:"auto",
+    compute:{
+     module:module,
+     entryPoint:"main"
+    }
+   });
+
+  }else{
+
+   p=device.createComputePipeline({
+    label:label,
+    layout:"auto",
+    compute:{
+     module:module,
+     entryPoint:"main"
+    }
+   });
+  }
+
+  const validationError=await device.popErrorScope();
+
+  if(validationError){
+
+   log(label+" Pipeline验证失败");
+   log(validationError.message);
+
+   throw Error(validationError.message);
+  }
+
+  log(label+" Pipeline创建成功");
+
+  return p;
+
+ }catch(e){
+
+  log(label+" Pipeline创建异常");
+  log("类型："+(e.name||"Error"));
+  log("原因："+(e.message||String(e)));
+
+  throw e;
+ }
 }
+
+/* =========================
+   Bind Group
+========================= */
 
 function bind(p,bs){
 
@@ -301,42 +440,61 @@ function bind(p,bs){
  });
 }
 
-function dispatch(p,bs,n){
+/* =========================
+   GPU Dispatch
+========================= */
+
+function dispatch(p,bs,n,label){
+
+ log("执行GPU阶段："+label);
 
  const e=device.createCommandEncoder();
+
  const pass=e.beginComputePass();
 
  pass.setPipeline(p);
  pass.setBindGroup(0,bind(p,bs));
  pass.dispatchWorkgroups(n);
+
  pass.end();
 
  device.queue.submit([e.finish()]);
 }
 
+/* =========================
+   GPU Readback
+========================= */
+
 async function readGPU(b,n){
 
  const r=device.createBuffer({
   size:n*4,
-  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+  usage:GPUBufferUsage.COPY_DST|
+        GPUBufferUsage.MAP_READ
  });
 
  buffers.push(r);
 
  const e=device.createCommandEncoder();
+
  e.copyBufferToBuffer(b,0,r,0,n*4);
 
  device.queue.submit([e.finish()]);
 
  await r.mapAsync(GPUMapMode.READ);
 
- const a=new Float32Array(r.getMappedRange().slice(0));
+ const a=new Float32Array(
+  r.getMappedRange().slice(0)
+ );
+
  r.unmap();
 
  return a;
 }
 
-/* Norm WGSL */
+/* =========================
+   Norm WGSL
+========================= */
 
 function normWG(){
 
@@ -350,9 +508,13 @@ function normWG(){
 fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let s=id.x;
- if(s>=16u){return;}
+
+ if(s>=16u){
+  return;
+ }
 
  let base=s*512u;
+
  var mean=0.0;
 
  for(var i=0u;i<512u;i=i+1u){
@@ -369,6 +531,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
  }
 
  variance=variance/512.0;
+
  let inv=inverseSqrt(variance+0.00001);
 
  for(var i=0u;i<512u;i=i+1u){
@@ -377,7 +540,10 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 }`;
 }
 
-/* 修复后的第一层Linear：512 → 3072 */
+/* =========================
+   FFN第一层
+   512 → 3072
+========================= */
 
 function firstLinearWG(){
 
@@ -391,7 +557,10 @@ function firstLinearWG(){
 fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let index=id.x;
- if(index>=49152u){return;}
+
+ if(index>=49152u){
+  return;
+ }
 
  let s=index/3072u;
  let o=index%3072u;
@@ -409,7 +578,10 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 }`;
 }
 
-/* GEGLU WGSL */
+/* =========================
+   GEGLU
+   3072 → 1536
+========================= */
 
 function gegluWG(){
 
@@ -447,7 +619,10 @@ fn gelu(x:f32)->f32{
 fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let index=id.x;
- if(index>=24576u){return;}
+
+ if(index>=24576u){
+  return;
+ }
 
  let s=index/1536u;
  let i=index%1536u;
@@ -460,7 +635,10 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 }`;
 }
 
-/* 第二层Linear：1536 → 512 */
+/* =========================
+   FFN第二层
+   1536 → 512
+========================= */
 
 function secondLinearWG(){
 
@@ -474,7 +652,10 @@ function secondLinearWG(){
 fn main(@builtin(global_invocation_id) id:vec3<u32>){
 
  let index=id.x;
- if(index>=8192u){return;}
+
+ if(index>=8192u){
+  return;
+ }
 
  let s=index/512u;
  let o=index%512u;
@@ -492,7 +673,9 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
 }`;
 }
 
-/* 比较 */
+/* =========================
+   CPU GPU比较
+========================= */
 
 function compare(name,a,b){
 
@@ -532,7 +715,9 @@ function compare(name,a,b){
  return pass;
 }
 
-/* 主流程 */
+/* =========================
+   主流程
+========================= */
 
 async function run(){
 
@@ -542,53 +727,79 @@ async function run(){
  try{
 
   const file=$("file").files[0];
-  if(!file)fail("请先选择模型文件");
 
-  log("========== DreamLite V6.74 FIXED ==========");
+  if(!file){
+   fail("请先选择模型文件");
+  }
+
+  log("========== DreamLite V6.74.1 ==========");
   log("文件："+file.name);
   log("文件大小："+file.size+" bytes");
 
+  /* 权重 */
+
+  log("\n========== 读取真实FFN权重 ==========");
+
   const w=await loadWeights(file);
 
-  if(!navigator.gpu)fail("浏览器不支持WebGPU");
+  /* WebGPU */
+
+  if(!navigator.gpu){
+   fail("浏览器不支持WebGPU");
+  }
 
   const adapter=await navigator.gpu.requestAdapter();
-  if(!adapter)fail("无法取得GPU");
+
+  if(!adapter){
+   fail("无法取得GPU Adapter");
+  }
 
   device=await adapter.requestDevice();
 
-  log("\nGPU：Apple GPU");
+  log("\n========== GPU信息 ==========");
   log("maxBufferSize："+device.limits.maxBufferSize);
   log("maxStorageBufferBindingSize："+
       device.limits.maxStorageBufferBindingSize);
+
+  /* 输入 */
 
   const input=inputData(SEQ*HIDDEN,.05);
 
   log("\n输入Hidden：[1,16,512]");
   log("输入为合成数据");
 
+  /* CPU */
+
   log("\n========== CPU参考计算 ==========");
 
-  const normRef=normCPU(input,w.norm3,w.norm3Bias);
+  const normRef=normCPU(
+   input,w.norm3,w.norm3Bias
+  );
+
+  log("CPU Norm3完成");
 
   const firstRef=linearCPU(
    normRef,w.ff1,w.ff1Bias,SEQ,512,3072
   );
 
+  log("CPU FFN第一层完成");
+
   const gegluRef=gegluCPU(firstRef);
+
+  log("CPU GEGLU完成");
 
   const secondRef=linearCPU(
    gegluRef,w.ff2,w.ff2Bias,SEQ,1536,512
   );
 
-  log("CPU Norm3完成");
-  log("CPU FFN第一层完成");
-  log("CPU GEGLU完成");
   log("CPU FFN第二层完成");
+
+  /* Buffer */
 
   log("\n========== GPU Buffer ==========");
 
   const bi=gpuBuffer(input);
+
   const bnw=gpuBuffer(w.norm3);
   const bnb=gpuBuffer(w.norm3Bias);
 
@@ -603,70 +814,122 @@ async function run(){
   const bgeglu=empty(24576);
   const bsecond=empty(8192);
 
-  log("\n========== 编译WGSL ==========");
+  log("GPU Buffer创建完成");
 
-  const pn=await pipeline(normWG(),"Norm3");
-  const p1=await pipeline(firstLinearWG(),"FFN第一层");
-  const pg=await pipeline(gegluWG(),"GEGLU");
-  const p2=await pipeline(secondLinearWG(),"FFN第二层");
+  /* Shader编译 */
 
-  log("4个Shader全部编译成功");
+  log("\n========== 逐项编译WGSL ==========");
+
+  const pn=await pipeline(
+   normWG(),
+   "Norm3"
+  );
+
+  const p1=await pipeline(
+   firstLinearWG(),
+   "FFN第一层"
+  );
+
+  const pg=await pipeline(
+   gegluWG(),
+   "GEGLU"
+  );
+
+  const p2=await pipeline(
+   secondLinearWG(),
+   "FFN第二层"
+  );
+
+  log("\n4个Shader全部编译成功");
+
+  /* GPU执行 */
 
   log("\n========== GPU连续执行 ==========");
 
-  dispatch(pn,[bi,bnw,bnb,bnorm],16);
+  dispatch(
+   pn,
+   [bi,bnw,bnb,bnorm],
+   16,
+   "Norm3"
+  );
 
   dispatch(
    p1,
    [bnorm,bw1,bb1,bfirst],
-   Math.ceil(49152/64)
+   Math.ceil(49152/64),
+   "FFN第一层"
   );
 
   dispatch(
    pg,
    [bfirst,bgeglu],
-   Math.ceil(24576/64)
+   Math.ceil(24576/64),
+   "GEGLU"
   );
 
   dispatch(
    p2,
    [bgeglu,bw2,bb2,bsecond],
-   Math.ceil(8192/64)
+   Math.ceil(8192/64),
+   "FFN第二层"
   );
 
   await device.queue.onSubmittedWorkDone();
 
   log("GPU连续执行完成");
 
+  /* GPU读取 */
+
   const normGPU=await readGPU(bnorm,8192);
+
   const firstGPU=await readGPU(bfirst,49152);
+
   const gegluGPU=await readGPU(bgeglu,24576);
+
   const secondGPU=await readGPU(bsecond,8192);
+
+  /* 对照 */
 
   log("\n========== CPU / GPU 对照 ==========");
 
   const results=[];
 
-  results.push(compare("Norm3",normRef,normGPU));
-  results.push(compare("FFN第一层 Linear",firstRef,firstGPU));
-  results.push(compare("GEGLU",gegluRef,gegluGPU));
-  results.push(compare("FFN第二层 Linear",secondRef,secondGPU));
+  results.push(
+   compare("Norm3",normRef,normGPU)
+  );
+
+  results.push(
+   compare("FFN第一层 Linear",firstRef,firstGPU)
+  );
+
+  results.push(
+   compare("GEGLU",gegluRef,gegluGPU)
+  );
+
+  results.push(
+   compare("FFN第二层 Linear",secondRef,secondGPU)
+  );
 
   const passed=results.every(Boolean);
 
-  log("\n========== V6.74 总结 ==========");
+  log("\n========== V6.74.1 总结 ==========");
+
   log("Norm3："+(results[0]?"PASS":"FAIL"));
   log("FFN第一层："+(results[1]?"PASS":"FAIL"));
   log("GEGLU："+(results[2]?"PASS":"FAIL"));
   log("FFN第二层："+(results[3]?"PASS":"FAIL"));
+
   log("最终结果："+(passed?"PASS":"FAIL"));
 
   log("\n========== 架构说明 ==========");
+
   log("第一层：512 → 3072");
   log("GEGLU：3072 → 1536");
   log("第二层：1536 → 512");
+
   log("激活采用GELU erf近似实现。");
-  log("本次只验证候选GEGLU实现，尚未确认模型源码。");
+  log("GEGLU仍是候选实现，尚未由模型源码确认。");
+
   log("尚未验证完整Transformer Block及UNet。");
 
   log("\n注意：输入为合成数据。");
@@ -674,25 +937,37 @@ async function run(){
 
  }catch(e){
 
-  log("\nV6.74错误：\n"+(e.stack||String(e)));
+  log("\n========== V6.74.1详细错误 ==========");
+
+  log("错误类型："+(e.name||"Unknown"));
+
+  log("错误内容："+(e.message||String(e)));
+
+  log("错误堆栈："+(e.stack||"无"));
+
+  log("\n请保留上方最后一个成功的Shader阶段。");
 
  }finally{
 
   for(const b of buffers){
-   try{b.destroy()}catch(e){}
+   try{
+    b.destroy();
+   }catch(e){}
   }
 
   buffers=[];
 
   if(device){
-   try{device.destroy()}catch(e){}
+   try{
+    device.destroy();
+   }catch(e){}
    device=null;
   }
  }
 }
 
 $("run").addEventListener("click",run);
-</script>
 
+</script>
 </body>
 </html>
