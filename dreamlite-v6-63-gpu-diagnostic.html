@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V6.63 GPU诊断</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#211e2d;border:1px solid #393348;
+ border-radius:13px;padding:15px;margin:13px 0
+}
+button,input{
+ width:100%;padding:13px;margin:9px 0;border-radius:9px
+}
+button{
+ background:#a78bfa;color:#171222;
+ border:0;font-weight:bold;font-size:16px
+}
+button:disabled{opacity:.5}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#171521;padding:12px;border-radius:9px;
+ font-size:12px;line-height:1.6;max-height:70vh;overflow:auto
+}
+.note{font-size:12px;color:#bdb2d7;line-height:1.7}
+#status{color:#8fe5ad;font-weight:bold}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V6.63</h2>
+
+<div class="card">
+<b>WebGPU 数据链路专项诊断</b>
+<p class="note">
+测试设备：iPhone WebGPU<br>
+测试内容：BF16转换、Buffer读写、GPU复制、GPU计算、Depthwise卷积。<br>
+模型文件：diffusion_pytorch_model.safetensors
+</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始 V6.63 诊断</button>
+<div id="status">等待选择模型文件</div>
+</div>
+
+<div class="card">
+<b>完整诊断报告</b>
+<pre id="report">等待运行……</pre>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+let device=null;
+let buffers=[];
+
+const PREFIX="down_blocks.1.resnets.0.";
+
+function log(s){
+ $("report").textContent+=s+"\n";
+}
+
+function check(v,s){
+ if(!v)throw new Error(s);
+}
+
+function align(n){
+ return Math.ceil(n/4)*4;
+}
+
+function track(b){
+ buffers.push(b);
+ return b;
+}
+
+function createStorage(data){
+ const b=device.createBuffer({
+  size:align(data.byteLength),
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_SRC|
+        GPUBufferUsage.COPY_DST
+ });
+ device.queue.writeBuffer(b,0,data);
+ return track(b);
+}
+
+function createOutput(count){
+ return track(device.createBuffer({
+  size:align(count*4),
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_SRC|
+        GPUBufferUsage.COPY_DST
+ }));
+}
+
+async function readBuffer(buffer,count){
+ const size=count*4;
+
+ const staging=track(device.createBuffer({
+  size:align(size),
+  usage:GPUBufferUsage.COPY_DST|
+        GPUBufferUsage.MAP_READ
+ }));
+
+ const enc=device.createCommandEncoder();
+ enc.copyBufferToBuffer(buffer,0,staging,0,size);
+ device.queue.submit([enc.finish()]);
+
+ await staging.mapAsync(GPUMapMode.READ);
+
+ const result=new Float32Array(
+  staging.getMappedRange().slice(0,size)
+ );
+
+ staging.unmap();
+ return result;
+}
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ const len=Number(new DataView(first).getBigUint64(0,true));
+
+ check(
+  Number.isSafeInteger(len)&&len>0&&
+  len<64*1024*1024&&len+8<=file.size,
+  "Header长度异常"
+ );
+
+ const header=JSON.parse(
+  new TextDecoder().decode(
+   await file.slice(8,8+len).arrayBuffer()
+  )
+ );
+
+ return{header,dataStart:8+len};
+}
+
+function bf16ToFloat(raw){
+ const src=new Uint16Array(raw);
+ const dst=new Float32Array(src.length);
+ const bits=new Uint32Array(dst.buffer);
+
+ for(let i=0;i<src.length;i++){
+  bits[i]=src[i]<<16;
+ }
+
+ return dst;
+}
+
+async function readWeight(file,p,key,shape){
+ const t=p.header[key];
+
+ check(!!t,"找不到Tensor："+key);
+ check(t.dtype==="BF16","不是BF16："+key);
+ check(
+  JSON.stringify(t.shape)===JSON.stringify(shape),
+  "Shape不符："+key
+ );
+
+ const start=p.dataStart+Number(t.data_offsets[0]);
+ const end=p.dataStart+Number(t.data_offsets[1]);
+
+ const raw=await file.slice(start,end).arrayBuffer();
+
+ check(
+  raw.byteLength===shape.reduce((a,b)=>a*b,1)*2,
+  "权重长度异常："+key
+ );
+
+ const result=bf16ToFloat(raw);
+
+ log("权重："+key);
+ log("Shape："+JSON.stringify(shape));
+ log("Bytes："+raw.byteLength);
+ log("前5个数："+Array.from(result.slice(0,5)).join(", "));
+
+ return result;
+}
+
+function syntheticInput(){
+ const a=new Float32Array(256*8*8);
+
+ for(let i=0;i<a.length;i++){
+  a[i]=Math.sin(i*0.013)*0.1+
+       Math.cos(i*0.007)*0.05;
+ }
+
+ return a;
+}
+
+function cpuDepthwise(input,weight){
+ const C=256,H=8,W=8;
+ const out=new Float32Array(C*H*W);
+
+ for(let c=0;c<C;c++){
+  for(let y=0;y<H;y++){
+   for(let x=0;x<W;x++){
+    let sum=0;
+
+    for(let ky=0;ky<3;ky++){
+     for(let kx=0;kx<3;kx++){
+      const iy=y+ky-1;
+      const ix=x+kx-1;
+
+      if(iy<0||iy>=H||ix<0||ix>=W)continue;
+
+      const wi=c*9+ky*3+kx;
+      const ii=c*64+iy*8+ix;
+
+      sum+=input[ii]*weight[wi];
+     }
+    }
+
+    out[c*64+y*8+x]=sum;
+   }
+  }
+ }
+
+ return out;
+}
+
+function cpuCopy(a){
+ return new Float32Array(a);
+}
+
+function compare(a,b,label,threshold=0.0002){
+ check(a.length===b.length,label+"长度不一致");
+
+ let max=0;
+ let sum=0;
+ let bad=0;
+ let first=-1;
+
+ for(let i=0;i<a.length;i++){
+  const d=Math.abs(a[i]-b[i]);
+
+  if(!Number.isFinite(a[i])||
+     !Number.isFinite(b[i])){
+   bad++;
+   if(first<0)first=i;
+   continue;
+  }
+
+  if(d>max){
+   max=d;
+   if(first<0)first=i;
+  }
+
+  sum+=d*d;
+ }
+
+ const rmse=Math.sqrt(sum/a.length);
+ const pass=bad===0&&max<threshold;
+
+ log("");
+ log("["+label+"]");
+ log("元素："+a.length);
+ log("最大误差："+max);
+ log("RMSE："+rmse);
+ log("NaN/Inf："+bad);
+ log("阈值："+threshold);
+ log("结果："+(pass?"PASS":"FAIL"));
+
+ if(max>=threshold||bad){
+  log("前20个异常样本：");
+
+  let shown=0;
+
+  for(let i=0;i<a.length&&shown<20;i++){
+   const d=Math.abs(a[i]-b[i]);
+
+   if(!Number.isFinite(d)||d>threshold){
+    log(
+     "index="+i+
+     " CPU="+a[i]+
+     " GPU="+b[i]+
+     " diff="+d
+    );
+    shown++;
+   }
+  }
+ }
+
+ return pass;
+}
+
+const copyWGSL=`
+@group(0) @binding(0)
+var<storage,read> inputData:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read_write> outputData:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;
+ if(i>=16384u){return;}
+ outputData[i]=inputData[i];
+}
+`;
+
+const addWGSL=`
+@group(0) @binding(0)
+var<storage,read> inputData:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read_write> outputData:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;
+ if(i>=16384u){return;}
+ outputData[i]=inputData[i]+1.0;
+}
+`;
+
+const depthWGSL=`
+@group(0) @binding(0)
+var<storage,read> inputData:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> weightData:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read_write> outputData:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;
+
+ if(i>=16384u){return;}
+
+ let hw=64u;
+ let c=i/hw;
+ let p=i%hw;
+ let y=p/8u;
+ let x=p%8u;
+
+ var sum=0.0;
+
+ for(var ky=0u;ky<3u;ky++){
+  for(var kx=0u;kx<3u;kx++){
+   let iy=i32(y)+i32(ky)-1;
+   let ix=i32(x)+i32(kx)-1;
+
+   if(iy>=0&&iy<8&&ix>=0&&ix<8){
+    let wi=c*9u+ky*3u+kx;
+    let ii=c*64u+u32(iy)*8u+u32(ix);
+
+    sum+=inputData[ii]*weightData[wi];
+   }
+  }
+ }
+
+ outputData[i]=sum;
+}
+`;
+
+function makePipeline(code){
+ const module=device.createShaderModule({code});
+
+ return device.createComputePipeline({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+}
+
+function dispatch(p,entries,count){
+ const bg=device.createBindGroup({
+  layout:p.getBindGroupLayout(0),
+  entries
+ });
+
+ const enc=device.createCommandEncoder();
+ const pass=enc.beginComputePass();
+
+ pass.setPipeline(p);
+ pass.setBindGroup(0,bg);
+ pass.dispatchWorkgroups(Math.ceil(count/64));
+ pass.end();
+
+ device.queue.submit([enc.finish()]);
+}
+
+async function run(){
+ $("run").disabled=true;
+ $("report").textContent="";
+ buffers=[];
+
+ try{
+  const file=$("file").files[0];
+  check(!!file,"请先选择模型文件");
+
+  log("========== DreamLite V6.63 ==========");
+  log("文件："+file.name);
+  log("大小："+file.size);
+
+  $("status").textContent="解析Safetensors……";
+
+  const parsed=await readHeader(file);
+  log("Header解析成功");
+  log("Tensor数量："+Object.keys(parsed.header).length);
+
+  $("status").textContent="读取真实BF16权重……";
+
+  const dw=await readWeight(
+   file,parsed,
+   PREFIX+"conv1.depthwise.weight",
+   [256,1,3,3]
+  );
+
+  const input=syntheticInput();
+
+  log("");
+  log("========== GPU设备 ==========");
+
+  check(!!navigator.gpu,"不支持WebGPU");
+
+  const adapter=await navigator.gpu.requestAdapter();
+  check(!!adapter,"GPU Adapter获取失败");
+
+  log("Adapter："+(adapter.info?.description||"WebGPU Adapter"));
+  log("maxBufferSize："+adapter.limits.maxBufferSize);
+  log("maxStorageBufferBindingSize："+adapter.limits.maxStorageBufferBindingSize);
+
+  device=await adapter.requestDevice();
+
+  const inputBuffer=createStorage(input);
+  const weightBuffer=createStorage(dw);
+
+  log("");
+  log("========== 测试1：Input Buffer回读 ==========");
+
+  await device.queue.onSubmittedWorkDone();
+
+  const inputBack=await readBuffer(inputBuffer,input.length);
+  const p1=compare(input,inputBack,"Input Buffer回读",0);
+
+  log("");
+  log("========== 测试2：Weight Buffer回读 ==========");
+
+  const weightBack=await readBuffer(weightBuffer,dw.length);
+  const p2=compare(dw,weightBack,"Weight Buffer回读",0);
+
+  log("");
+  log("========== 测试3：GPU复制 ==========");
+
+  const copyOut=createOutput(input.length);
+  const copyPipeline=makePipeline(copyWGSL);
+
+  dispatch(copyPipeline,[
+   {binding:0,resource:{buffer:inputBuffer}},
+   {binding:1,resource:{buffer:copyOut}}
+  ],input.length);
+
+  await device.queue.onSubmittedWorkDone();
+
+  const copyBack=await readBuffer(copyOut,input.length);
+  const p3=compare(input,copyBack,"GPU Copy",0);
+
+  log("");
+  log("========== 测试4：GPU加法 ==========");
+
+  const addOut=createOutput(input.length);
+  const addPipeline=makePipeline(addWGSL);
+
+  dispatch(addPipeline,[
+   {binding:0,resource:{buffer:inputBuffer}},
+   {binding:1,resource:{buffer:addOut}}
+  ],input.length);
+
+  await device.queue.onSubmittedWorkDone();
+
+  const addBack=await readBuffer(addOut,input.length);
+  const expectedAdd=new Float32Array(input.length);
+
+  for(let i=0;i<input.length;i++){
+   expectedAdd[i]=input[i]+1;
+  }
+
+  const p4=compare(expectedAdd,addBack,"GPU Add",0.000001);
+
+  log("");
+  log("========== 测试5：Depthwise卷积 ==========");
+
+  const cpu=cpuDepthwise(input,dw);
+  const depthOut=createOutput(input.length);
+  const depthPipeline=makePipeline(depthWGSL);
+
+  dispatch(depthPipeline,[
+   {binding:0,resource:{buffer:inputBuffer}},
+   {binding:1,resource:{buffer:weightBuffer}},
+   {binding:2,resource:{buffer:depthOut}}
+  ],input.length);
+
+  await device.queue.onSubmittedWorkDone();
+
+  const gpu=await readBuffer(depthOut,input.length);
+  const p5=compare(cpu,gpu,"Depthwise CPU/GPU",0.0002);
+
+  log("");
+  log("========== 最终诊断 ==========");
+
+  log("Input Buffer："+(p1?"PASS":"FAIL"));
+  log("Weight Buffer："+(p2?"PASS":"FAIL"));
+  log("GPU Copy："+(p3?"PASS":"FAIL"));
+  log("GPU Add："+(p4?"PASS":"FAIL"));
+  log("Depthwise："+(p5?"PASS":"FAIL"));
+
+  if(!p1||!p2){
+   log("结论：优先检查Buffer数据写入或回读链路。");
+  }else if(!p3||!p4){
+   log("结论：GPU基础计算或GPU数据回传存在问题。");
+  }else if(!p5){
+   log("结论：基础Buffer和GPU计算正常，问题集中在卷积计算路径。");
+  }else{
+   log("结论：本次数据链路和卷积测试全部通过。");
+  }
+
+  log("");
+  log("说明：");
+  log("1. 使用真实模型BF16 Depthwise权重。");
+  log("2. 输入数据是合成数据。");
+  log("3. GPU结果通过独立Buffer回读。");
+  log("4. 本测试不代表完整ResNet或UNet通过。");
+  log("5. 未执行完整模型推理。");
+
+  $("status").textContent="V6.63诊断完成";
+
+ }catch(e){
+  log("");
+  log("[异常]");
+  log(e.stack||e.message||String(e));
+  $("status").textContent="诊断中断";
+ }finally{
+  for(const b of buffers){
+   try{b.destroy()}catch(e){}
+  }
+
+  buffers=[];
+
+  if(device){
+   try{device.destroy()}catch(e){}
+   device=null;
+  }
+
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ const value=$("report").textContent;
+
+ try{
+  await navigator.clipboard.writeText(value);
+ }catch(e){
+  const t=document.createElement("textarea");
+  t.value=value;
+  document.body.appendChild(t);
+  t.select();
+  document.execCommand("copy");
+  t.remove();
+ }
+
+ $("status").textContent="报告已复制";
+});
+</script>
+</body>
+</html>
