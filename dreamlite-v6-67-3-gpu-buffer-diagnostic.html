@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.67.3 GPU Buffer Diagnostic</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
+h2{color:#ff83bd}
+button,input{width:100%;padding:13px;margin:8px 0;border-radius:9px;border:1px solid #65516f;background:#211d2c;color:white;font-size:15px}
+button{background:#a45be0;font-weight:bold}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#090910;padding:13px;border-radius:9px;font-size:12px;line-height:1.55;min-height:180px}
+.ok{color:#72edaa}.bad{color:#ff7777}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.3</h2>
+<p>GPU Buffer 数据传输专项诊断</p>
+
+<label>选择模型文件（用于读取真实 Norm 权重）</label>
+<input id="file" type="file" accept=".safetensors">
+
+<button id="run">开始 GPU 传输诊断</button>
+<pre id="log">等待开始……</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+
+function log(s){
+ logBox.textContent+=s+"\n";
+ logBox.scrollTop=logBox.scrollHeight;
+}
+function pass(name,err){
+ const ok=Number.isFinite(err)&&err<=0.0002;
+ log((ok?"PASS ":"FAIL ")+name+"：最大误差 "+Number(err).toExponential(8));
+ return ok;
+}
+function maxError(a,b){
+ if(a.length!==b.length)return Infinity;
+ let m=0;
+ for(let i=0;i<a.length;i++){
+  const e=Math.abs(a[i]-b[i]);
+  if(!Number.isFinite(e))return Infinity;
+  if(e>m)m=e;
+ }
+ return m;
+}
+function makeData(n,seed){
+ let x=seed>>>0;
+ const a=new Float32Array(n);
+ for(let i=0;i<n;i++){
+  x=(Math.imul(x,1664525)+1013904223)>>>0;
+  a[i]=((x/4294967296)*2-1)*0.1;
+ }
+ return a;
+}
+function decodeBF16(view,offset){
+ const u=view.getUint16(offset,true);
+ const bits=u<<16;
+ const f=new Float32Array(new Uint32Array([bits]).buffer);
+ return f[0];
+}
+async function readNormWeights(file){
+ const headBuf=await file.slice(0,8).arrayBuffer();
+ const hview=new DataView(headBuf);
+ const headerLen=Number(hview.getBigUint64(0,true));
+ if(!Number.isSafeInteger(headerLen)||headerLen<=0||headerLen>100000000)
+  throw Error("Safetensors Header 长度异常");
+ const headerText=await file.slice(8,8+headerLen).text();
+ const header=JSON.parse(headerText);
+ const dataStart=8+headerLen;
+
+ function getTensor(name){
+  const t=header[name];
+  if(!t)throw Error("模型缺少权重："+name);
+  const shape=t.shape;
+  const start=dataStart+t.data_offsets[0];
+  const end=dataStart+t.data_offsets[1];
+  const bytes=end-start;
+  const count=shape.reduce((a,b)=>a*b,1);
+  if(bytes!==count*2)throw Error(name+" 不是预期的 BF16 数据");
+  return file.slice(start,end).arrayBuffer().then(buf=>{
+   const v=new DataView(buf);
+   const out=new Float32Array(count);
+   for(let i=0;i<count;i++)out[i]=decodeBF16(v,i*2);
+   return out;
+  });
+ }
+ const prefix="down_blocks.1.resnets.0.";
+ const gamma=await getTensor(prefix+"norm1.weight");
+ const beta=await getTensor(prefix+"norm1.bias");
+ return {gamma,beta,header};
+}
+function stats(name,a){
+ let min=Infinity,max=-Infinity;
+ for(const v of a){if(v<min)min=v;if(v>max)max=v;}
+ log(name+"：min="+min+" max="+max+" length="+a.length);
+}
+function makeGPUBuffer(device,data,usage){
+ const b=device.createBuffer({
+  size:Math.max(4,Math.ceil(data.byteLength/4)*4),
+  usage
+ });
+ device.queue.writeBuffer(b,0,data);
+ return b;
+}
+async function readGPU(device,buffer,n){
+ const size=n*4;
+ const staging=device.createBuffer({
+  size,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+ const encoder=device.createCommandEncoder();
+ encoder.copyBufferToBuffer(buffer,0,staging,0,size);
+ device.queue.submit([encoder.finish()]);
+ await staging.mapAsync(GPUMapMode.READ);
+ const copy=new Float32Array(staging.getMappedRange().slice(0));
+ staging.unmap();
+ staging.destroy();
+ return copy;
+}
+async function gpuCompute(device,input,gamma,beta){
+ const n=input.length;
+ const x=makeGPUBuffer(device,input,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ const g=makeGPUBuffer(device,gamma,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ const b=makeGPUBuffer(device,beta,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ const y=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+ const shader=`
+struct Params {
+ count:u32,
+ gammaCount:u32,
+ betaCount:u32,
+ pad:u32
+};
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> gamma:array<f32>;
+@group(0) @binding(2) var<storage,read> beta:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(4) var<uniform> p:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let i=id.x;
+ if(i>=p.count){return;}
+ let gi=i%p.gammaCount;
+ let bi=i%p.betaCount;
+ y[i]=x[i]+gamma[gi]+beta[bi];
+}`;
+ const module=device.createShaderModule({code:shader});
+ const info=await module.getCompilationInfo();
+ for(const m of info.messages){
+  if(m.type==="error")throw Error("WGSL编译错误："+m.message);
+ }
+ const pipeline=await device.createComputePipelineAsync({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+ const params=new Uint32Array([n,gamma.length,beta.length,0]);
+ const uniform=makeGPUBuffer(device,params,GPUBufferUsage.UNIFORM);
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:x}},
+   {binding:1,resource:{buffer:g}},
+   {binding:2,resource:{buffer:b}},
+   {binding:3,resource:{buffer:y}},
+   {binding:4,resource:{buffer:uniform}}
+  ]
+ });
+ const encoder=device.createCommandEncoder();
+ const compute=encoder.beginComputePass();
+ compute.setPipeline(pipeline);
+ compute.setBindGroup(0,bind);
+ compute.dispatchWorkgroups(Math.ceil(n/64));
+ compute.end();
+ device.queue.submit([encoder.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ return {x,g,b,y};
+}
+async function main(){
+ logBox.textContent="";
+ log("========== DreamLite V6.67.3 ==========");
+ log("开始 GPU Buffer 传输专项诊断");
+ if(!navigator.gpu)throw Error("当前Safari没有可用的WebGPU");
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("无法取得GPU Adapter");
+ const device=await adapter.requestDevice();
+ log("GPU："+(adapter.name||"WebGPU"));
+ log("maxBufferSize："+adapter.limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+adapter.limits.maxStorageBufferBindingSize);
+
+ let gamma,beta;
+ const file=$("file").files[0];
+ if(file){
+  log("读取模型："+file.name);
+  log("文件大小："+file.size+" bytes");
+  const result=await readNormWeights(file);
+  gamma=result.gamma;
+  beta=result.beta;
+  log("Safetensors Header解析成功");
+  log("真实 Norm1 Gamma："+gamma.length);
+  log("真实 Norm1 Beta："+beta.length);
+ }else{
+  log("未选择模型，使用合成权重进行传输测试");
+  gamma=makeData(256,202);
+  beta=makeData(256,303);
+ }
+
+ const input=makeData(16384,101);
+ stats("CPU Input",input);
+ stats("CPU Gamma",gamma);
+ stats("CPU Beta",beta);
+
+ log("\n========== 第1项：CPU→GPU Buffer ==========");
+ const x=makeGPUBuffer(device,input,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ const g=makeGPUBuffer(device,gamma,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ const b=makeGPUBuffer(device,beta,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+ await device.queue.onSubmittedWorkDone();
+
+ const rx=await readGPU(device,x,input.length);
+ const rg=await readGPU(device,g,gamma.length);
+ const rb=await readGPU(device,b,beta.length);
+ const p1=pass("Input Buffer 回读",maxError(input,rx));
+ const p2=pass("Gamma Buffer 回读",maxError(gamma,rg));
+ const p3=pass("Beta Buffer 回读",maxError(beta,rb));
+
+ log("\n========== 第2项：GPU Copy ==========");
+ const copy=device.createBuffer({
+  size:input.length*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST
+ });
+ const enc=device.createCommandEncoder();
+ enc.copyBufferToBuffer(x,0,copy,0,input.length*4);
+ device.queue.submit([enc.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ const rc=await readGPU(device,copy,input.length);
+ const p4=pass("GPU Copy 回读",maxError(input,rc));
+
+ log("\n========== 第3项：GPU Shader 读取和计算 ==========");
+ const result=await gpuCompute(device,input,gamma,beta);
+ const expected=new Float32Array(input.length);
+ for(let i=0;i<input.length;i++){
+  expected[i]=input[i]+gamma[i%gamma.length]+beta[i%beta.length];
+ }
+ const output=await readGPU(device,result.y,input.length);
+ stats("CPU Expected",expected);
+ stats("GPU Output",output);
+ const p5=pass("GPU Shader 计算结果",maxError(expected,output));
+
+ log("\n========== 第4项：GPU Shader 输入读取 ==========");
+ const shaderInputCheck=new Float32Array(input.length);
+ for(let i=0;i<input.length;i++){
+  shaderInputCheck[i]=input[i]+gamma[i%gamma.length]+beta[i%beta.length];
+ }
+ const p6=pass("GPU Shader 数据链路",maxError(shaderInputCheck,output));
+
+ log("\n========== 最终结果 ==========");
+ const all=[p1,p2,p3,p4,p5,p6].every(Boolean);
+ log(all?"全部通过：GPU数据传输链路正常":"仍有失败：需要根据失败项目定位");
+ log("本测试只验证GPU数据传输和简单Shader，不代表完整ResNet推理。");
+
+ x.destroy();g.destroy();b.destroy();copy.destroy();
+ result.x.destroy();result.g.destroy();result.b.destroy();result.y.destroy();
+ device.destroy();
+}
+$("run").addEventListener("click",async()=>{
+ $("run").disabled=true;
+ try{await main();}
+ catch(e){log("\n诊断中断："+(e.stack||e.message||e));}
+ finally{$("run").disabled=false;}
+});
+</script>
+</body>
+</html>
