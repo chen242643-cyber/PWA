@@ -6,38 +6,49 @@
 <title>DreamLite V6.67 ResNet Full Chain</title>
 <style>
 *{box-sizing:border-box}
-body{margin:0;padding:16px;background:#10111a;color:#eee;font-family:Arial,sans-serif}
-h2{color:#ff83bd;font-size:21px}
-button,input{width:100%;padding:13px;margin:7px 0;border-radius:9px;border:1px solid #555;background:#242638;color:white;font-size:15px}
+body{
+ margin:0;padding:16px;background:#10111a;color:#eee;
+ font-family:Arial,sans-serif
+}
+h2{color:#ff83bd}
+button,input{
+ width:100%;padding:13px;margin:8px 0;
+ border-radius:9px;border:1px solid #555;
+ background:#242638;color:white;font-size:15px
+}
 button{background:#a34e91;border:0;font-weight:bold}
-#log{white-space:pre-wrap;word-break:break-word;background:#080a10;padding:12px;border-radius:10px;font-size:12px;line-height:1.55;min-height:180px}
-.ok{color:#71e6a0}.bad{color:#ff7777}
+#log{
+ white-space:pre-wrap;word-break:break-word;
+ background:#080a10;padding:12px;border-radius:10px;
+ font-size:12px;line-height:1.55;min-height:200px
+}
 </style>
 </head>
 <body>
 
 <h2>DreamLite V6.67</h2>
-<p>Down1 ResNet 连续 GPU 测试</p>
+<p>Down1 ResNet 连续 GPU 测试 · 修复版</p>
 
 <input type="file" id="model" accept=".safetensors">
 <button id="run">开始完整 ResNet 测试</button>
-<div id="log">等待选择 diffusion_pytorch_model.safetensors</div>
+<div id="log">请选择 diffusion_pytorch_model.safetensors</div>
 
 <script>
+"use strict";
+
 const $=id=>document.getElementById(id);
-const logEl=$("log");
+const logBox=$("log");
 
 function log(s){
- logEl.textContent+=s+"\n";
- logEl.scrollTop=logEl.scrollHeight;
+ logBox.textContent+=s+"\n";
+ logBox.scrollTop=logBox.scrollHeight;
 }
-function clearLog(){logEl.textContent=""}
-function pass(name,e){
- const ok=Number.isFinite(e)&&e<=0.0002;
- log(name+"：max error = "+e.toExponential(7)+" "+(ok?"PASS":"FAIL"));
- return ok;
-}
+function clearLog(){logBox.textContent=""}
+
+const THRESHOLD=0.0002;
+
 function maxError(a,b){
+ if(a.length!==b.length)throw Error("比较数组长度不一致");
  let m=0;
  for(let i=0;i<a.length;i++){
   const e=Math.abs(a[i]-b[i]);
@@ -45,7 +56,15 @@ function maxError(a,b){
  }
  return m;
 }
-function makeData(n,seed=123){
+
+function compare(name,a,b){
+ const e=maxError(a,b);
+ const ok=Number.isFinite(e)&&e<=THRESHOLD;
+ log(name+"：最大误差 "+e.toExponential(7)+" "+(ok?"PASS":"FAIL"));
+ return ok;
+}
+
+function makeData(n,seed){
  const a=new Float32Array(n);
  let x=seed>>>0;
  for(let i=0;i<n;i++){
@@ -54,6 +73,7 @@ function makeData(n,seed=123){
  }
  return a;
 }
+
 function bf16ToFloat(v){
  const u=new Uint32Array(1);
  const f=new Float32Array(u.buffer);
@@ -61,72 +81,130 @@ function bf16ToFloat(v){
  return f[0];
 }
 
+/* ================= SAFETENSORS ================= */
+
 function parseSafetensors(buffer){
+ if(buffer.byteLength<8)throw Error("文件太小");
  const dv=new DataView(buffer);
  const headerLen=Number(dv.getBigUint64(0,true));
+ if(headerLen<=0||headerLen>buffer.byteLength-8)
+  throw Error("Safetensors Header长度错误");
+
  const headerText=new TextDecoder().decode(
   new Uint8Array(buffer,8,headerLen)
  );
  const header=JSON.parse(headerText);
- const dataStart=8+headerLen;
- return {header,dataStart,dv};
+ return {
+  header,
+  dataStart:8+headerLen,
+  dv
+ };
 }
 
 function tensorData(parsed,key){
  const t=parsed.header[key];
- if(!t)throw Error("缺少Tensor："+key);
+ if(!t)throw Error("找不到Tensor："+key);
+
  const [start,end]=t.data_offsets;
  const count=(end-start)/2;
  const out=new Float32Array(count);
  const base=parsed.dataStart+start;
+
  for(let i=0;i<count;i++){
   out[i]=bf16ToFloat(parsed.dv.getUint16(base+i*2,true));
  }
  return out;
 }
 
-function findTensor(parsed,prefix,shape){
+/*
+ 只匹配weight。
+ 解决之前 norm1.weight / norm1.bias 同时匹配的问题。
+*/
+function findWeight(parsed,prefix,shape){
  const keys=Object.keys(parsed.header);
+
  const matches=keys.filter(k=>{
   const t=parsed.header[k];
   return k.startsWith(prefix)&&
+   k.endsWith(".weight")&&
    JSON.stringify(t.shape)===JSON.stringify(shape);
  });
+
  if(matches.length!==1){
   throw Error(
-   "Tensor匹配异常："+prefix+
-   " shape="+JSON.stringify(shape)+
-   " matches="+matches.length+
-   "\n"+matches.join("\n")
+   "Weight匹配异常："+prefix+
+   "\n目标Shape："+JSON.stringify(shape)+
+   "\n匹配数量："+matches.length+
+   "\n匹配结果：\n"+matches.join("\n")
   );
  }
+
  return matches[0];
 }
 
 function getWeight(parsed,prefix,shape){
- const key=findTensor(parsed,prefix,shape);
- log("读取："+key);
+ const key=findWeight(parsed,prefix,shape);
+ log("读取Weight："+key);
  return tensorData(parsed,key);
 }
+
+function getBiasFromWeight(parsed,weightKey,shape){
+ const biasKey=weightKey.replace(/\.weight$/,".bias");
+ const t=parsed.header[biasKey];
+
+ if(!t){
+  throw Error("缺少对应Bias："+biasKey);
+ }
+
+ if(JSON.stringify(t.shape)!==JSON.stringify(shape)){
+  throw Error(
+   "Bias形状错误："+biasKey+
+   " 实际："+JSON.stringify(t.shape)+
+   " 预期："+JSON.stringify(shape)
+  );
+ }
+
+ log("读取Bias："+biasKey);
+ return tensorData(parsed,biasKey);
+}
+
+function getPair(parsed,prefix,shape,biasShape){
+ const weightKey=findWeight(parsed,prefix,shape);
+ log("读取Weight："+weightKey);
+
+ const weight=tensorData(parsed,weightKey);
+ const bias=getBiasFromWeight(parsed,weightKey,biasShape);
+
+ return {weight,bias,key:weightKey};
+}
+
+/* ================= CPU OPERATIONS ================= */
 
 function groupNormCPU(x,C,H,W,gamma,beta,groups=32,eps=1e-5){
  const HW=H*W;
  const out=new Float32Array(x.length);
  const cg=C/groups;
+
  for(let g=0;g<groups;g++){
-  let sum=0,sq=0;
   const start=g*cg*HW;
   const end=(g+1)*cg*HW;
   const n=end-start;
+
+  let sum=0,sq=0;
+
   for(let i=start;i<end;i++){
-   sum+=x[i];sq+=x[i]*x[i];
+   sum+=x[i];
+   sq+=x[i]*x[i];
   }
+
   const mean=sum/n;
   const variance=Math.max(0,sq/n-mean*mean);
   const inv=1/Math.sqrt(variance+eps);
+
   for(let c=0;c<cg;c++){
    const channel=g*cg+c;
    const base=channel*HW;
+
    for(let p=0;p<HW;p++){
     const i=base+p;
     out[i]=(x[i]-mean)*inv*gamma[channel]+beta[channel];
@@ -135,454 +213,697 @@ function groupNormCPU(x,C,H,W,gamma,beta,groups=32,eps=1e-5){
  }
  return out;
 }
+
 function siluCPU(x){
- const y=new Float32Array(x.length);
- for(let i=0;i<x.length;i++)y[i]=x[i]/(1+Math.exp(-x[i]));
- return y;
+ const out=new Float32Array(x.length);
+ for(let i=0;i<x.length;i++){
+  out[i]=x[i]/(1+Math.exp(-x[i]));
+ }
+ return out;
 }
+
 function depthwiseCPU(x,w,b,C,H,W){
  const out=new Float32Array(x.length);
  const HW=H*W;
+
  for(let c=0;c<C;c++){
   for(let y=0;y<H;y++){
    for(let z=0;z<W;z++){
-    let sum=b?b[c]:0;
+    let sum=b[c];
+
     for(let ky=0;ky<3;ky++){
      for(let kx=0;kx<3;kx++){
-      const iy=y+ky-1,ix=z+kx-1;
+      const iy=y+ky-1;
+      const ix=z+kx-1;
+
       if(iy<0||iy>=H||ix<0||ix>=W)continue;
-      sum+=x[c*HW+iy*W+ix]*w[c*9+ky*3+kx];
+
+      sum+=x[c*HW+iy*W+ix]*
+       w[c*9+ky*3+kx];
      }
     }
+
     out[c*HW+y*W+z]=sum;
    }
   }
  }
  return out;
 }
+
 function pointwiseCPU(x,w,b,IC,OC,HW){
  const out=new Float32Array(OC*HW);
+
  for(let oc=0;oc<OC;oc++){
   for(let p=0;p<HW;p++){
-   let s=b?b[oc]:0;
-   for(let ic=0;ic<IC;ic++)
-    s+=w[oc*IC+ic]*x[ic*HW+p];
-   out[oc*HW+p]=s;
+   let sum=b[oc];
+
+   for(let ic=0;ic<IC;ic++){
+    sum+=w[oc*IC+ic]*x[ic*HW+p];
+   }
+
+   out[oc*HW+p]=sum;
   }
  }
  return out;
 }
-function timeProjectionCPU(x,w,b,N){
+
+function denseCPU(x,w,b,N){
  const out=new Float32Array(N);
+
  for(let o=0;o<N;o++){
-  let s=b[o];
-  for(let i=0;i<N;i++)s+=w[o*N+i]*x[i];
-  out[o]=s;
+  let sum=b[o];
+
+  for(let i=0;i<N;i++){
+   sum+=w[o*N+i]*x[i];
+  }
+
+  out[o]=sum;
  }
  return out;
 }
+
 function addTimeCPU(x,t,C,HW){
  const out=new Float32Array(x.length);
- for(let c=0;c<C;c++)
-  for(let p=0;p<HW;p++)
+
+ for(let c=0;c<C;c++){
+  for(let p=0;p<HW;p++){
    out[c*HW+p]=x[c*HW+p]+t[c];
+  }
+ }
+
  return out;
 }
+
 function addCPU(a,b){
  const out=new Float32Array(a.length);
  for(let i=0;i<a.length;i++)out[i]=a[i]+b[i];
  return out;
 }
 
+/* ================= GPU ================= */
+
 async function gpuInit(){
- if(!navigator.gpu)throw Error("当前Safari没有可用WebGPU");
+ if(!navigator.gpu)throw Error("当前浏览器没有WebGPU");
+
  const adapter=await navigator.gpu.requestAdapter();
- if(!adapter)throw Error("无法获取GPU Adapter");
+ if(!adapter)throw Error("GPU Adapter获取失败");
+
  const device=await adapter.requestDevice();
- log("GPU："+(adapter.name||"WebGPU"));
+
+ log("GPU Adapter："+(adapter.name||"WebGPU"));
  log("maxBufferSize："+device.limits.maxBufferSize);
  log("maxStorageBufferBindingSize："+device.limits.maxStorageBufferBindingSize);
+
  return device;
 }
-function gpuBuffer(device,data,usage){
- const b=device.createBuffer({
-  size:Math.max(4,Math.ceil(data.byteLength/4)*4),
-  usage
- });
+
+function makeGPUBuffer(device,data,usage){
+ const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+ const b=device.createBuffer({size,usage});
  device.queue.writeBuffer(b,0,data);
  return b;
 }
-async function gpuRun(device,code,bindings,workgroups){
+
+function makeUniform(device,values){
+ const buffer=new ArrayBuffer(32);
+ const dv=new DataView(buffer);
+
+ values.forEach((v,i)=>{
+  if(typeof v==="number"&&Number.isInteger(v)){
+   dv.setUint32(i*4,v,true);
+  }else{
+   dv.setFloat32(i*4,v,true);
+  }
+ });
+
+ const b=device.createBuffer({
+  size:32,
+  usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+ });
+
+ device.queue.writeBuffer(b,0,buffer);
+ return b;
+}
+
+async function dispatch(device,code,bindings,groups){
  const module=device.createShaderModule({code});
+
  const pipeline=await device.createComputePipelineAsync({
   layout:"auto",
   compute:{module,entryPoint:"main"}
  });
- const bind=pipeline.getBindGroupLayout(0);
- const entries=bindings.map((b,i)=>({binding:i,resource:{buffer:b}}));
- const group=device.createBindGroup({layout:bind,entries});
- const enc=device.createCommandEncoder();
- const c=enc.beginComputePass();
- c.setPipeline(pipeline);
- c.setBindGroup(0,group);
- c.dispatchWorkgroups(workgroups);
- c.end();
- device.queue.submit([enc.finish()]);
+
+ const group=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:bindings.map((b,i)=>({
+   binding:i,
+   resource:{buffer:b}
+  }))
+ });
+
+ const encoder=device.createCommandEncoder();
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,group);
+ pass.dispatchWorkgroups(groups);
+
+ pass.end();
+ device.queue.submit([encoder.finish()]);
  await device.queue.onSubmittedWorkDone();
 }
+
 async function readGPU(device,b,n){
  const out=device.createBuffer({
   size:n*4,
   usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
  });
- const enc=device.createCommandEncoder();
- enc.copyBufferToBuffer(b,0,out,0,n*4);
- device.queue.submit([enc.finish()]);
+
+ const encoder=device.createCommandEncoder();
+ encoder.copyBufferToBuffer(b,0,out,0,n*4);
+ device.queue.submit([encoder.finish()]);
+
  await out.mapAsync(GPUMapMode.READ);
+
  const result=new Float32Array(out.getMappedRange().slice(0));
- out.unmap();out.destroy();
+ out.unmap();
+ out.destroy();
+
  return result;
 }
 
-const WGSL={
- silu:`
- @group(0) @binding(0) var<storage,read> x:array<f32>;
- @group(0) @binding(1) var<storage,read_write> y:array<f32>;
- @compute @workgroup_size(64)
- fn main(@builtin(global_invocation_id) id:vec3<u32>){
+async function gpuElement(device,shader,x){
+ const n=x.length;
+
+ const bx=makeGPUBuffer(device,x,GPUBufferUsage.STORAGE);
+ const by=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ await dispatch(device,shader,[bx,by],Math.ceil(n/64));
+
+ const result=await readGPU(device,by,n);
+ bx.destroy();by.destroy();
+
+ return result;
+}
+
+/* ================= WGSL ================= */
+
+const SHADER={
+
+silu:`
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read_write> y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
  let i=id.x;
  if(i>=arrayLength(&x)){return;}
  y[i]=x[i]/(1.0+exp(-x[i]));
- }`,
- add:`
- @group(0) @binding(0) var<storage,read> a:array<f32>;
- @group(0) @binding(1) var<storage,read> b:array<f32>;
- @group(0) @binding(2) var<storage,read_write> y:array<f32>;
- @compute @workgroup_size(64)
- fn main(@builtin(global_invocation_id) id:vec3<u32>){
+}`,
+
+add:`
+@group(0) @binding(0) var<storage,read> a:array<f32>;
+@group(0) @binding(1) var<storage,read> b:array<f32>;
+@group(0) @binding(2) var<storage,read_write> y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
  let i=id.x;
  if(i>=arrayLength(&y)){return;}
  y[i]=a[i]+b[i];
- }`,
- pointwise:`
- struct P{ic:u32,oc:u32,hw:u32}
- @group(0) @binding(0) var<storage,read> x:array<f32>;
- @group(0) @binding(1) var<storage,read> w:array<f32>;
- @group(0) @binding(2) var<storage,read> b:array<f32>;
- @group(0) @binding(3) var<storage,read_write> y:array<f32>;
- @group(0) @binding(4) var<uniform> p:P;
- @compute @workgroup_size(64)
- fn main(@builtin(global_invocation_id) id:vec3<u32>){
- let i=id.x;
- if(i>=p.oc*p.hw){return;}
- let oc=i/p.hw;
- let pos=i%p.hw;
- var s=b[oc];
- for(var c=0u;c<p.ic;c++){
-  s+=w[oc*p.ic+c]*x[c*p.hw+pos];
- }
- y[i]=s;
- }`,
- depthwise:`
- struct P{c:u32,h:u32,w:u32}
- @group(0) @binding(0) var<storage,read> x:array<f32>;
- @group(0) @binding(1) var<storage,read> wt:array<f32>;
- @group(0) @binding(2) var<storage,read> bias:array<f32>;
- @group(0) @binding(3) var<storage,read_write> y:array<f32>;
- @group(0) @binding(4) var<uniform> p:P;
- @compute @workgroup_size(64)
- fn main(@builtin(global_invocation_id) id:vec3<u32>){
- let i=id.x;
- let hw=p.h*p.w;
- if(i>=p.c*hw){return;}
- let c=i/hw;
- let pos=i%hw;
- let yy=pos/p.w;
- let xx=pos%p.w;
- var s=bias[c];
- for(var ky=0u;ky<3u;ky++){
-  for(var kx=0u;kx<3u;kx++){
-   let iy=i32(yy)+i32(ky)-1;
-   let ix=i32(xx)+i32(kx)-1;
-   if(iy>=0&&iy<i32(p.h)&&ix>=0&&ix<i32(p.w)){
-    let j=c*hw+u32(iy)*p.w+u32(ix);
-    s+=x[j]*wt[c*9u+ky*3u+kx];
-   }
-  }
- }
- y[i]=s;
- }`,
- norm:`
- struct P{c:u32,h:u32,w:u32,groups:u32,eps:f32}
- @group(0) @binding(0) var<storage,read> x:array<f32>;
- @group(0) @binding(1) var<storage,read> gamma:array<f32>;
- @group(0) @binding(2) var<storage,read> beta:array<f32>;
- @group(0) @binding(3) var<storage,read_write> y:array<f32>;
- @group(0) @binding(4) var<uniform> p:P;
- @compute @workgroup_size(1)
- fn main(@builtin(workgroup_id) id:vec3<u32>){
+}`,
+
+norm:`
+struct P{
+ c:u32,
+ h:u32,
+ w:u32,
+ groups:u32,
+ eps:f32
+};
+
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> gamma:array<f32>;
+@group(0) @binding(2) var<storage,read> beta:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(4) var<uniform> p:P;
+
+@compute @workgroup_size(1)
+fn main(@builtin(workgroup_id) id:vec3<u32>){
  let g=id.x;
  let hw=p.h*p.w;
  let cg=p.c/p.groups;
  let count=cg*hw;
  let start=g*count;
+
  var sum=0.0;
  var sq=0.0;
+
  for(var i=0u;i<count;i++){
-  let v=x[start+i];sum+=v;sq+=v*v;
+  let v=x[start+i];
+  sum+=v;
+  sq+=v*v;
  }
+
  let mean=sum/f32(count);
  let variance=max(0.0,sq/f32(count)-mean*mean);
  let inv=inverseSqrt(variance+p.eps);
+
  for(var c=0u;c<cg;c++){
   let ch=g*cg+c;
+
   for(var q=0u;q<hw;q++){
    let i=ch*hw+q;
    y[i]=(x[i]-mean)*inv*gamma[ch]+beta[ch];
   }
  }
- }`,
- dense:`
- struct P{n:u32}
- @group(0) @binding(0) var<storage,read> x:array<f32>;
- @group(0) @binding(1) var<storage,read> w:array<f32>;
- @group(0) @binding(2) var<storage,read> b:array<f32>;
- @group(0) @binding(3) var<storage,read_write> y:array<f32>;
- @group(0) @binding(4) var<uniform> p:P;
- @compute @workgroup_size(64)
- fn main(@builtin(global_invocation_id) id:vec3<u32>){
- let o=id.x;
- if(o>=p.n){return;}
- var s=b[o];
- for(var i=0u;i<p.n;i++){s+=w[o*p.n+i]*x[i];}
- y[o]=s;
- }`
+}`,
+
+depthwise:`
+struct P{
+ c:u32,
+ h:u32,
+ w:u32
 };
 
-function uniformBuffer(device,values){
- const b=device.createBuffer({
-  size:Math.max(16,Math.ceil(values.byteLength/16)*16),
-  usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
- });
- device.queue.writeBuffer(b,0,values);
- return b;
-}
-async function gpuElement(device,shader,x){
- const n=x.length;
- const bx=gpuBuffer(device,x,GPUBufferUsage.STORAGE);
- const by=device.createBuffer({size:n*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
- await gpuRun(device,shader,[bx,by],Math.ceil(n/64));
- const y=await readGPU(device,by,n);
- bx.destroy();by.destroy();
- return y;
-}
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> wt:array<f32>;
+@group(0) @binding(2) var<storage,read> bias:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(4) var<uniform> p:P;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let i=id.x;
+ let hw=p.h*p.w;
+
+ if(i>=p.c*hw){return;}
+
+ let c=i/hw;
+ let pos=i%hw;
+ let yy=pos/p.w;
+ let xx=pos%p.w;
+
+ var sum=bias[c];
+
+ for(var ky=0u;ky<3u;ky++){
+  for(var kx=0u;kx<3u;kx++){
+   let iy=i32(yy)+i32(ky)-1;
+   let ix=i32(xx)+i32(kx)-1;
+
+   if(iy>=0&&iy<i32(p.h)&&ix>=0&&ix<i32(p.w)){
+    let j=c*hw+u32(iy)*p.w+u32(ix);
+    sum+=x[j]*wt[c*9u+ky*3u+kx];
+   }
+  }
+ }
+
+ y[i]=sum;
+}`,
+
+pointwise:`
+struct P{
+ ic:u32,
+ oc:u32,
+ hw:u32
+};
+
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> wt:array<f32>;
+@group(0) @binding(2) var<storage,read> bias:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(4) var<uniform> p:P;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let i=id.x;
+
+ if(i>=p.oc*p.hw){return;}
+
+ let oc=i/p.hw;
+ let pos=i%p.hw;
+
+ var sum=bias[oc];
+
+ for(var c=0u;c<p.ic;c++){
+  sum+=wt[oc*p.ic+c]*x[c*p.hw+pos];
+ }
+
+ y[i]=sum;
+}`,
+
+dense:`
+struct P{n:u32};
+
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> wt:array<f32>;
+@group(0) @binding(2) var<storage,read> bias:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(4) var<uniform> p:P;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let o=id.x;
+
+ if(o>=p.n){return;}
+
+ var sum=bias[o];
+
+ for(var i=0u;i<p.n;i++){
+  sum+=wt[o*p.n+i]*x[i];
+ }
+
+ y[o]=sum;
+}`
+};
+
+/* ================= GPU WRAPPERS ================= */
+
 async function gpuNorm(device,x,gamma,beta,C,H,W){
  const n=x.length;
- const bx=gpuBuffer(device,x,GPUBufferUsage.STORAGE);
- const bg=gpuBuffer(device,gamma,GPUBufferUsage.STORAGE);
- const bb=gpuBuffer(device,beta,GPUBufferUsage.STORAGE);
- const by=device.createBuffer({size:n*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
- const p=uniformBuffer(device,new Uint32Array([C,H,W,32]));
- const params=new ArrayBuffer(32);
- const dv=new DataView(params);
- dv.setUint32(0,C,true);dv.setUint32(4,H,true);
- dv.setUint32(8,W,true);dv.setUint32(12,32,true);
+
+ const bx=makeGPUBuffer(device,x,GPUBufferUsage.STORAGE);
+ const bg=makeGPUBuffer(device,gamma,GPUBufferUsage.STORAGE);
+ const bb=makeGPUBuffer(device,beta,GPUBufferUsage.STORAGE);
+
+ const by=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ const p=device.createBuffer({
+  size:32,
+  usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+ });
+
+ const raw=new ArrayBuffer(32);
+ const dv=new DataView(raw);
+
+ dv.setUint32(0,C,true);
+ dv.setUint32(4,H,true);
+ dv.setUint32(8,W,true);
+ dv.setUint32(12,32,true);
  dv.setFloat32(16,1e-5,true);
- device.queue.writeBuffer(p,0,params);
- await gpuRun(device,WGSL.norm,[bx,bg,bb,by,p],32);
- const y=await readGPU(device,by,n);
- [bx,bg,bb,by,p].forEach(v=>v.destroy());
- return y;
+
+ device.queue.writeBuffer(p,0,raw);
+
+ await dispatch(device,SHADER.norm,[bx,bg,bb,by,p],32);
+
+ const result=await readGPU(device,by,n);
+ [bx,bg,bb,by,p].forEach(b=>b.destroy());
+
+ return result;
 }
+
 async function gpuDepth(device,x,w,b,C,H,W){
  const n=x.length;
- const bx=gpuBuffer(device,x,GPUBufferUsage.STORAGE);
- const bw=gpuBuffer(device,w,GPUBufferUsage.STORAGE);
- const bb=gpuBuffer(device,b,GPUBufferUsage.STORAGE);
- const by=device.createBuffer({size:n*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
- const buf=new ArrayBuffer(16);
- const dv=new DataView(buf);
- dv.setUint32(0,C,true);dv.setUint32(4,H,true);dv.setUint32(8,W,true);
- const p=uniformBuffer(device,new Uint32Array([C,H,W,0]));
- await gpuRun(device,WGSL.depthwise,[bx,bw,bb,by,p],Math.ceil(n/64));
- const y=await readGPU(device,by,n);
- [bx,bw,bb,by,p].forEach(v=>v.destroy());
- return y;
+
+ const bx=makeGPUBuffer(device,x,GPUBufferUsage.STORAGE);
+ const bw=makeGPUBuffer(device,w,GPUBufferUsage.STORAGE);
+ const bb=makeGPUBuffer(device,b,GPUBufferUsage.STORAGE);
+
+ const by=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ const p=makeUniform(device,[C,H,W]);
+
+ await dispatch(device,SHADER.depthwise,[bx,bw,bb,by,p],Math.ceil(n/64));
+
+ const result=await readGPU(device,by,n);
+ [bx,bw,bb,by,p].forEach(b=>b.destroy());
+
+ return result;
 }
+
 async function gpuPoint(device,x,w,b,IC,OC,HW){
  const n=OC*HW;
- const bx=gpuBuffer(device,x,GPUBufferUsage.STORAGE);
- const bw=gpuBuffer(device,w,GPUBufferUsage.STORAGE);
- const bb=gpuBuffer(device,b,GPUBufferUsage.STORAGE);
- const by=device.createBuffer({size:n*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
- const p=uniformBuffer(device,new Uint32Array([IC,OC,HW,0]));
- await gpuRun(device,WGSL.pointwise,[bx,bw,bb,by,p],Math.ceil(n/64));
- const y=await readGPU(device,by,n);
- [bx,bw,bb,by,p].forEach(v=>v.destroy());
- return y;
+
+ const bx=makeGPUBuffer(device,x,GPUBufferUsage.STORAGE);
+ const bw=makeGPUBuffer(device,w,GPUBufferUsage.STORAGE);
+ const bb=makeGPUBuffer(device,b,GPUBufferUsage.STORAGE);
+
+ const by=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ const p=makeUniform(device,[IC,OC,HW]);
+
+ await dispatch(device,SHADER.pointwise,[bx,bw,bb,by,p],Math.ceil(n/64));
+
+ const result=await readGPU(device,by,n);
+ [bx,bw,bb,by,p].forEach(b=>b.destroy());
+
+ return result;
 }
+
 async function gpuDense(device,x,w,b,N){
- const bx=gpuBuffer(device,x,GPUBufferUsage.STORAGE);
- const bw=gpuBuffer(device,w,GPUBufferUsage.STORAGE);
- const bb=gpuBuffer(device,b,GPUBufferUsage.STORAGE);
- const by=device.createBuffer({size:N*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
- const p=uniformBuffer(device,new Uint32Array([N,0,0,0]));
- await gpuRun(device,WGSL.dense,[bx,bw,bb,by,p],Math.ceil(N/64));
- const y=await readGPU(device,by,N);
- [bx,bw,bb,by,p].forEach(v=>v.destroy());
- return y;
+ const bx=makeGPUBuffer(device,x,GPUBufferUsage.STORAGE);
+ const bw=makeGPUBuffer(device,w,GPUBufferUsage.STORAGE);
+ const bb=makeGPUBuffer(device,b,GPUBufferUsage.STORAGE);
+
+ const by=device.createBuffer({
+  size:N*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ const p=makeUniform(device,[N]);
+
+ await dispatch(device,SHADER.dense,[bx,bw,bb,by,p],Math.ceil(N/64));
+
+ const result=await readGPU(device,by,N);
+ [bx,bw,bb,by,p].forEach(b=>b.destroy());
+
+ return result;
 }
+
+async function gpuAdd(device,a,b){
+ const n=a.length;
+
+ const ba=makeGPUBuffer(device,a,GPUBufferUsage.STORAGE);
+ const bb=makeGPUBuffer(device,b,GPUBufferUsage.STORAGE);
+
+ const by=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ await dispatch(device,SHADER.add,[ba,bb,by],Math.ceil(n/64));
+
+ const result=await readGPU(device,by,n);
+ [ba,bb,by].forEach(b=>b.destroy());
+
+ return result;
+}
+
+/* ================= MAIN ================= */
 
 async function run(){
  clearLog();
+
  const file=$("model").files[0];
- if(!file){log("请先选择模型文件");return;}
- let device;
+ if(!file){
+  log("请先选择模型文件");
+  return;
+ }
+
  try{
   log("读取模型："+file.name);
   log("文件大小："+file.size+" bytes");
+
   const buffer=await file.arrayBuffer();
   const parsed=parseSafetensors(buffer);
+
   log("Header解析成功");
   log("Tensor总数："+Object.keys(parsed.header).length);
 
-  const prefix="down_blocks.1.resnets.0.";
-  const inputC=256,midC=1024,outC=512,H=8,W=8,HW=H*W;
+  const root="down_blocks.1.resnets.0.";
+  const C=256;
+  const MID=1024;
+  const OUT=512;
+  const H=8;
+  const W=8;
+  const HW=H*W;
 
-  const n1g=getWeight(parsed,prefix+"norm1.",[256]);
-  const n1b=getWeight(parsed,prefix+"norm1.",[256]);
-  const n2g=getWeight(parsed,prefix+"norm2.",[1024]);
-  const n2b=getWeight(parsed,prefix+"norm2.",[1024]);
+  log("\n========== 读取ResNet权重 ==========");
 
-  const dw1=getWeight(parsed,prefix+"conv1.",[256,1,3,3]);
-  const pw1=getWeight(parsed,prefix+"conv1.",[1024,256,1,1]);
-  const dw2=getWeight(parsed,prefix+"conv2.",[1024,1,3,3]);
-  const pw2=getWeight(parsed,prefix+"conv2.",[512,1024,1,1]);
-  const shortcut=getWeight(parsed,prefix+"conv_shortcut.",[512,256,1,1]);
+  const norm1=getPair(parsed,root+"norm1.",[256],[256]);
+  const norm2=getPair(parsed,root+"norm2.",[1024],[1024]);
 
-  log("权重形状读取成功，开始匹配Bias");
+  const conv1dw=getPair(parsed,root+"conv1.",[256,1,3,3],[256]);
+  const conv1pw=getPair(parsed,root+"conv1.",[1024,256,1,1],[1024]);
 
-  function findBias(prefix,shape){
-   const keys=Object.keys(parsed.header).filter(k=>{
-    const t=parsed.header[k];
-    return k.startsWith(prefix)&&
-     k.endsWith(".bias")&&
-     JSON.stringify(t.shape)===JSON.stringify(shape);
-   });
-   if(keys.length!==1)throw Error("Bias匹配失败："+prefix+" "+keys.join(","));
-   log("读取："+keys[0]);
-   return tensorData(parsed,keys[0]);
-  }
+  const conv2dw=getPair(parsed,root+"conv2.",[1024,1,3,3],[1024]);
+  const conv2pw=getPair(parsed,root+"conv2.",[512,1024,1,1],[512]);
 
-  const bdw1=findBias(prefix+"conv1.",[256]);
-  const bpw1=findBias(prefix+"conv1.",[1024]);
-  const bdw2=findBias(prefix+"conv2.",[1024]);
-  const bpw2=findBias(prefix+"conv2.",[512]);
-  const bshortcut=findBias(prefix+"conv_shortcut.",[512]);
+  const shortcut=getPair(
+   parsed,root+"conv_shortcut.",[512,256,1,1],[512]
+  );
 
-  const tw=getWeight(parsed,prefix+"time_emb_proj.",[1024,1024]);
-  const tb=findBias(prefix+"time_emb_proj.",[1024]);
+  const time=getPair(
+   parsed,root+"time_emb_proj.",[1024,1024],[1024]
+  );
 
-  device=await gpuInit();
-  log("\n========== 开始计算链 ==========");
+  log("\n全部目标权重读取成功");
 
-  const input=makeData(inputC*HW,101);
+  log("\n========== GPU初始化 ==========");
+  const device=await gpuInit();
+
+  const input=makeData(C*HW,101);
   const temb=makeData(1024,202);
-  const tests=[];
-  let ok=true;
 
-  async function compare(name,cpu,gpu){
-   const e=maxError(cpu,gpu);
-   const p=pass(name,e);
-   tests.push({name,e,p});
-   if(!p)ok=false;
+  let passCount=0;
+  let failCount=0;
+
+  async function check(name,cpu,gpu){
+   if(compare(name,cpu,gpu))passCount++;
+   else failCount++;
   }
+
+  log("\n========== ResNet连续计算 ==========");
 
   // 1. Norm1
-  const norm1c=groupNormCPU(input,256,H,W,n1g,n1b);
-  const norm1g=await gpuNorm(device,input,n1g,n1b,256,H,W);
-  await compare("01 Norm1 GroupNorm",norm1c,norm1g);
+  const n1cpu=groupNormCPU(
+   input,C,H,W,norm1.weight,norm1.bias
+  );
+  const n1gpu=await gpuNorm(
+   device,input,norm1.weight,norm1.bias,C,H,W
+  );
+  await check("01 Norm1 GroupNorm",n1cpu,n1gpu);
 
   // 2. SiLU
-  const silu1c=siluCPU(norm1c);
-  const silu1g=await gpuElement(device,WGSL.silu,norm1g);
-  await compare("02 Norm1 SiLU",silu1c,silu1g);
+  const s1cpu=siluCPU(n1cpu);
+  const s1gpu=await gpuElement(device,SHADER.silu,n1gpu);
+  await check("02 Norm1 SiLU",s1cpu,s1gpu);
 
-  // 3. Conv1 Depthwise
-  const d1c=depthwiseCPU(silu1c,dw1,bdw1,256,H,W);
-  const d1g=await gpuDepth(device,silu1g,dw1,bdw1,256,H,W);
-  await compare("03 Conv1 Depthwise",d1c,d1g);
+  // 3. Depthwise Conv1
+  const d1cpu=depthwiseCPU(
+   s1cpu,conv1dw.weight,conv1dw.bias,C,H,W
+  );
+  const d1gpu=await gpuDepth(
+   device,s1gpu,conv1dw.weight,conv1dw.bias,C,H,W
+  );
+  await check("03 Conv1 Depthwise",d1cpu,d1gpu);
 
-  // 4. Conv1 Pointwise
-  const p1c=pointwiseCPU(d1c,pw1,bpw1,256,1024,HW);
-  const p1g=await gpuPoint(device,d1g,pw1,bpw1,256,1024,HW);
-  await compare("04 Conv1 Pointwise",p1c,p1g);
+  // 4. Pointwise Conv1
+  const p1cpu=pointwiseCPU(
+   d1cpu,conv1pw.weight,conv1pw.bias,C,MID,HW
+  );
+  const p1gpu=await gpuPoint(
+   device,d1gpu,conv1pw.weight,conv1pw.bias,C,MID,HW
+  );
+  await check("04 Conv1 Pointwise",p1cpu,p1gpu);
 
-  // 5. Time Embedding projection
-  const tc=timeProjectionCPU(temb,tw,tb,1024);
-  const tg=await gpuDense(device,temb,tw,tb,1024);
-  await compare("05 Time Embedding Projection",tc,tg);
+  // 5. Time Embedding Projection
+  const tCPU=denseCPU(
+   temb,time.weight,time.bias,1024
+  );
+  const tGPU=await gpuDense(
+   device,temb,time.weight,time.bias,1024
+  );
+  await check("05 Time Embedding Projection",tCPU,tGPU);
 
-  // 6. Time Embedding injection
-  const injc=addTimeCPU(p1c,tc,1024,HW);
-  const injg=await gpuElement(device,WGSL.add,p1g,makeData(p1g.length,1));
-  // 用独立GPU Add执行真正的广播注入
-  const broadcast=new Float32Array(p1g.length);
-  for(let c=0;c<1024;c++)for(let p=0;p<HW;p++)broadcast[c*HW+p]=tg[c];
-  const bg=gpuBuffer(device,broadcast,GPUBufferUsage.STORAGE);
-  const pg=gpuBuffer(device,p1g,GPUBufferUsage.STORAGE);
-  const outg=device.createBuffer({size:p1g.length*4,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
-  await gpuRun(device,WGSL.add,[pg,bg,outg],Math.ceil(p1g.length/64));
-  const injectedGPU=await readGPU(device,outg,p1g.length);
-  [bg,pg,outg].forEach(v=>v.destroy());
-  await compare("06 Time Embedding Injection",injc,injectedGPU);
+  // 6. Time Embedding Injection
+  const injectedCPU=addTimeCPU(p1cpu,tCPU,MID,HW);
+
+  const broadcast=new Float32Array(MID*HW);
+  for(let c=0;c<MID;c++){
+   for(let p=0;p<HW;p++){
+    broadcast[c*HW+p]=tGPU[c];
+   }
+  }
+
+  const injectedGPU=await gpuAdd(device,p1gpu,broadcast);
+  await check("06 Time Embedding Injection",injectedCPU,injectedGPU);
 
   // 7. Norm2
-  const norm2c=groupNormCPU(injc,1024,H,W,n2g,n2b);
-  const norm2gpu=await gpuNorm(device,injectedGPU,n2g,n2b,1024,H,W);
-  await compare("07 Norm2 GroupNorm",norm2c,norm2gpu);
+  const n2cpu=groupNormCPU(
+   injectedCPU,MID,H,W,norm2.weight,norm2.bias
+  );
+  const n2gpu=await gpuNorm(
+   device,injectedGPU,norm2.weight,norm2.bias,MID,H,W
+  );
+  await check("07 Norm2 GroupNorm",n2cpu,n2gpu);
 
   // 8. SiLU
-  const silu2c=siluCPU(norm2c);
-  const silu2gpu=await gpuElement(device,WGSL.silu,norm2gpu);
-  await compare("08 Norm2 SiLU",silu2c,silu2gpu);
+  const s2cpu=siluCPU(n2cpu);
+  const s2gpu=await gpuElement(device,SHADER.silu,n2gpu);
+  await check("08 Norm2 SiLU",s2cpu,s2gpu);
 
-  // 9. Conv2 Depthwise
-  const d2c=depthwiseCPU(silu2c,dw2,bdw2,1024,H,W);
-  const d2gpu=await gpuDepth(device,silu2gpu,dw2,bdw2,1024,H,W);
-  await compare("09 Conv2 Depthwise",d2c,d2gpu);
+  // 9. Depthwise Conv2
+  const d2cpu=depthwiseCPU(
+   s2cpu,conv2dw.weight,conv2dw.bias,MID,H,W
+  );
+  const d2gpu=await gpuDepth(
+   device,s2gpu,conv2dw.weight,conv2dw.bias,MID,H,W
+  );
+  await check("09 Conv2 Depthwise",d2cpu,d2gpu);
 
-  // 10. Conv2 Pointwise
-  const p2c=pointwiseCPU(d2c,pw2,bpw2,1024,512,HW);
-  const p2gpu=await gpuPoint(device,d2gpu,pw2,bpw2,1024,512,HW);
-  await compare("10 Conv2 Pointwise",p2c,p2gpu);
+  // 10. Pointwise Conv2
+  const p2cpu=pointwiseCPU(
+   d2cpu,conv2pw.weight,conv2pw.bias,MID,OUT,HW
+  );
+  const p2gpu=await gpuPoint(
+   device,d2gpu,conv2pw.weight,conv2pw.bias,MID,OUT,HW
+  );
+  await check("10 Conv2 Pointwise",p2cpu,p2gpu);
 
   // 11. Shortcut
-  const sc=pointwiseCPU(input,shortcut,bshortcut,256,512,HW);
-  const sg=await gpuPoint(device,input,shortcut,bshortcut,256,512,HW);
-  await compare("11 Shortcut Projection",sc,sg);
+  const scpu=pointwiseCPU(
+   input,shortcut.weight,shortcut.bias,C,OUT,HW
+  );
+  const sgpu=await gpuPoint(
+   device,input,shortcut.weight,shortcut.bias,C,OUT,HW
+  );
+  await check("11 Shortcut Projection",scpu,sgpu);
 
-  // 12. Residual
-  const finalc=addCPU(p2c,sc);
-  const finalg=await gpuElement(device,WGSL.add,p2gpu,sg);
-  await compare("12 Final Residual Add",finalc,finalg);
+  // 12. Residual Add
+  const finalCPU=addCPU(p2cpu,scpu);
+  const finalGPU=await gpuAdd(device,p2gpu,sgpu);
+  await check("12 Final Residual Add",finalCPU,finalGPU);
 
-  log("\n========== 最终结果 ==========");
-  log("通过："+tests.filter(t=>t.p).length+"/"+tests.length);
-  log("失败："+tests.filter(t=>!t.p).length);
-  log("最终输出元素："+finalg.length);
-  log("输出形状：[1,512,8,8]");
-  log("NaN："+finalg.filter(v=>!Number.isFinite(v)).length);
-  log("\n说明：输入为合成数据，权重来自真实模型。");
-  log("CPU/GPU误差只证明两套当前实现的一致性。");
-  log("尚未验证官方参考输出、完整UNet、Scheduler、VAE或最终生图。");
-  log(ok?"\nV6.67 RESNET COMPUTE CHAIN PASS":"\nV6.67 RESNET COMPUTE CHAIN FAIL");
+  log("\n========== 最终报告 ==========");
+  log("通过："+passCount+"/12");
+  log("失败："+failCount+"/12");
+  log("最终输出元素："+finalGPU.length);
+  log("测试输出形状：[1,512,8,8]");
+
+  let bad=0;
+  for(const v of finalGPU){
+   if(!Number.isFinite(v))bad++;
+  }
+  log("NaN/Inf："+bad);
+
+  log("误差阈值："+THRESHOLD);
+
+  if(failCount===0&&bad===0){
+   log("\nV6.67 CPU/GPU COMPUTE CHAIN PASS");
+  }else{
+   log("\nV6.67 COMPUTE CHAIN FAIL");
+  }
+
+  log("\n========== 测试边界 ==========");
+  log("输入为合成数据。");
+  log("权重来自用户选择的真实模型文件。");
+  log("当前仅测试指定ResNet算子链。");
+  log("尚未证明与官方参考实现完全一致。");
+  log("尚未执行完整UNet、Scheduler、VAE。");
+  log("尚未生成最终图片。");
+
  }catch(e){
-  log("\n错误："+e.message);
+  log("\n========== 测试中断 ==========");
+  log(e.message);
   console.error(e);
  }
 }
+
 $("run").addEventListener("click",run);
 </script>
+
 </body>
 </html>
