@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.7 Conv1 Chain</title>
+<style>
+body{background:#101018;color:#eee;font-family:Arial,sans-serif;padding:16px}
+h2{color:#ff83bd}
+button{background:#a78bfa;color:#fff;border:0;padding:13px 18px;border-radius:9px;font-size:16px}
+pre{white-space:pre-wrap;word-break:break-word;background:#1b1a26;padding:13px;border-radius:9px;font-size:12px;line-height:1.5}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.7</h2>
+<p>Conv1 Depthwise → Pointwise 连续 GPU 测试</p>
+<input id="file" type="file" accept=".safetensors">
+<br><br>
+<button id="run">开始测试</button>
+<pre id="log">请选择 diffusion_pytorch_model.safetensors</pre>
+
+<script>
+const logBox=document.getElementById("log");
+function log(s){logBox.textContent+=s+"\n";}
+function fail(s){throw new Error(s);}
+
+const C=256,H=8,W=8,OUT=1024;
+const N=C*H*W, OUTN=OUT*H*W;
+const THRESHOLD=0.0002;
+
+function f32(v){return Math.fround(v);}
+
+function bf16ToFloat(u){
+ const b=new ArrayBuffer(4);
+ const d=new DataView(b);
+ d.setUint32(0,u<<16,true);
+ return d.getFloat32(0,true);
+}
+
+function parseSafetensors(buffer){
+ const view=new DataView(buffer);
+ const headerLen=Number(view.getBigUint64(0,true));
+ const headerStart=8;
+ const dataStart=8+headerLen;
+ const headerText=new TextDecoder().decode(
+  new Uint8Array(buffer,headerStart,headerLen)
+ );
+ const header=JSON.parse(headerText);
+ return {header,dataStart};
+}
+
+function tensorFloat(buffer,info,dataStart){
+ if(!info) return null;
+ if(info.dtype!=="BF16") fail("权重不是BF16："+info.dtype);
+ const start=dataStart+info.data_offsets[0];
+ const end=dataStart+info.data_offsets[1];
+ const count=(end-start)/2;
+ const view=new DataView(buffer,start,count*2);
+ const out=new Float32Array(count);
+ for(let i=0;i<count;i++){
+  out[i]=bf16ToFloat(view.getUint16(i*2,true));
+ }
+ return out;
+}
+
+function getTensor(header,buffer,dataStart,name,shape){
+ const info=header[name];
+ if(!info) fail("缺少权重："+name);
+ if(JSON.stringify(info.shape)!==JSON.stringify(shape)){
+  fail("Shape不匹配："+name+"，实际 "+JSON.stringify(info.shape));
+ }
+ const data=tensorFloat(buffer,info,dataStart);
+ log("读取："+name+" "+JSON.stringify(info.shape));
+ return data;
+}
+
+function getOptionalBias(header,buffer,dataStart,name,size){
+ const info=header[name];
+ if(!info){
+  log("未发现Bias，使用零偏置："+name);
+  return new Float32Array(size);
+ }
+ if(JSON.stringify(info.shape)!==JSON.stringify([size])){
+  fail("Bias Shape不匹配："+name);
+ }
+ return tensorFloat(buffer,info,dataStart);
+}
+
+function makeInput(){
+ const x=new Float32Array(N);
+ let seed=6677;
+ for(let i=0;i<N;i++){
+  seed=(seed*1664525+1013904223)>>>0;
+  x[i]=((seed/4294967296)-0.5)*0.2;
+ }
+ return x;
+}
+
+function cpuDepthwise(x,w,b){
+ const y=new Float32Array(N);
+ for(let c=0;c<C;c++){
+  for(let h=0;h<H;h++){
+   for(let ww=0;ww<W;ww++){
+    let sum=b[c];
+    for(let ky=0;ky<3;ky++){
+     for(let kx=0;kx<3;kx++){
+      const iy=h+ky-1,ix=ww+kx-1;
+      if(iy<0||iy>=H||ix<0||ix>=W)continue;
+      const xi=(c*H+iy)*W+ix;
+      const wi=(c*3+ky)*3+kx;
+      sum+=x[xi]*w[wi];
+     }
+    }
+    y[(c*H+h)*W+ww]=sum;
+   }
+  }
+ }
+ return y;
+}
+
+function cpuPointwise(x,w,b){
+ const y=new Float32Array(OUTN);
+ for(let oc=0;oc<OUT;oc++){
+  const outBase=oc*H*W;
+  const wBase=oc*C;
+  for(let p=0;p<H*W;p++){
+   let sum=b[oc];
+   for(let ic=0;ic<C;ic++){
+    sum+=x[ic*H*W+p]*w[wBase+ic];
+   }
+   y[outBase+p]=sum;
+  }
+ }
+ return y;
+}
+
+function maxError(a,b){
+ let m=0;
+ for(let i=0;i<a.length;i++){
+  const e=Math.abs(a[i]-b[i]);
+  if(!Number.isFinite(e))return Infinity;
+  if(e>m)m=e;
+ }
+ return m;
+}
+
+function checkFinite(a,name){
+ for(let i=0;i<a.length;i++){
+  if(!Number.isFinite(a[i]))fail(name+" 出现NaN/Inf，位置："+i);
+ }
+}
+
+function gpuBuffer(device,data,usage){
+ const b=device.createBuffer({
+  size:Math.max(4,Math.ceil(data.byteLength/4)*4),
+  usage:usage|GPUBufferUsage.COPY_DST
+ });
+ device.queue.writeBuffer(b,0,data);
+ return b;
+}
+
+async function readBuffer(device,buffer,count){
+ const size=count*4;
+ const r=device.createBuffer({
+  size,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+ const encoder=device.createCommandEncoder();
+ encoder.copyBufferToBuffer(buffer,0,r,0,size);
+ device.queue.submit([encoder.finish()]);
+ await r.mapAsync(GPUMapMode.READ);
+ const result=new Float32Array(r.getMappedRange().slice(0));
+ r.unmap();
+ r.destroy();
+ return result;
+}
+
+const depthShader=`
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> w:array<f32>;
+@group(0) @binding(2) var<storage,read> b:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let id=gid.x;
+ if(id>=16384u){return;}
+ let p=id%64u;
+ let c=id/64u;
+ let h=p/8u;
+ let ww=p%8u;
+ var sum=b[c];
+
+ for(var ky=0u;ky<3u;ky++){
+  for(var kx=0u;kx<3u;kx++){
+   let iy=i32(h)+i32(ky)-1;
+   let ix=i32(ww)+i32(kx)-1;
+   if(iy>=0 && iy<8 && ix>=0 && ix<8){
+    let xi=c*64u+u32(iy)*8u+u32(ix);
+    let wi=c*9u+ky*3u+kx;
+    sum=sum+x[xi]*w[wi];
+   }
+  }
+ }
+ y[id]=sum;
+}`;
+
+const pointShader=`
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> w:array<f32>;
+@group(0) @binding(2) var<storage,read> b:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let id=gid.x;
+ if(id>=65536u){return;}
+ let oc=id/64u;
+ let p=id%64u;
+ var sum=b[oc];
+ let base=oc*256u;
+ for(var ic=0u;ic<256u;ic++){
+  sum=sum+x[ic*64u+p]*w[base+ic];
+ }
+ y[id]=sum;
+}`;
+
+async function run(){
+ logBox.textContent="";
+ try{
+  if(!navigator.gpu)fail("当前Safari没有可用WebGPU");
+  const file=document.getElementById("file").files[0];
+  if(!file)fail("请先选择模型文件");
+
+  log("========== DreamLite V6.67.7 ==========");
+  log("模型文件："+file.name);
+  log("文件大小："+file.size+" bytes");
+
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter)fail("无法取得GPU Adapter");
+  const info=adapter.info||{};
+  log("GPU："+(info.description||info.device||"Apple GPU"));
+  log("maxBufferSize："+adapter.limits.maxBufferSize);
+  log("maxStorageBufferBindingSize："+adapter.limits.maxStorageBufferBindingSize);
+
+  const device=await adapter.requestDevice();
+  const buffer=await file.arrayBuffer();
+  const parsed=parseSafetensors(buffer);
+  const header=parsed.header;
+  const dataStart=parsed.dataStart;
+
+  log("Header解析成功");
+
+  const prefix="down_blocks.1.resnets.0.";
+
+  const dw=getTensor(
+   header,buffer,dataStart,
+   prefix+"conv1.depthwise.weight",[256,1,3,3]
+  );
+  const pw=getTensor(
+   header,buffer,dataStart,
+   prefix+"conv1.pointwise.weight",[1024,256,1,1]
+  );
+
+  const dwBias=getOptionalBias(
+   header,buffer,dataStart,
+   prefix+"conv1.depthwise.bias",256
+  );
+  const pwBias=getOptionalBias(
+   header,buffer,dataStart,
+   prefix+"conv1.pointwise.bias",1024
+  );
+
+  log("");
+  log("========== CPU参考计算 ==========");
+
+  const input=makeInput();
+  const cpuDW=cpuDepthwise(input,dw,dwBias);
+  checkFinite(cpuDW,"CPU Depthwise");
+  log("CPU Depthwise完成");
+
+  const cpuPW=cpuPointwise(cpuDW,pw,pwBias);
+  checkFinite(cpuPW,"CPU Pointwise");
+  log("CPU Pointwise完成");
+
+  log("");
+  log("========== GPU Depthwise ==========");
+
+  const usage=GPUBufferUsage.STORAGE;
+  const xBuf=gpuBuffer(device,input,usage);
+  const dwBuf=gpuBuffer(device,dw,usage);
+  const dwBiasBuf=gpuBuffer(device,dwBias,usage);
+  const dwOut=device.createBuffer({
+   size:N*4,
+   usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+  });
+
+  const dwModule=device.createShaderModule({code:depthShader});
+  const dwPipeline=await device.createComputePipelineAsync({
+   layout:"auto",
+   compute:{module:dwModule,entryPoint:"main"}
+  });
+
+  const dwGroup=device.createBindGroup({
+   layout:dwPipeline.getBindGroupLayout(0),
+   entries:[
+    {binding:0,resource:{buffer:xBuf}},
+    {binding:1,resource:{buffer:dwBuf}},
+    {binding:2,resource:{buffer:dwBiasBuf}},
+    {binding:3,resource:{buffer:dwOut}}
+   ]
+  });
+
+  let encoder=device.createCommandEncoder();
+  let pass=encoder.beginComputePass();
+  pass.setPipeline(dwPipeline);
+  pass.setBindGroup(0,dwGroup);
+  pass.dispatchWorkgroups(Math.ceil(N/64));
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+
+  const gpuDW=await readBuffer(device,dwOut,N);
+  checkFinite(gpuDW,"GPU Depthwise");
+
+  const dwError=maxError(cpuDW,gpuDW);
+  log("Depthwise CPU/GPU最大误差："+dwError);
+  if(dwError>THRESHOLD)fail("Depthwise对照失败");
+
+  log("PASS Depthwise");
+
+  log("");
+  log("========== GPU Pointwise ==========");
+  log("GPU Depthwise输出Buffer直接传入Pointwise");
+  log("没有CPU中转");
+
+  const pwBuf=gpuBuffer(device,pw,usage);
+  const pwBiasBuf=gpuBuffer(device,pwBias,usage);
+  const pwOut=device.createBuffer({
+   size:OUTN*4,
+   usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+  });
+
+  const pwModule=device.createShaderModule({code:pointShader});
+  const pwPipeline=await device.createComputePipelineAsync({
+   layout:"auto",
+   compute:{module:pwModule,entryPoint:"main"}
+  });
+
+  const pwGroup=device.createBindGroup({
+   layout:pwPipeline.getBindGroupLayout(0),
+   entries:[
+    {binding:0,resource:{buffer:dwOut}},
+    {binding:1,resource:{buffer:pwBuf}},
+    {binding:2,resource:{buffer:pwBiasBuf}},
+    {binding:3,resource:{buffer:pwOut}}
+   ]
+  });
+
+  encoder=device.createCommandEncoder();
+  pass=encoder.beginComputePass();
+  pass.setPipeline(pwPipeline);
+  pass.setBindGroup(0,pwGroup);
+  pass.dispatchWorkgroups(Math.ceil(OUTN/64));
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+
+  const gpuPW=await readBuffer(device,pwOut,OUTN);
+  checkFinite(gpuPW,"GPU Pointwise");
+
+  const pwError=maxError(cpuPW,gpuPW);
+  log("Pointwise CPU/GPU最大误差："+pwError);
+  if(pwError>THRESHOLD)fail("Pointwise对照失败");
+
+  log("PASS Pointwise");
+
+  log("");
+  log("========== 连续数据流验证 ==========");
+  log("GPU Depthwise输出 → GPU Pointwise输入");
+  log("没有CPU中转");
+
+  const chainError=maxError(cpuPW,gpuPW);
+  log("最终连续输出最大误差："+chainError);
+  if(chainError>THRESHOLD)fail("连续输出对照失败");
+
+  log("PASS Conv1连续输出");
+
+  log("");
+  log("========== 最终结果 ==========");
+  log("全部通过：Conv1 Depthwise → Pointwise 连续GPU测试成功");
+  log("输入为合成数据，卷积权重为真实模型BF16权重。");
+  log("尚未执行完整ResNet、UNet、Scheduler或VAE生图。");
+
+  xBuf.destroy();
+  dwBuf.destroy();
+  dwBiasBuf.destroy();
+  dwOut.destroy();
+  pwBuf.destroy();
+  pwBiasBuf.destroy();
+  pwOut.destroy();
+  device.destroy();
+
+ }catch(e){
+  log("");
+  log("========== 测试中断 ==========");
+  log("ERROR："+(e.message||String(e)));
+  console.error(e);
+ }
+}
+
+document.getElementById("run").addEventListener("click",run);
+</script>
+</body>
+</html>
