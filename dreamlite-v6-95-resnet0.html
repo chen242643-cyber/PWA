@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.95 ResNet0</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+h2{color:#ff83bd;margin:5px 0 12px}
+.card{
+ background:#1b1927;border:1px solid #393347;
+ border-radius:12px;padding:14px;margin:12px 0
+}
+button{
+ background:#ff83bd;color:#21101b;border:0;
+ padding:13px 17px;border-radius:9px;
+ font-weight:bold;width:100%;margin-top:10px
+}
+input{width:100%;margin-top:10px}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090910;padding:12px;border-radius:8px;
+ font-size:12px;line-height:1.6;color:#b8f5cf;
+ min-height:180px
+}
+.small{font-size:12px;color:#aaa;line-height:1.6}
+.ok{color:#8cf0b0}
+.err{color:#ff7777}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.95</h2>
+<div class="small">
+真实 ResNet0 权重加载与前向诊断<br>
+模型：diffusion_pytorch_model.safetensors<br>
+目标：down_blocks.1.resnets.0
+</div>
+
+<div class="card">
+<b>① 选择真实模型文件</b>
+<input id="file" type="file" accept=".safetensors">
+<div class="small" id="fileInfo">等待选择模型文件</div>
+</div>
+
+<div class="card">
+<b>② ResNet0 权重检查</b>
+<div class="small">
+需要读取12个真实Tensor：<br>
+conv1.depthwise / pointwise<br>
+conv2.depthwise / pointwise<br>
+norm1 / norm2<br>
+time_emb_proj<br>
+conv_shortcut
+</div>
+<button id="load">加载真实权重</button>
+</div>
+
+<div class="card">
+<b>③ 执行 ResNet0 测试</b>
+<div class="small">
+输入：[1,256,4,4]<br>
+中间通道：1024<br>
+输出：[1,512,4,4]<br>
+GroupNorm：32组<br>
+激活：SiLU
+</div>
+<button id="run" disabled>执行前向计算</button>
+</div>
+
+<div class="card">
+<b>④ 诊断日志</b>
+<pre id="log">DreamLite V6.95 已启动
+等待选择 safetensors 文件……</pre>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+let selectedFile=null;
+let tensors={};
+let tensorInfo={};
+let running=false;
+
+function log(s){
+ $("log").textContent+=s+"\n";
+ $("log").scrollTop=$("log").scrollHeight;
+}
+
+function fail(s){
+ log("❌ "+s);
+ throw new Error(s);
+}
+
+function shapeEqual(a,b){
+ return a.length===b.length &&
+ a.every((v,i)=>v===b[i]);
+}
+
+function bytesForShape(shape){
+ return shape.reduce((a,b)=>a*b,1)*2;
+}
+
+const prefix="down_blocks.1.resnets.0.";
+
+const required={
+ "conv1.depthwise.weight":[256,1,3,3],
+ "conv1.pointwise.weight":[1024,256,1,1],
+ "conv2.depthwise.weight":[1024,1,3,3],
+ "conv2.pointwise.weight":[512,1024,1,1],
+ "norm1.weight":[256],
+ "norm1.bias":[256],
+ "norm2.weight":[1024],
+ "norm2.bias":[1024],
+ "time_emb_proj.weight":[1024,1024],
+ "time_emb_proj.bias":[1024],
+ "conv_shortcut.weight":[512,256,1,1],
+ "conv_shortcut.bias":[512]
+};
+
+$("file").addEventListener("change",e=>{
+ selectedFile=e.target.files[0]||null;
+ if(!selectedFile)return;
+ $("fileInfo").textContent=
+ selectedFile.name+" · "+selectedFile.size.toLocaleString()+" bytes";
+ $("log").textContent="文件已选择："+selectedFile.name+"\n";
+});
+
+async function readHeader(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ const view=new DataView(first);
+ const headerLength=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerLength) ||
+ headerLength<=0 || headerLength>100000000){
+  fail("Safetensors Header长度异常");
+ }
+
+ const headerBuffer=await file.slice(8,8+headerLength).arrayBuffer();
+ const text=new TextDecoder().decode(headerBuffer);
+ const header=JSON.parse(text);
+
+ return {
+  header,
+  dataStart:8+headerLength,
+  headerLength
+ };
+}
+
+async function readTensor(file,dataStart,name,meta){
+ const start=dataStart+meta.data_offsets[0];
+ const end=dataStart+meta.data_offsets[1];
+ const expected=bytesForShape(meta.shape);
+
+ if(end-start!==expected){
+  fail(name+" 数据长度与BF16 Shape不匹配");
+ }
+
+ const buffer=await file.slice(start,end).arrayBuffer();
+ const view=new DataView(buffer);
+ const count=meta.shape.reduce((a,b)=>a*b,1);
+ const output=new Float32Array(count);
+
+ for(let i=0;i<count;i++){
+  const bits=view.getUint16(i*2,true);
+  const fbits=bits<<16;
+  const tmp=new ArrayBuffer(4);
+  new DataView(tmp).setUint32(0,fbits,false);
+  output[i]=new DataView(tmp).getFloat32(0,false);
+ }
+
+ return output;
+}
+
+async function loadWeights(){
+ if(!selectedFile)fail("请先选择模型文件");
+
+ tensors={};
+ tensorInfo={};
+
+ log("========== DreamLite V6.95 ==========");
+ log("文件："+selectedFile.name);
+ log("文件大小："+selectedFile.size+" bytes");
+
+ const parsed=await readHeader(selectedFile);
+ const header=parsed.header;
+
+ log("Safetensors Header解析成功");
+ log("Header长度："+parsed.headerLength);
+ log("数据区起点："+parsed.dataStart);
+
+ let total=0;
+
+ for(const key of Object.keys(required)){
+  const name=prefix+key;
+  const meta=header[name];
+
+  if(!meta){
+   fail("缺少真实Tensor："+name);
+  }
+
+  if(meta.dtype!=="BF16"){
+   fail(name+" 精度不是BF16，而是"+meta.dtype);
+  }
+
+  if(!shapeEqual(meta.shape,required[key])){
+   fail(name+" Shape错误："+JSON.stringify(meta.shape));
+  }
+
+  const data=await readTensor(
+   selectedFile,parsed.dataStart,name,meta
+  );
+
+  tensors[key]=data;
+  tensorInfo[key]=meta;
+  total+=data.length;
+
+  log("读取："+key);
+  log("Shape："+JSON.stringify(meta.shape));
+  log("dtype："+meta.dtype);
+  log("元素："+data.length.toLocaleString());
+ }
+
+ log("--------------------------------");
+ log("真实Tensor数量："+Object.keys(tensors).length);
+ log("总参数元素："+total.toLocaleString());
+ log("真实BF16权重加载成功");
+
+ $("run").disabled=false;
+ log("权重检查：PASS");
+}
+
+$("load").onclick=async()=>{
+ $("load").disabled=true;
+ try{
+  await loadWeights();
+ }catch(e){
+  log("加载失败："+e.message);
+ }finally{
+  $("load").disabled=false;
+ }
+};
+
+// 固定随机测试数据，便于重复对比
+function makeInput(length,seed){
+ const a=new Float32Array(length);
+ let x=seed>>>0;
+ for(let i=0;i<length;i++){
+  x=(1664525*x+1013904223)>>>0;
+  a[i]=((x/4294967296)-0.5)*0.2;
+ }
+ return a;
+}
+
+function silu(x){
+ return x/(1+Math.exp(-x));
+}
+
+function groupNorm(input,channels,weights,bias,eps=1e-5){
+ const spatial=16;
+ const groups=32;
+ const perGroup=channels/groups;
+ const output=new Float32Array(input.length);
+
+ for(let g=0;g<groups;g++){
+  let sum=0;
+  let sum2=0;
+  const start=g*perGroup*spatial;
+  const count=perGroup*spatial;
+
+  for(let i=0;i<count;i++){
+   const v=input[start+i];
+   sum+=v;
+   sum2+=v*v;
+  }
+
+  const mean=sum/count;
+  const variance=Math.max(0,sum2/count-mean*mean);
+  const inv=1/Math.sqrt(variance+eps);
+
+  for(let c=0;c<perGroup;c++){
+   const channel=g*perGroup+c;
+   const scale=weights[channel];
+   const shift=bias[channel];
+   const base=channel*spatial;
+
+   for(let p=0;p<spatial;p++){
+    output[base+p]=
+     (input[base+p]-mean)*inv*scale+shift;
+   }
+  }
+ }
+ return output;
+}
+
+function depthwiseConv(input,channels,weight){
+ const spatial=16;
+ const H=4,W=4;
+ const output=new Float32Array(input.length);
+
+ for(let c=0;c<channels;c++){
+  const base=c*spatial;
+
+  for(let y=0;y<H;y++){
+   for(let x=0;x<W;x++){
+    let sum=0;
+
+    for(let ky=0;ky<3;ky++){
+     for(let kx=0;kx<3;kx++){
+      const iy=y+ky-1;
+      const ix=x+kx-1;
+
+      if(iy<0||iy>=H||ix<0||ix>=W)continue;
+
+      const wi= c*9+ky*3+kx;
+      const ii=base+iy*W+ix;
+      sum+=input[ii]*weight[wi];
+     }
+    }
+
+    output[base+y*W+x]=sum;
+   }
+  }
+ }
+ return output;
+}
+
+function pointwiseConv(input,inC,outC,weight){
+ const spatial=16;
+ const output=new Float32Array(outC*spatial);
+
+ for(let oc=0;oc<outC;oc++){
+  const outBase=oc*spatial;
+  const weightBase=oc*inC;
+
+  for(let ic=0;ic<inC;ic++){
+   const w=weight[weightBase+ic];
+   const inBase=ic*spatial;
+
+   for(let p=0;p<spatial;p++){
+    output[outBase+p]+=input[inBase+p]*w;
+   }
+  }
+ }
+ return output;
+}
+
+function linear(input,outC,weight,bias){
+ const inC=input.length;
+ const output=new Float32Array(outC);
+
+ for(let o=0;o<outC;o++){
+  let sum=bias[o];
+  const base=o*inC;
+
+  for(let i=0;i<inC;i++){
+   sum+=weight[base+i]*input[i];
+  }
+  output[o]=sum;
+ }
+ return output;
+}
+
+function addTime(input,temb,channels){
+ const output=new Float32Array(input.length);
+ const spatial=16;
+
+ for(let c=0;c<channels;c++){
+  const v=temb[c];
+  const base=c*spatial;
+
+  for(let p=0;p<spatial;p++){
+   output[base+p]=input[base+p]+v;
+  }
+ }
+ return output;
+}
+
+function shortcutConv(input){
+ const weight=tensors["conv_shortcut.weight"];
+ const bias=tensors["conv_shortcut.bias"];
+ const output=pointwiseConv(input,256,512,weight);
+
+ for(let c=0;c<512;c++){
+  const base=c*16;
+  for(let p=0;p<16;p++){
+   output[base+p]+=bias[c];
+  }
+ }
+ return output;
+}
+
+function stats(a){
+ let min=Infinity,max=-Infinity,sum=0;
+ let nan=0;
+
+ for(let i=0;i<a.length;i++){
+  const v=a[i];
+  if(!Number.isFinite(v)){nan++;continue}
+  min=Math.min(min,v);
+  max=Math.max(max,v);
+  sum+=v;
+ }
+
+ return {
+  min,max,mean:sum/a.length,nan
+ };
+}
+
+async function runResnet(){
+ if(running)return;
+ running=true;
+ $("run").disabled=true;
+
+ try{
+  log("");
+  log("========== ResNet0前向计算 ==========");
+
+  const input=makeInput(256*16,20261228);
+  const temb=makeInput(1024,20261229);
+
+  log("输入：[1,256,4,4]");
+  log("时间嵌入：[1,1024]");
+
+  // 1. Norm1
+  let x=groupNorm(
+   input,256,
+   tensors["norm1.weight"],
+   tensors["norm1.bias"]
+  );
+  log("Norm1：PASS");
+
+  // 2. SiLU
+  for(let i=0;i<x.length;i++)x[i]=silu(x[i]);
+  log("SiLU1：PASS");
+
+  // 3. Depthwise Conv1
+  x=depthwiseConv(
+   x,256,tensors["conv1.depthwise.weight"]
+  );
+  log("Conv1 Depthwise：[1,256,4,4] PASS");
+
+  // 4. Pointwise Conv1
+  x=pointwiseConv(
+   x,256,1024,tensors["conv1.pointwise.weight"]
+  );
+  log("Conv1 Pointwise：[1,1024,4,4] PASS");
+
+  // 5. 时间嵌入SiLU和Linear
+  const activatedTemb=new Float32Array(1024);
+  for(let i=0;i<1024;i++){
+   activatedTemb[i]=silu(temb[i]);
+  }
+
+  const projected=linear(
+   activatedTemb,1024,
+   tensors["time_emb_proj.weight"],
+   tensors["time_emb_proj.bias"]
+  );
+  log("Time Embedding Linear：[1,1024] PASS");
+
+  // 6. 加入时间嵌入
+  x=addTime(x,projected,1024);
+  log("Time Embedding Add：PASS");
+
+  // 7. Norm2
+  x=groupNorm(
+   x,1024,
+   tensors["norm2.weight"],
+   tensors["norm2.bias"]
+  );
+  log("Norm2：PASS");
+
+  // 8. SiLU
+  for(let i=0;i<x.length;i++)x[i]=silu(x[i]);
+  log("SiLU2：PASS");
+
+  // 9. Depthwise Conv2
+  x=depthwiseConv(
+   x,1024,tensors["conv2.depthwise.weight"]
+  );
+  log("Conv2 Depthwise：[1,1024,4,4] PASS");
+
+  // 10. Pointwise Conv2
+  x=pointwiseConv(
+   x,1024,512,tensors["conv2.pointwise.weight"]
+  );
+  log("Conv2 Pointwise：[1,512,4,4] PASS");
+
+  // 11. Shortcut
+  const shortcut=shortcutConv(input);
+  log("Shortcut Conv：[1,512,4,4] PASS");
+
+  // 12. Residual Add
+  for(let i=0;i<x.length;i++){
+   x[i]=(x[i]+shortcut[i]);
+  }
+
+  log("Residual Add：PASS");
+
+  const result=stats(x);
+
+  log("--------------------------------");
+  log("输出Shape：[1,512,4,4]");
+  log("输出元素："+x.length);
+  log("最小值："+result.min);
+  log("最大值："+result.max);
+  log("平均值："+result.mean);
+  log("NaN/Infinity："+result.nan);
+
+  if(result.nan!==0){
+   fail("输出存在NaN或Infinity");
+  }
+
+  log("--------------------------------");
+  log("ResNet0 CPU Forward：PASS");
+  log("真实权重：已加载12个Tensor");
+  log("输入数据：合成测试数据");
+  log("时间嵌入：合成测试数据");
+  log("GPU计算：本版本尚未执行");
+  log("完整UNet：尚未执行");
+  log("文生图：尚未执行");
+
+ }catch(e){
+  log("前向计算失败："+e.message);
+  console.error(e);
+ }finally{
+  running=false;
+  $("run").disabled=false;
+ }
+}
+
+$("run").onclick=runResnet;
+
+</script>
+</body>
+</html>
