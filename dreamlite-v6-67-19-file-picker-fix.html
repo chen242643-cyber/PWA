@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.67.19 文件选择修复</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:20px;background:#100f18;color:#eee;font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif}
+h2{color:#ff83bd}
+.card{background:#191725;border:1px solid #393348;border-radius:14px;padding:16px;margin:14px 0}
+input[type=file]{display:block;width:100%;padding:14px;background:#242132;color:white;border:1px solid #665b80;border-radius:10px;font-size:15px}
+button{display:block;width:100%;padding:14px;margin-top:14px;border:0;border-radius:10px;background:#a78bfa;color:#100f18;font-weight:bold;font-size:16px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#191725;padding:14px;border-radius:10px;line-height:1.5;font-size:13px}
+small{color:#c9c3d8}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.19</h2>
+<p>iPhone Safari 原生文件选择器修复诊断</p>
+<div class="card">
+  <p><b>第 1 步：直接点击系统文件选择框</b></p>
+  <p><small>本页面不使用 JavaScript 模拟点击，不限制 .safetensors 扩展名。请直接点击下面的原生文件控件。</small></p>
+  <!-- 保持原生 input 可见、可点击；不要用 JS .click() 代理 -->
+  <input id="modelFile" type="file">
+  <pre id="log">尚未选择文件。点击上方原生文件选择框。</pre>
+  <button id="check" type="button">检查选择结果</button>
+</div>
+<div class="card">
+  <b>诊断说明</b>
+  <p>如果点击后仍立即出现“内部错误，无法与帮助程序通信”，问题发生在 Safari / iOS 文件选择器调用层，还没进入模型读取程序。</p>
+  <p>如果能选中文件，本页会显示文件名和大小。此页只检查文件选择，不会上传文件或发送到服务器。</p>
+</div>
+<script>
+"use strict";
+const input=document.getElementById("modelFile");
+const log=document.getElementById("log");
+function showFile(){
+  const f=input.files && input.files[0];
+  if(!f){
+    log.textContent="尚未取得文件。";
+    return;
+  }
+  log.textContent=
+    "文件选择成功！\n"+
+    "文件名："+f.name+"\n"+
+    "文件大小："+f.size+" bytes\n"+
+    "约："+(f.size/1024/1024).toFixed(2)+" MiB\n"+
+    "MIME："+(f.type||"浏览器未提供")+"\n\n"+
+    "文件选择器已正常工作。下一步可回到 V6.67.18 进行模型权重诊断。";
+}
+input.addEventListener("change",showFile);
+document.getElementById("check").addEventListener("click",showFile);
+</script>
+</body>
+</html>
