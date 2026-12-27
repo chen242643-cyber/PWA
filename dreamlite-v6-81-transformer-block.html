@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.81 Transformer Block</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+h2{color:#ff83bd}
+.panel{
+ background:#1c1928;border:1px solid #393247;
+ border-radius:12px;padding:14px;margin:12px 0
+}
+button,input,select{
+ width:100%;padding:13px;margin:7px 0;
+ border-radius:8px;border:1px solid #554761;
+ background:#292438;color:white;font-size:15px
+}
+button{background:#ff83bd;color:#211421;font-weight:bold;border:0}
+button:disabled{opacity:.4}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090810;color:#c9f7d2;
+ padding:12px;border-radius:8px;
+ font-size:12px;line-height:1.55;min-height:240px
+}
+.small{font-size:12px;color:#aaa;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.81</h2>
+<div class="small">
+Transformer Block 连续前向验证<br>
+真实 Safetensors 权重 · CPU参考计算 · 架构审计
+</div>
+
+<div class="panel">
+<b>① 选择模型权重</b>
+<input id="file" type="file" accept=".safetensors">
+<div id="fileInfo" class="small">等待选择模型</div>
+</div>
+
+<div class="panel">
+<b>② Transformer Block</b>
+<select id="block">
+<option value="0">Block 0</option>
+<option value="1">Block 1</option>
+</select>
+<button id="run" disabled>开始 V6.81 架构验证</button>
+</div>
+
+<div class="panel">
+<b>③ 验证日志</b>
+<pre id="log">DreamLite V6.81 等待模型文件...</pre>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+
+function log(s){
+ logBox.textContent+=s+"\n";
+ logBox.scrollTop=logBox.scrollHeight;
+}
+function clearLog(){logBox.textContent=""}
+function assert(v,s){if(!v)throw Error(s)}
+
+let file=null;
+let header=null;
+let dataStart=0;
+
+const DIM=512;
+const HEADS=8;
+const HEAD_DIM=64;
+const KV_HEADS=1;
+const SEQ=16;
+const CONTEXT=77;
+const CONTEXT_DIM=2304;
+const EPS=1e-5;
+
+function randInput(length,seed){
+ const a=new Float32Array(length);
+ let x=seed>>>0;
+ for(let i=0;i<length;i++){
+  x=(Math.imul(x,1664525)+1013904223)>>>0;
+  a[i]=(x/4294967296-0.5)*2;
+ }
+ return a;
+}
+
+function bf16ToFloat32(buffer){
+ const dv=new DataView(buffer);
+ const out=new Float32Array(buffer.byteLength/2);
+ const tmp=new DataView(new ArrayBuffer(4));
+ for(let i=0;i<out.length;i++){
+  tmp.setUint32(0,dv.getUint16(i*2,true)<<16,true);
+  out[i]=tmp.getFloat32(0,true);
+ }
+ return out;
+}
+
+async function parseFile(f){
+ const first=await f.slice(0,8).arrayBuffer();
+ const length=Number(new DataView(first).getBigUint64(0,true));
+ assert(length>0&&length<100*1024*1024,"Header长度异常");
+
+ const json=await f.slice(8,8+length).arrayBuffer();
+ header=JSON.parse(new TextDecoder().decode(json));
+ dataStart=8+length;
+
+ return Object.keys(header).filter(k=>k!=="__metadata__").length;
+}
+
+function tensorName(name){
+ return header[name]?name:null;
+}
+
+async function readTensor(name,shape){
+ const t=header[name];
+ assert(t,"缺少Tensor："+name);
+ assert(t.dtype==="BF16","Tensor不是BF16："+name);
+
+ const count=t.shape.reduce((a,b)=>a*b,1);
+
+ if(shape){
+  assert(
+   JSON.stringify(t.shape)===JSON.stringify(shape),
+   "Shape不匹配："+name+
+   " 实际="+JSON.stringify(t.shape)+
+   " 预期="+JSON.stringify(shape)
+  );
+ }
+
+ const begin=Number(t.data_offsets[0]);
+ const end=Number(t.data_offsets[1]);
+
+ assert(end-begin===count*2,"Tensor数据长度错误："+name);
+
+ const buf=await file.slice(
+  dataStart+begin,dataStart+end
+ ).arrayBuffer();
+
+ return bf16ToFloat32(buf);
+}
+
+function prefix(block){
+ return "down_blocks.1.attentions.0.transformer_blocks."+
+ block+".";
+}
+
+async function loadLinear(p,outDim,inDim){
+ const weightName=p+"weight";
+ const biasName=p+"bias";
+
+ const weight=await readTensor(
+  weightName,[outDim,inDim]
+ );
+
+ let bias;
+
+ if(header[biasName]){
+  bias=await readTensor(biasName,[outDim]);
+ }else{
+  bias=new Float32Array(outDim);
+  log("提示：没有Bias，按模型无Bias处理："+biasName);
+ }
+
+ return {weight,bias,outDim,inDim};
+}
+
+async function loadNorm(p,dim){
+ return {
+  weight:await readTensor(p+"weight",[dim]),
+  bias:await readTensor(p+"bias",[dim])
+ };
+}
+
+async function loadRMS(p,dim){
+ return {
+  weight:await readTensor(p+"weight",[dim])
+ };
+}
+
+/* LayerNorm */
+
+function layerNorm(x,norm,rows,dim){
+ const y=new Float32Array(x.length);
+
+ for(let r=0;r<rows;r++){
+  const base=r*dim;
+  let mean=0;
+
+  for(let j=0;j<dim;j++)mean+=x[base+j];
+  mean/=dim;
+
+  let variance=0;
+  for(let j=0;j<dim;j++){
+   const d=x[base+j]-mean;
+   variance+=d*d;
+  }
+  variance/=dim;
+
+  const inv=1/Math.sqrt(variance+EPS);
+
+  for(let j=0;j<dim;j++){
+   y[base+j]=
+    (x[base+j]-mean)*inv*
+    norm.weight[j]+norm.bias[j];
+  }
+ }
+ return y;
+}
+
+/* RMSNorm */
+
+function rmsNorm(x,norm,rows,dim){
+ const y=new Float32Array(x.length);
+
+ for(let r=0;r<rows;r++){
+  const base=r*dim;
+  let sum=0;
+
+  for(let j=0;j<dim;j++){
+   sum+=x[base+j]*x[base+j];
+  }
+
+  const inv=1/Math.sqrt(sum/dim+EPS);
+
+  for(let j=0;j<dim;j++){
+   y[base+j]=x[base+j]*inv*norm.weight[j];
+  }
+ }
+ return y;
+}
+
+/* Linear: PyTorch [out,in] */
+
+function linear(x,layer,rows){
+ const y=new Float32Array(rows*layer.outDim);
+
+ for(let r=0;r<rows;r++){
+  for(let o=0;o<layer.outDim;o++){
+   let sum=layer.bias[o];
+   const wb=o*layer.inDim;
+   const xb=r*layer.inDim;
+
+   for(let i=0;i<layer.inDim;i++){
+    sum+=x[xb+i]*layer.weight[wb+i];
+   }
+
+   y[r*layer.outDim+o]=sum;
+  }
+ }
+ return y;
+}
+
+function gelu(x){
+ const c=0.7071067811865476;
+ return x*0.5*(1+erf(x*c));
+}
+
+/* erf approximation */
+
+function erf(x){
+ const sign=x<0?-1:1;
+ x=Math.abs(x);
+
+ const t=1/(1+0.3275911*x);
+ const a1=0.254829592;
+ const a2=-0.284496736;
+ const a3=1.421413741;
+ const a4=-1.453152027;
+ const a5=1.061405429;
+
+ const y=1-(((((a5*t+a4)*t)+a3)*t+a2)*t+a1)*t*
+ Math.exp(-x*x);
+
+ return sign*y;
+}
+
+/* GEGLU */
+
+function geglu(x,layer,rows){
+ const projected=linear(x,layer,rows);
+ const inner=layer.outDim/2;
+ const out=new Float32Array(rows*inner);
+
+ for(let r=0;r<rows;r++){
+  for(let j=0;j<inner;j++){
+   const a=projected[r*layer.outDim+j];
+   const gate=projected[r*layer.outDim+inner+j];
+   out[r*inner+j]=a*gelu(gate);
+  }
+ }
+ return out;
+}
+
+/* Residual */
+
+function add(a,b){
+ assert(a.length===b.length,"Residual长度不匹配");
+ const y=new Float32Array(a.length);
+ for(let i=0;i<a.length;i++)y[i]=a[i]+b[i];
+ return y;
+}
+
+/* Cross Attention */
+
+function attention(q,k,v){
+ const out=new Float32Array(SEQ*DIM);
+ const scale=1/Math.sqrt(HEAD_DIM);
+
+ for(let s=0;s<SEQ;s++){
+  for(let h=0;h<HEADS;h++){
+   const qbase=s*DIM+h*HEAD_DIM;
+   const weights=new Float32Array(CONTEXT);
+   let max=-Infinity;
+
+   for(let t=0;t<CONTEXT;t++){
+    const kbase=t*HEAD_DIM;
+    let dot=0;
+
+    for(let d=0;d<HEAD_DIM;d++){
+     dot+=q[qbase+d]*k[kbase+d];
+    }
+
+    const score=dot*scale;
+    weights[t]=score;
+    if(score>max)max=score;
+   }
+
+   let denom=0;
+   for(let t=0;t<CONTEXT;t++){
+    weights[t]=Math.exp(weights[t]-max);
+    denom+=weights[t];
+   }
+
+   for(let t=0;t<CONTEXT;t++)weights[t]/=denom;
+
+   const obase=s*DIM+h*HEAD_DIM;
+
+   for(let d=0;d<HEAD_DIM;d++){
+    let sum=0;
+    for(let t=0;t<CONTEXT;t++){
+     sum+=weights[t]*v[t*HEAD_DIM+d];
+    }
+    out[obase+d]=sum;
+   }
+  }
+ }
+
+ return out;
+}
+
+function report(name,x){
+ let nan=0,inf=0,min=Infinity,max=-Infinity;
+
+ for(const v of x){
+  if(Number.isNaN(v))nan++;
+  if(!Number.isFinite(v))inf++;
+  if(v<min)min=v;
+  if(v>max)max=v;
+ }
+
+ log(name+" 元素："+x.length);
+ log(name+" min："+min);
+ log(name+" max："+max);
+ log(name+" NaN："+nan);
+ log(name+" Inf："+inf);
+
+ return nan===0&&inf===0;
+}
+
+/* Main */
+
+async function run(){
+ $("run").disabled=true;
+ clearLog();
+
+ try{
+  const b=Number($("block").value);
+  const p=prefix(b);
+
+  log("========== DreamLite V6.81 ==========");
+  log("Block："+b);
+  log("文件："+file.name);
+  log("GPU设备：等待初始化");
+  log("");
+
+  assert(navigator.gpu,"当前环境不支持WebGPU");
+
+  const adapter=await navigator.gpu.requestAdapter();
+  assert(adapter,"无法获取GPU Adapter");
+
+  const device=await adapter.requestDevice();
+
+  log("WebGPU Adapter获取成功");
+  log("CPU参考计算启动");
+  log("");
+
+  /* Load all weights */
+
+  log("========== 真实权重加载 ==========");
+
+  const norm1=await loadNorm(p+"norm1.",DIM);
+  const norm2=await loadNorm(p+"norm2.",DIM);
+  const norm3=await loadNorm(p+"norm3.",DIM);
+
+  const q=await loadLinear(p+"attn2.to_q.",DIM,DIM);
+  const k=await loadLinear(p+"attn2.to_k.",HEAD_DIM,CONTEXT_DIM);
+  const v=await loadLinear(p+"attn2.to_v.",HEAD_DIM,CONTEXT_DIM);
+  const o=await loadLinear(p+"attn2.to_out.0.",DIM,DIM);
+
+  const nq=await loadRMS(p+"attn2.norm_q.",HEAD_DIM);
+  const nk=await loadRMS(p+"attn2.norm_k.",HEAD_DIM);
+
+  const ff1=await loadLinear(p+"ff.net.0.proj.",3072,DIM);
+  const ff2=await loadLinear(p+"ff.net.2.",DIM,1536);
+
+  log("norm1/2/3：成功");
+  log("Q/K/V/O：成功");
+  log("Q/K RMSNorm：成功");
+  log("FFN GEGLU：成功");
+  log("");
+
+  /* Synthetic inputs */
+
+  let hidden=randInput(SEQ*DIM,20261228);
+  const context=randInput(CONTEXT*CONTEXT_DIM,20261229);
+
+  log("Hidden Shape：[1,16,512]");
+  log("Context Shape：[1,77,2304]");
+  log("输入数据：合成数据");
+  log("");
+
+  /* Norm1 */
+
+  log("========== 1. Norm1 ==========");
+  const n1=layerNorm(hidden,norm1,SEQ,DIM);
+  assert(report("Norm1",n1),"Norm1出现NaN/Inf");
+
+  /* Remove self attention */
+
+  log("");
+  log("========== 2. Remove Self-Attention ==========");
+  hidden=n1;
+  log("不执行Self-Attention");
+  log("不添加Self-Attention残差");
+  log("Norm1输出直接传递");
+  log("完成");
+
+  /* Norm2 */
+
+  log("");
+  log("========== 3. Norm2 ==========");
+  const n2=layerNorm(hidden,norm2,SEQ,DIM);
+  assert(report("Norm2",n2),"Norm2出现NaN/Inf");
+
+  /* Q K V */
+
+  log("");
+  log("========== 4. Q/K/V Projection ==========");
+
+  const Q=linear(n2,q,SEQ);
+  const K=linear(context,k,CONTEXT);
+  const V=linear(context,v,CONTEXT);
+
+  assert(report("Q",Q),"Q异常");
+  assert(report("K",K),"K异常");
+  assert(report("V",V),"V异常");
+
+  /* Q/K RMSNorm */
+
+  log("");
+  log("========== 5. Q/K RMSNorm ==========");
+
+  const QN=rmsNorm(Q,nq,SEQ*HEADS,HEAD_DIM);
+  const KN=rmsNorm(K,nk,CONTEXT,HEAD_DIM);
+
+  assert(report("Q RMSNorm",QN),"Q RMSNorm异常");
+  assert(report("K RMSNorm",KN),"K RMSNorm异常");
+
+  /* MQA */
+
+  log("");
+  log("========== 6. MQA Cross-Attention ==========");
+  log("Query Heads："+HEADS);
+  log("KV Heads："+KV_HEADS);
+  log("Attention Head Dim："+HEAD_DIM);
+
+  const A=attention(QN,KN,V);
+
+  assert(report("Attention",A),"Attention异常");
+
+  /* Output projection */
+
+  log("");
+  log("========== 7. Output Projection ==========");
+
+  const AO=linear(A,o,SEQ);
+  assert(report("Attention Output",AO),"Output异常");
+
+  hidden=add(AO,hidden);
+  assert(report("Attention Residual",hidden),"残差异常");
+
+  /* Norm3 */
+
+  log("");
+  log("========== 8. Norm3 ==========");
+
+  const n3=layerNorm(hidden,norm3,SEQ,DIM);
+  assert(report("Norm3",n3),"Norm3异常");
+
+  /* FFN */
+
+  log("");
+  log("========== 9. GEGLU FFN ==========");
+
+  const ff=geglu(n3,ff1,SEQ);
+  assert(report("GEGLU",ff),"GEGLU异常");
+
+  const ffout=linear(ff,ff2,SEQ);
+  assert(report("FFN Output",ffout),"FFN输出异常");
+
+  /* Final residual */
+
+  log("");
+  log("========== 10. FFN Residual ==========");
+
+  const output=add(ffout,hidden);
+  assert(report("Block Output",output),"最终输出异常");
+
+  /* Final */
+
+  log("");
+  log("========== V6.81 最终报告 ==========");
+  log("真实权重读取：成功");
+  log("Transformer Block："+b);
+  log("连续计算路径：完成");
+  log("NaN：0");
+  log("Inf：0");
+  log("");
+  log("V6.81 CPU REFERENCE：PASS");
+  log("");
+  log("注意：");
+  log("1. 本版执行的是CPU参考前向。");
+  log("2. 输入Hidden和Context是合成数据。");
+  log("3. 本版尚未完成完整Block GPU前向。");
+  log("4. GEGLU使用erf近似，仍需与PyTorch精确GELU核对。");
+  log("5. 本结果不代表端到端生图成功。");
+
+ }catch(e){
+  log("");
+  log("========== STOP / ERROR ==========");
+  log(e.stack||e.message||String(e));
+  log("");
+  log("发生错误时停止，不报告PASS。");
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+/* File */
+
+$("file").addEventListener("change",async e=>{
+ const f=e.target.files[0];
+ if(!f)return;
+
+ file=f;
+ $("run").disabled=true;
+ clearLog();
+
+ try{
+  log("正在解析Safetensors...");
+  const count=await parseFile(f);
+  log("Header解析成功");
+  log("Tensor数量："+count);
+  log("数据区起点："+dataStart);
+  log("文件大小："+f.size);
+
+  $("fileInfo").textContent=
+   f.name+" · "+(f.size/1024/1024).toFixed(2)+" MB";
+
+  $("run").disabled=false;
+ }catch(err){
+  log("文件解析失败："+err.message);
+ }
+});
+
+$("run").addEventListener("click",run);
+
+</script>
+</body>
+</html>
