@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.5 GroupNorm Fix</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+h2{color:#ff83bd}
+button,input{
+ width:100%;padding:13px;margin:8px 0;
+ border-radius:9px;border:1px solid #65516f;
+ background:#211d2c;color:white;font-size:15px
+}
+button{background:#a45be0;font-weight:bold}
+pre{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#090910;padding:13px;border-radius:9px;
+ font-size:12px;line-height:1.55;min-height:200px
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.67.5</h2>
+<p>GroupNorm GPU 修复验证</p>
+
+<input id="file" type="file" accept=".safetensors">
+<button id="run">开始 GroupNorm 测试</button>
+<pre id="log">等待开始……</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const box=$("log");
+
+function log(s){
+ box.textContent+=s+"\n";
+ box.scrollTop=box.scrollHeight;
+}
+
+function makeData(n,seed){
+ let x=seed>>>0;
+ const a=new Float32Array(n);
+ for(let i=0;i<n;i++){
+  x=(Math.imul(x,1664525)+1013904223)>>>0;
+  a[i]=(x/4294967296*2-1)*0.1;
+ }
+ return a;
+}
+
+function maxError(a,b){
+ if(a.length!==b.length)return Infinity;
+ let m=0;
+ for(let i=0;i<a.length;i++){
+  const e=Math.abs(a[i]-b[i]);
+  if(!Number.isFinite(e))return Infinity;
+  if(e>m)m=e;
+ }
+ return m;
+}
+
+function check(name,e){
+ const ok=Number.isFinite(e)&&e<=0.0002;
+ log((ok?"PASS ":"FAIL ")+name+"：最大误差 "+e.toExponential(8));
+ return ok;
+}
+
+function stats(name,a){
+ let min=Infinity,max=-Infinity;
+ for(const v of a){
+  min=Math.min(min,v);
+  max=Math.max(max,v);
+ }
+ log(name+" min="+min+" max="+max);
+}
+
+function makeGPUBuffer(device,data,usage){
+ const finalUsage=usage|GPUBufferUsage.COPY_DST;
+ const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+ const b=device.createBuffer({size,usage:finalUsage});
+ device.queue.writeBuffer(b,0,data);
+ return b;
+}
+
+async function readGPU(device,buffer,n){
+ const size=n*4;
+ const staging=device.createBuffer({
+  size,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+ const encoder=device.createCommandEncoder();
+ encoder.copyBufferToBuffer(buffer,0,staging,0,size);
+ device.queue.submit([encoder.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ await staging.mapAsync(GPUMapMode.READ);
+ const result=new Float32Array(staging.getMappedRange().slice(0));
+ staging.unmap();
+ staging.destroy();
+ return result;
+}
+
+function decodeBF16(view,offset){
+ const bits=view.getUint16(offset,true)<<16;
+ const u=new Uint32Array([bits]);
+ return new Float32Array(u.buffer)[0];
+}
+
+async function readNormWeights(file){
+ const first=await file.slice(0,8).arrayBuffer();
+ const len=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(len)||len<=0||len>100000000){
+  throw Error("Safetensors Header 长度异常");
+ }
+
+ const header=JSON.parse(
+  await file.slice(8,8+len).text()
+ );
+
+ const dataStart=8+len;
+
+ async function tensor(name){
+  const t=header[name];
+  if(!t)throw Error("缺少模型权重："+name);
+
+  const count=t.shape.reduce((a,b)=>a*b,1);
+  const start=dataStart+t.data_offsets[0];
+  const end=dataStart+t.data_offsets[1];
+
+  if(end-start!==count*2){
+   throw Error("不是预期的BF16权重："+name);
+  }
+
+  const buf=await file.slice(start,end).arrayBuffer();
+  const view=new DataView(buf);
+  const out=new Float32Array(count);
+
+  for(let i=0;i<count;i++){
+   out[i]=decodeBF16(view,i*2);
+  }
+  return out;
+ }
+
+ const prefix="down_blocks.1.resnets.0.norm1.";
+
+ return {
+  gamma:await tensor(prefix+"weight"),
+  beta:await tensor(prefix+"bias")
+ };
+}
+
+/* CPU GroupNorm：两遍计算 */
+function groupNormCPU(x,gamma,beta,C,H,W,G,eps){
+ const hw=H*W;
+ const cg=C/G;
+ const count=cg*hw;
+ const out=new Float32Array(x.length);
+ const means=new Float32Array(G);
+ const vars=new Float32Array(G);
+
+ for(let g=0;g<G;g++){
+  const start=g*count;
+  const end=start+count;
+
+  let sum=0;
+  for(let i=start;i<end;i++)sum+=x[i];
+
+  const mean=sum/count;
+  means[g]=mean;
+
+  let sq=0;
+  for(let i=start;i<end;i++){
+   const d=x[i]-mean;
+   sq+=d*d;
+  }
+
+  const variance=sq/count;
+  vars[g]=variance;
+
+  const inv=1/Math.sqrt(variance+eps);
+
+  for(let c=0;c<cg;c++){
+   const ch=g*cg+c;
+   const base=ch*hw;
+
+   for(let q=0;q<hw;q++){
+    const i=base+q;
+    out[i]=(x[i]-mean)*inv*gamma[ch]+beta[ch];
+   }
+  }
+ }
+
+ return {out,means,vars};
+}
+
+/* GPU GroupNorm */
+async function groupNormGPU(device,x,gamma,beta,C,H,W,G,eps){
+
+ const hw=H*W;
+ const n=x.length;
+
+ const bx=makeGPUBuffer(
+  device,x,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ );
+
+ const bg=makeGPUBuffer(
+  device,gamma,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ );
+
+ const bb=makeGPUBuffer(
+  device,beta,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ );
+
+ const by=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ const bs=device.createBuffer({
+  size:G*2*4,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+
+ /* 明确写入Uniform，避免结构偏移问题 */
+ const uniformData=new ArrayBuffer(32);
+ const dv=new DataView(uniformData);
+ dv.setUint32(0,C,true);
+ dv.setUint32(4,H,true);
+ dv.setUint32(8,W,true);
+ dv.setUint32(12,G,true);
+ dv.setFloat32(16,eps,true);
+
+ const bu=device.createBuffer({
+  size:32,
+  usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+ });
+
+ device.queue.writeBuffer(bu,0,uniformData);
+
+ const shader=`
+struct Params {
+ c:u32,
+ h:u32,
+ w:u32,
+ groups:u32,
+ eps:f32,
+ pad0:u32,
+ pad1:u32,
+ pad2:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> x:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> gamma:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> beta:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> y:array<f32>;
+
+@group(0) @binding(4)
+var<storage,read_write> stats:array<f32>;
+
+@group(0) @binding(5)
+var<uniform> p:Params;
+
+@compute @workgroup_size(1)
+fn main(@builtin(workgroup_id) id:vec3<u32>){
+
+ let g=id.x;
+ if(g>=p.groups){return;}
+
+ let hw=p.h*p.w;
+ let cg=p.c/p.groups;
+ let count=cg*hw;
+ let start=g*count;
+
+ var sum=0.0;
+
+ for(var i=0u;i<count;i++){
+  sum+=x[start+i];
+ }
+
+ let mean=sum/f32(count);
+
+ var sq=0.0;
+
+ for(var i=0u;i<count;i++){
+  let d=x[start+i]-mean;
+  sq+=d*d;
+ }
+
+ let variance=sq/f32(count);
+ let inv=inverseSqrt(variance+p.eps);
+
+ stats[g*2u]=mean;
+ stats[g*2u+1u]=variance;
+
+ for(var c=0u;c<cg;c++){
+  let ch=g*cg+c;
+  let base=ch*hw;
+
+  for(var q=0u;q<hw;q++){
+   let i=base+q;
+   y[i]=(x[i]-mean)*inv*gamma[ch]+beta[ch];
+  }
+ }
+}
+`;
+
+ const module=device.createShaderModule({code:shader});
+
+ const info=await module.getCompilationInfo();
+ for(const m of info.messages){
+  if(m.type==="error"){
+   throw Error("WGSL编译错误："+m.message);
+  }
+ }
+
+ const pipeline=await device.createComputePipelineAsync({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:bx}},
+   {binding:1,resource:{buffer:bg}},
+   {binding:2,resource:{buffer:bb}},
+   {binding:3,resource:{buffer:by}},
+   {binding:4,resource:{buffer:bs}},
+   {binding:5,resource:{buffer:bu}}
+  ]
+ });
+
+ const encoder=device.createCommandEncoder();
+ const pass=encoder.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bind);
+ pass.dispatchWorkgroups(G);
+ pass.end();
+
+ device.queue.submit([encoder.finish()]);
+ await device.queue.onSubmittedWorkDone();
+
+ const output=await readGPU(device,by,n);
+ const rawStats=await readGPU(device,bs,G*2);
+
+ const means=new Float32Array(G);
+ const vars=new Float32Array(G);
+
+ for(let i=0;i<G;i++){
+  means[i]=rawStats[i*2];
+  vars[i]=rawStats[i*2+1];
+ }
+
+ return {
+  output,means,vars,
+  buffers:[bx,bg,bb,by,bs,bu]
+ };
+}
+
+async function run(){
+
+ box.textContent="";
+ log("========== DreamLite V6.67.5 ==========");
+
+ if(!navigator.gpu)throw Error("浏览器不支持WebGPU");
+
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw Error("GPU Adapter获取失败");
+
+ const device=await adapter.requestDevice();
+
+ log("GPU："+(adapter.name||"WebGPU"));
+ log("maxBufferSize："+adapter.limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+adapter.limits.maxStorageBufferBindingSize);
+
+ const file=$("file").files[0];
+ if(!file)throw Error("请先选择模型文件");
+
+ log("读取模型："+file.name);
+ log("文件大小："+file.size+" bytes");
+
+ const weights=await readNormWeights(file);
+ const gamma=weights.gamma;
+ const beta=weights.beta;
+
+ log("Header解析成功");
+ log("Norm1 Gamma："+gamma.length);
+ log("Norm1 Beta："+beta.length);
+
+ const C=256,H=8,W=8,G=32,EPS=1e-5;
+ const input=makeData(C*H*W,101);
+
+ log("\n========== CPU GroupNorm ==========");
+
+ const cpu=groupNormCPU(
+  input,gamma,beta,C,H,W,G,EPS
+ );
+
+ stats("CPU Input",input);
+ stats("CPU Mean",cpu.means);
+ stats("CPU Variance",cpu.vars);
+ stats("CPU Output",cpu.out);
+
+ log("\n========== GPU GroupNorm ==========");
+
+ const gpu=await groupNormGPU(
+  device,input,gamma,beta,C,H,W,G,EPS
+ );
+
+ stats("GPU Mean",gpu.means);
+ stats("GPU Variance",gpu.vars);
+ stats("GPU Output",gpu.output);
+
+ log("\n========== 数据传输核对 ==========");
+
+ const bx=makeGPUBuffer(
+  device,input,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ );
+
+ const bg=makeGPUBuffer(
+  device,gamma,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ );
+
+ const bb=makeGPUBuffer(
+  device,beta,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ );
+
+ const rx=await readGPU(device,bx,input.length);
+ const rg=await readGPU(device,bg,gamma.length);
+ const rb=await readGPU(device,bb,beta.length);
+
+ const p1=check("Input Buffer",maxError(input,rx));
+ const p2=check("Gamma Buffer",maxError(gamma,rg));
+ const p3=check("Beta Buffer",maxError(beta,rb));
+
+ log("\n========== 中间结果核对 ==========");
+
+ const p4=check("Group Mean",maxError(cpu.means,gpu.means));
+ const p5=check("Group Variance",maxError(cpu.vars,gpu.vars));
+
+ log("\n========== 最终输出核对 ==========");
+
+ const p6=check("GroupNorm Output",maxError(cpu.out,gpu.output));
+
+ log("\n========== 前5组数据 ==========");
+
+ for(let i=0;i<Math.min(5,G);i++){
+  log(
+   "Group "+i+
+   " CPU Mean="+cpu.means[i]+
+   " GPU Mean="+gpu.means[i]+
+   " CPU Var="+cpu.vars[i]+
+   " GPU Var="+gpu.vars[i]
+  );
+ }
+
+ log("\n========== 最终结果 ==========");
+
+ const all=[p1,p2,p3,p4,p5,p6].every(Boolean);
+
+ log(all?
+  "全部通过：GroupNorm GPU/CPU 对照成功":
+  "存在失败项目：请发送完整报告"
+ );
+
+ log("使用真实Norm权重和合成输入。");
+ log("这里只验证GroupNorm算子，不代表完整ResNet推理。");
+
+ bx.destroy();
+ bg.destroy();
+ bb.destroy();
+
+ for(const b of gpu.buffers)b.destroy();
+
+ device.destroy();
+}
+
+$("run").onclick=async()=>{
+ $("run").disabled=true;
+ try{
+  await run();
+ }catch(e){
+  log("\n测试中断："+(e.stack||e.message||e));
+ }finally{
+  $("run").disabled=false;
+ }
+};
+</script>
+</body>
+</html>
