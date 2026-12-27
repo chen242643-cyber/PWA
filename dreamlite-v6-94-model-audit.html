@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.94 Model Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+h2{color:#ff83bd;margin:5px 0 8px}
+.sub{color:#aaa;font-size:13px;line-height:1.6}
+.card{
+ background:#1b1926;border:1px solid #393348;
+ border-radius:13px;padding:14px;margin:12px 0
+}
+button,.filebtn{
+ background:#a78bfa;color:#100f18;border:0;
+ border-radius:9px;padding:12px 15px;
+ font-weight:bold;font-size:14px;cursor:pointer;
+ display:inline-block;margin:5px 4px 5px 0
+}
+input,select{
+ width:100%;padding:12px;margin:7px 0;
+ border-radius:8px;border:1px solid #514765;
+ background:#100f18;color:#fff;font-size:14px
+}
+.filebtn{background:#ff83bd}
+.stat{
+ display:grid;grid-template-columns:repeat(2,1fr);gap:8px
+}
+.box{
+ background:#242131;padding:12px;border-radius:9px;
+ min-width:0
+}
+.box b{display:block;color:#ff83bd;font-size:20px}
+.box span{font-size:12px;color:#aaa}
+.status{color:#a78bfa;white-space:pre-wrap;line-height:1.6;font-size:13px}
+.good{color:#80e6a4}
+.bad{color:#ff8585}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{
+ padding:9px 6px;border-bottom:1px solid #393348;
+ text-align:left;word-break:break-all
+}
+th{color:#ff83bd}
+.tablewrap{overflow-x:auto;max-height:520px;overflow-y:auto}
+.tag{
+ display:inline-block;background:#393348;color:#d9c9ff;
+ padding:3px 6px;border-radius:5px;font-size:11px
+}
+.small{font-size:12px;color:#aaa}
+#results{display:none}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.94</h2>
+<div class="sub">
+完整模型权重结构审计<br>
+Safetensors Header Scanner · 1075 Tensor Audit<br>
+本地解析，不上传文件，不加载全部权重。
+</div>
+
+<div class="card">
+ <b>① 选择真实模型文件</b>
+ <p class="small">选择 diffusion_pytorch_model.safetensors</p>
+ <input type="file" id="file" accept=".safetensors">
+ <button onclick="startAudit()">开始完整审计</button>
+ <div id="status" class="status">等待选择模型文件。</div>
+</div>
+
+<div id="results">
+
+ <div class="card">
+  <b>② 模型总体信息</b>
+  <div class="stat">
+   <div class="box"><b id="total">0</b><span>Tensor总数</span></div>
+   <div class="box"><b id="size">0</b><span>模型文件大小</span></div>
+   <div class="box"><b id="header">0</b><span>Header字节</span></div>
+   <div class="box"><b id="data">0</b><span>权重数据字节</span></div>
+  </div>
+  <p id="metadata" class="small"></p>
+ </div>
+
+ <div class="card">
+  <b>③ 模块分类统计</b>
+  <div id="categories"></div>
+ </div>
+
+ <div class="card">
+  <b>④ Tensor搜索</b>
+  <input id="search" placeholder="搜索名称，例如 down_blocks.1 或 norm">
+  <select id="filter">
+   <option value="全部">全部模块</option>
+  </select>
+  <select id="dtypeFilter">
+   <option value="全部">全部数据类型</option>
+  </select>
+  <div class="small" id="shown">显示 0 项</div>
+  <div class="tablewrap">
+   <table>
+    <thead>
+     <tr>
+      <th>Tensor名称</th>
+      <th>Shape</th>
+      <th>类型</th>
+      <th>大小</th>
+      <th>模块</th>
+     </tr>
+    </thead>
+    <tbody id="tbody"></tbody>
+   </table>
+  </div>
+  <button onclick="exportCSV()">导出CSV</button>
+  <button onclick="copyReport()">复制完整报告</button>
+ </div>
+
+ <div class="card">
+  <b>⑤ 架构审计报告</b>
+  <pre id="report" class="status"></pre>
+ </div>
+</div>
+
+<script>
+let tensors=[];
+let auditInfo={};
+let reportText="";
+
+const $=id=>document.getElementById(id);
+
+function setStatus(s,good=false){
+ $("status").textContent=s;
+ $("status").className="status "+(good?"good":"");
+}
+
+function fmtBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1024*1024)return (n/1024).toFixed(2)+" KB";
+ if(n<1024*1024*1024)return (n/1024/1024).toFixed(2)+" MB";
+ return (n/1024/1024/1024).toFixed(3)+" GB";
+}
+
+function classify(name){
+ const n=name.toLowerCase();
+
+ if(n.includes("time_embedding")||n.includes("time_embed"))
+  return "Time Embedding";
+
+ if(n.includes("conv_in")||n.includes("conv_out")||
+    n.includes("conv_shortcut"))
+  return "Convolution";
+
+ if(n.includes("down_blocks"))
+  return "Down Blocks";
+
+ if(n.includes("up_blocks"))
+  return "Up Blocks";
+
+ if(n.includes("mid_block"))
+  return "Mid Block";
+
+ if(n.includes("transformer_blocks"))
+  return "Transformer";
+
+ if(n.includes("attn")||n.includes("to_q")||
+    n.includes("to_k")||n.includes("to_v")||
+    n.includes("to_out")||n.includes("q_norm")||
+    n.includes("k_norm"))
+  return "Attention";
+
+ if(n.includes("resnet")||n.includes("norm1")||
+    n.includes("norm2")||n.includes("norm3")||
+    n.includes("group_norm")||n.includes("layer_norm"))
+  return "ResNet / Norm";
+
+ if(n.includes("proj_in")||n.includes("proj_out"))
+  return "Projection";
+
+ if(n.includes("encoder_hid")||n.includes("text_proj"))
+  return "Text Projection";
+
+ if(n.includes("class_embedding")||n.includes("add_embedding"))
+  return "Embedding";
+
+ if(n.includes("bias")||n.includes("weight"))
+  return "Other Parameters";
+
+ return "Other";
+}
+
+function dtypeBytes(dtype){
+ const map={
+  F64:8,F32:4,F16:2,BF16:2,
+  I64:8,I32:4,I16:2,I8:1,
+  U8:1,BOOL:1
+ };
+ return map[dtype]||0;
+}
+
+async function startAudit(){
+ const file=$("file").files[0];
+ if(!file){
+  setStatus("请先选择 safetensors 文件。");
+  return;
+ }
+
+ tensors=[];
+ $("results").style.display="none";
+ setStatus("正在读取 Safetensors Header……");
+
+ try{
+  if(file.size<8)throw new Error("文件小于8字节");
+
+  const first=await file.slice(0,8).arrayBuffer();
+  const view=new DataView(first);
+  const headerLength=Number(view.getBigUint64(0,true));
+
+  if(!Number.isSafeInteger(headerLength)||headerLength<=0)
+   throw new Error("Header长度无效");
+
+  if(headerLength>100*1024*1024)
+   throw new Error("Header异常：超过100MB");
+
+  const headerEnd=8+headerLength;
+  if(headerEnd>file.size)
+   throw new Error("Header长度超过文件大小");
+
+  setStatus(
+   "Header长度："+headerLength+
+   "\n正在读取JSON结构……"
+  );
+
+  const headerBuffer=await file.slice(8,headerEnd).arrayBuffer();
+  const jsonText=new TextDecoder().decode(headerBuffer);
+  const header=JSON.parse(jsonText);
+
+  let metadata=header.__metadata__||{};
+  let names=Object.keys(header).filter(k=>k!=="__metadata__");
+
+  for(const name of names){
+   const item=header[name];
+
+   if(!item||!Array.isArray(item.shape)||
+      !Array.isArray(item.data_offsets)){
+    throw new Error("Tensor结构异常："+name);
+   }
+
+   const start=Number(item.data_offsets[0]);
+   const end=Number(item.data_offsets[1]);
+
+   if(!Number.isSafeInteger(start)||
+      !Number.isSafeInteger(end)||end<start){
+    throw new Error("数据偏移异常："+name);
+   }
+
+   const bytes=end-start;
+   const expected=item.shape.reduce((a,b)=>a*Number(b),1)*
+                  dtypeBytes(item.dtype);
+
+   tensors.push({
+    name,
+    shape:item.shape,
+    dtype:item.dtype,
+    start,
+    end,
+    bytes,
+    expected,
+    category:classify(name)
+   });
+  }
+
+  const dataStart=headerEnd;
+  const dataBytes=file.size-dataStart;
+
+  const invalid=tensors.filter(t=>
+   t.end>dataBytes||t.start<0||t.end<t.start
+  );
+
+  const mismatch=tensors.filter(t=>
+   t.expected>0&&t.expected!==t.bytes
+  );
+
+  auditInfo={
+   filename:file.name,
+   fileSize:file.size,
+   headerLength,
+   dataStart,
+   dataBytes,
+   total:tensors.length,
+   metadata,
+   invalid:invalid.length,
+   mismatch:mismatch.length
+  };
+
+  renderResults();
+  setStatus(
+   "审计完成。\n"+
+   "Tensor数量："+tensors.length+
+   "\nHeader："+headerLength+" bytes"+
+   "\n数据区："+fmtBytes(dataBytes)+
+   "\n偏移越界："+invalid.length+
+   "\nShape字节不匹配："+mismatch.length,
+   true
+  );
+
+ }catch(e){
+  setStatus("审计失败："+e.message);
+  console.error(e);
+ }
+}
+
+function renderResults(){
+ $("results").style.display="block";
+
+ $("total").textContent=tensors.length;
+ $("size").textContent=fmtBytes(auditInfo.fileSize);
+ $("header").textContent=fmtBytes(auditInfo.headerLength);
+ $("data").textContent=fmtBytes(auditInfo.dataBytes);
+
+ $("metadata").textContent=
+  "文件："+auditInfo.filename+
+  "\nMetadata："+JSON.stringify(auditInfo.metadata);
+
+ renderCategories();
+ buildFilters();
+ renderTable();
+ buildReport();
+}
+
+function renderCategories(){
+ const counts={};
+ let bytes={};
+
+ for(const t of tensors){
+  counts[t.category]=(counts[t.category]||0)+1;
+  bytes[t.category]=(bytes[t.category]||0)+t.bytes;
+ }
+
+ $("categories").innerHTML="";
+ Object.keys(counts).sort().forEach(k=>{
+  const div=document.createElement("div");
+  div.className="box";
+  div.style.margin="7px 0";
+  div.innerHTML=
+   "<b>"+counts[k]+"</b>"+
+   "<span>"+k+" · "+fmtBytes(bytes[k])+"</span>";
+  $("categories").appendChild(div);
+ });
+}
+
+function buildFilters(){
+ const categories=[...new Set(tensors.map(t=>t.category))].sort();
+ const dtypes=[...new Set(tensors.map(t=>t.dtype))].sort();
+
+ $("filter").innerHTML='<option value="全部">全部模块</option>';
+ $("dtypeFilter").innerHTML='<option value="全部">全部数据类型</option>';
+
+ categories.forEach(x=>{
+  const o=document.createElement("option");
+  o.value=x;o.textContent=x;
+  $("filter").appendChild(o);
+ });
+
+ dtypes.forEach(x=>{
+  const o=document.createElement("option");
+  o.value=x;o.textContent=x;
+  $("dtypeFilter").appendChild(o);
+ });
+}
+
+function filtered(){
+ const q=$("search").value.toLowerCase();
+ const cat=$("filter").value;
+ const dtype=$("dtypeFilter").value;
+
+ return tensors.filter(t=>
+  (!q||t.name.toLowerCase().includes(q))&&
+  (cat==="全部"||t.category===cat)&&
+  (dtype==="全部"||t.dtype===dtype)
+ );
+}
+
+function renderTable(){
+ const list=filtered();
+ $("shown").textContent="显示 "+list.length+" / "+tensors.length+" 项";
+
+ const body=$("tbody");
+ body.innerHTML="";
+
+ const fragment=document.createDocumentFragment();
+
+ list.forEach(t=>{
+  const tr=document.createElement("tr");
+  const values=[
+   t.name,
+   "["+t.shape.join(", ")+"]",
+   t.dtype,
+   fmtBytes(t.bytes),
+   t.category
+  ];
+
+  values.forEach((v,i)=>{
+   const td=document.createElement("td");
+   td.textContent=v;
+   tr.appendChild(td);
+  });
+
+  fragment.appendChild(tr);
+ });
+
+ body.appendChild(fragment);
+}
+
+$("search").addEventListener("input",renderTable);
+$("filter").addEventListener("change",renderTable);
+$("dtypeFilter").addEventListener("change",renderTable);
+
+function buildReport(){
+ const groups={};
+
+ tensors.forEach(t=>{
+  groups[t.category]=(groups[t.category]||0)+1;
+ });
+
+ const dtypeGroups={};
+ tensors.forEach(t=>{
+  dtypeGroups[t.dtype]=(dtypeGroups[t.dtype]||0)+1;
+ });
+
+ const lines=[
+  "========== DreamLite V6.94 ==========",
+  "完整模型权重结构审计",
+  "",
+  "文件："+auditInfo.filename,
+  "文件大小："+auditInfo.fileSize+" bytes",
+  "Header长度："+auditInfo.headerLength,
+  "数据区起点："+auditInfo.dataStart,
+  "数据区大小："+auditInfo.dataBytes,
+  "Tensor总数："+auditInfo.total,
+  "偏移越界："+auditInfo.invalid,
+  "Shape字节不匹配："+auditInfo.mismatch,
+  "",
+  "========== 模块分类 =========="
+ ];
+
+ Object.keys(groups).sort().forEach(k=>{
+  lines.push(k+"："+groups[k]);
+ });
+
+ lines.push("");
+ lines.push("========== 数据类型 ==========");
+
+ Object.keys(dtypeGroups).sort().forEach(k=>{
+  lines.push(k+"："+dtypeGroups[k]);
+ });
+
+ lines.push("");
+ lines.push("========== 全部Tensor ==========");
+
+ tensors.forEach(t=>{
+  lines.push(
+   t.name+
+   " | Shape=["+t.shape.join(",")+"]"+
+   " | dtype="+t.dtype+
+   " | bytes="+t.bytes+
+   " | category="+t.category
+  );
+ });
+
+ reportText=lines.join("\n");
+ $("report").textContent=reportText;
+}
+
+function exportCSV(){
+ const rows=[
+  ["name","shape","dtype","bytes","start","end","category"]
+ ];
+
+ tensors.forEach(t=>{
+  rows.push([
+   t.name,
+   "["+t.shape.join(",")+"]",
+   t.dtype,
+   t.bytes,
+   t.start,
+   t.end,
+   t.category
+  ]);
+ });
+
+ const csv=rows.map(row=>
+  row.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(",")
+ ).join("\r\n");
+
+ const blob=new Blob(["\ufeff"+csv],{
+  type:"text/csv;charset=utf-8"
+ });
+
+ downloadBlob(blob,"dreamlite-v6-94-tensors.csv");
+}
+
+function copyReport(){
+ if(navigator.clipboard&&navigator.clipboard.writeText){
+  navigator.clipboard.writeText(reportText)
+   .then(()=>setStatus("完整审计报告已复制。",true))
+   .catch(()=>fallbackCopy());
+ }else{
+  fallbackCopy();
+ }
+}
+
+function fallbackCopy(){
+ const ta=document.createElement("textarea");
+ ta.value=reportText;
+ document.body.appendChild(ta);
+ ta.select();
+ try{
+  document.execCommand("copy");
+  setStatus("报告复制完成。",true);
+ }catch(e){
+  setStatus("复制失败，请使用导出CSV。");
+ }
+ ta.remove();
+}
+
+function downloadBlob(blob,name){
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download=name;
+ document.body.appendChild(a);
+ a.click();
+ a.remove();
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+}
+</script>
+</body>
+</html>
