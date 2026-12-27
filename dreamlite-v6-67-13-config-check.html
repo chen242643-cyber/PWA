@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.13 Config Check</title>
+<style>
+body{background:#101018;color:#eee;font-family:Arial;padding:16px}
+h2{color:#ff83bd}
+button{background:#a78bfa;color:white;border:0;border-radius:9px;padding:13px 18px;font-size:16px}
+input{display:block;margin:14px 0}
+pre{background:#191925;padding:14px;border-radius:10px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.6}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.13</h2>
+<p>本地模型与官方配置一致性检查</p>
+
+<label>选择模型 safetensors：</label>
+<input id="model" type="file" accept=".safetensors">
+
+<label>选择官方 unet/config.json：</label>
+<input id="config" type="file" accept=".json">
+
+<button id="run">开始检查</button>
+<pre id="log">等待选择文件……</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const box=$("log");
+
+function log(s){box.textContent+=s+"\n";}
+function fail(s){throw new Error(s);}
+
+function check(condition,message){
+ if(condition)log("PASS "+message);
+ else{
+  log("FAIL "+message);
+  return false;
+ }
+ return true;
+}
+
+async function readHeader(file){
+ const buffer=await file.arrayBuffer();
+ if(buffer.byteLength<8)fail("Safetensors文件无效");
+
+ const view=new DataView(buffer);
+ const len=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(len)||len<=0||len>buffer.byteLength-8){
+  fail("Header长度错误");
+ }
+
+ const json=JSON.parse(
+  new TextDecoder().decode(new Uint8Array(buffer,8,len))
+ );
+
+ return json;
+}
+
+async function run(){
+ $("run").disabled=true;
+ box.textContent="";
+
+ try{
+  const model=$("model").files[0];
+  const configFile=$("config").files[0];
+
+  if(!model||!configFile)fail("请同时选择模型和config.json");
+
+  log("========== DreamLite V6.67.13 ==========");
+  log("模型："+model.name);
+  log("模型大小："+model.size+" bytes");
+  log("配置："+configFile.name);
+
+  const [weights,configText]=await Promise.all([
+   readHeader(model),
+   configFile.text()
+  ]);
+
+  const c=JSON.parse(configText);
+
+  log("\n========== 模型身份 ==========");
+
+  check(c._class_name==="DreamLiteUNetModel","UNet模型类型");
+  check(c._diffusers_version==="0.37.0","Diffusers版本");
+
+  log("\n========== ResNet配置 ==========");
+
+  check(c.norm_num_groups===32,"GroupNorm组数为32");
+  check(c.norm_eps===1e-5,"GroupNorm epsilon为1e-5");
+  check(c.act_fn==="silu","激活函数为SiLU");
+  check(c.resnet_time_scale_shift==="default","Time Embedding模式为default");
+  check(c.resnet_skip_time_act===false,"Time Embedding前执行SiLU");
+  check(c.use_sep_conv===true,"使用Depthwise Separable Conv");
+  check(c.dropout===0,"Dropout为0");
+
+  log("\n========== 通道配置 ==========");
+
+  check(
+   JSON.stringify(c.block_out_channels)==="[256,512,896]",
+   "UNet通道配置为256/512/896"
+  );
+
+  check(c.cross_attention_dim===2304,"Cross Attention维度2304");
+
+  log("\n========== 目标ResNet权重 ==========");
+
+  const p="down_blocks.1.resnets.0.";
+
+  const expected={
+   "norm1.weight":[256],
+   "norm1.bias":[256],
+   "norm2.weight":[1024],
+   "norm2.bias":[1024],
+   "conv1.depthwise.weight":[256,1,3,3],
+   "conv1.pointwise.weight":[1024,256,1,1],
+   "conv2.depthwise.weight":[1024,1,3,3],
+   "conv2.pointwise.weight":[512,1024,1,1],
+   "time_emb_proj.weight":[1024,1024],
+   "time_emb_proj.bias":[1024],
+   "conv_shortcut.weight":[512,256,1,1],
+   "conv_shortcut.bias":[512]
+  };
+
+  let passed=0;
+  let failed=0;
+
+  for(const [name,shape] of Object.entries(expected)){
+   const t=weights[p+name];
+
+   if(!t){
+    log("FAIL 缺少 "+name);
+    failed++;
+    continue;
+   }
+
+   const same=JSON.stringify(t.shape)===JSON.stringify(shape);
+
+   if(same){
+    log("PASS "+name+" "+JSON.stringify(t.shape));
+    passed++;
+   }else{
+    log("FAIL "+name+" 实际："+JSON.stringify(t.shape));
+    failed++;
+   }
+  }
+
+  log("\n========== 最终报告 ==========");
+  log("配置检查完成");
+  log("权重匹配："+passed);
+  log("权重不匹配或缺失："+failed);
+
+  if(failed===0){
+   log("\nPASS：目标ResNet权重Shape全部匹配");
+  }else{
+   log("\nWARNING：发现权重不匹配，需要先排查");
+  }
+
+  log("\n注意：");
+  log("本次是配置与权重一致性检查，不是GPU推理。");
+  log("通过后进入完整ResNet连续GPU计算测试。");
+
+ }catch(e){
+  log("\nERROR："+(e.message||String(e)));
+  console.error(e);
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+</script>
+</body>
+</html>
