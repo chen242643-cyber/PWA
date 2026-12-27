@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.88 GPU Diagnostic</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+h2{color:#ff83bd}
+.panel{
+ background:#1c1928;border:1px solid #393247;
+ border-radius:12px;padding:14px;margin:12px 0
+}
+button,input{
+ width:100%;padding:13px;margin:7px 0;
+ border-radius:8px;border:1px solid #554761;
+ background:#292438;color:white;font-size:15px
+}
+button{background:#ff83bd;color:#211421;font-weight:bold}
+button:disabled{opacity:.4}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#090810;color:#c9f7d2;
+ padding:12px;border-radius:8px;
+ font-size:12px;line-height:1.55
+}
+.small{font-size:12px;color:#aaa;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.88</h2>
+
+<div class="small">
+GroupNorm GPU 独立诊断<br>
+GPU Buffer / Weight / Bias / Mean / Variance / Output
+</div>
+
+<div class="panel">
+<b>① 选择模型权重</b>
+<input id="file" type="file" accept=".safetensors">
+<div id="info" class="small">等待模型文件</div>
+</div>
+
+<div class="panel">
+<b>② 开始 GPU 诊断</b>
+<button id="run" disabled>运行 V6.88</button>
+</div>
+
+<div class="panel">
+<b>③ 诊断日志</b>
+<pre id="log">等待模型文件...</pre>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const box=$("log");
+
+function log(s){
+ box.textContent+=s+"\n";
+ box.scrollTop=box.scrollHeight;
+}
+function clearLog(){box.textContent=""}
+function check(v,s){if(!v)throw Error(s)}
+function align(n){return Math.max(4,Math.ceil(n/4)*4)}
+
+const C=512;
+const S=16;
+const GROUPS=32;
+const CP=16;
+const EPS=1e-6;
+
+let file=null;
+let header=null;
+let dataStart=0;
+let device=null;
+let buffers=[];
+
+const U=GPUBufferUsage;
+
+function track(b){
+ buffers.push(b);
+ return b;
+}
+
+/* ================= Safetensors ================= */
+
+async function parseFile(f){
+
+ const first=await f.slice(0,8).arrayBuffer();
+
+ check(first.byteLength===8,"Header头读取失败");
+
+ const len=Number(
+  new DataView(first).getBigUint64(0,true)
+ );
+
+ check(
+  Number.isSafeInteger(len)&&len>0&&len<100*1024*1024,
+  "Header长度异常"
+ );
+
+ const raw=await f.slice(8,8+len).arrayBuffer();
+
+ check(raw.byteLength===len,"Header读取不完整");
+
+ header=JSON.parse(
+  new TextDecoder().decode(raw)
+ );
+
+ dataStart=8+len;
+
+ return Object.keys(header)
+  .filter(k=>k!=="__metadata__").length;
+}
+
+async function tensor(name,shape){
+
+ const t=header[name];
+
+ check(t,"缺少Tensor："+name);
+ check(t.dtype==="BF16","Tensor不是BF16："+name);
+
+ check(
+  JSON.stringify(t.shape)===JSON.stringify(shape),
+  "Tensor Shape错误："+name+
+  " "+JSON.stringify(t.shape)
+ );
+
+ const count=shape.reduce((a,b)=>a*b,1);
+
+ const start=dataStart+Number(t.data_offsets[0]);
+ const end=dataStart+Number(t.data_offsets[1]);
+
+ check(
+  end-start===count*2,
+  "Tensor字节数错误："+name
+ );
+
+ const raw=await file.slice(start,end).arrayBuffer();
+
+ check(raw.byteLength===count*2,"Tensor读取不完整");
+
+ const dv=new DataView(raw);
+ const tmp=new DataView(new ArrayBuffer(4));
+
+ const out=new Float32Array(count);
+
+ for(let i=0;i<count;i++){
+  tmp.setUint32(
+   0,dv.getUint16(i*2,true)<<16,true
+  );
+  out[i]=tmp.getFloat32(0,true);
+ }
+
+ return out;
+}
+
+/* ================= 测试数据 ================= */
+
+function rand(n,seed){
+
+ const a=new Float32Array(n);
+ let x=seed>>>0;
+
+ for(let i=0;i<n;i++){
+  x=(Math.imul(x,1664525)+1013904223)>>>0;
+  a[i]=(x/4294967296-0.5)*0.2;
+ }
+
+ return a;
+}
+
+/* ================= CPU Oracle ================= */
+
+function oracle(input,weight,bias){
+
+ const out=new Float32Array(C*S);
+
+ const means=new Float32Array(GROUPS);
+ const vars=new Float32Array(GROUPS);
+
+ for(let g=0;g<GROUPS;g++){
+
+  let sum=0;
+
+  for(let c=0;c<CP;c++){
+   const channel=g*CP+c;
+   for(let s=0;s<S;s++){
+    sum+=input[channel*S+s];
+   }
+  }
+
+  const mean=sum/256;
+  means[g]=mean;
+
+  let variance=0;
+
+  for(let c=0;c<CP;c++){
+   const channel=g*CP+c;
+
+   for(let s=0;s<S;s++){
+    const d=input[channel*S+s]-mean;
+    variance+=d*d;
+   }
+  }
+
+  variance/=256;
+  vars[g]=variance;
+
+  const inv=1/Math.sqrt(variance+EPS);
+
+  for(let c=0;c<CP;c++){
+
+   const channel=g*CP+c;
+
+   for(let s=0;s<S;s++){
+
+    const idx=channel*S+s;
+
+    out[idx]=
+     (input[idx]-mean)*inv*
+     weight[channel]+bias[channel];
+   }
+  }
+ }
+
+ return {out,means,vars};
+}
+
+/* ================= WGSL ================= */
+
+const shader=`
+
+@group(0) @binding(0)
+var<storage,read> A:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> B:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> C:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> Y:array<f32>;
+
+@group(0) @binding(4)
+var<storage,read_write> D:array<f32>;
+
+/*
+ D[g*3+0] = Mean
+ D[g*3+1] = Variance
+ D[g*3+2] = Inverse Standard Deviation
+*/
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) id:vec3u){
+
+ let g=id.x;
+
+ if(g>=32u){return;}
+
+ var sum=0.0;
+
+ for(var c=0u;c<16u;c++){
+
+  let channel=g*16u+c;
+  let base=channel*16u;
+
+  for(var s=0u;s<16u;s++){
+   sum+=A[base+s];
+  }
+ }
+
+ let mean=sum/256.0;
+
+ var variance=0.0;
+
+ for(var c=0u;c<16u;c++){
+
+  let channel=g*16u+c;
+  let base=channel*16u;
+
+  for(var s=0u;s<16u;s++){
+
+   let d=A[base+s]-mean;
+   variance+=d*d;
+  }
+ }
+
+ variance/=256.0;
+
+ let inv=inverseSqrt(variance+0.000001);
+
+ D[g*3u]=mean;
+ D[g*3u+1u]=variance;
+ D[g*3u+2u]=inv;
+
+ for(var c=0u;c<16u;c++){
+
+  let channel=g*16u+c;
+  let base=channel*16u;
+
+  for(var s=0u;s<16u;s++){
+
+   let idx=base+s;
+
+   Y[idx]=
+    (A[idx]-mean)*inv*
+    B[channel]+C[channel];
+  }
+ }
+}
+`;
+
+/* ================= GPU Buffer ================= */
+
+function storage(data){
+
+ const b=track(device.createBuffer({
+  size:align(data.byteLength),
+  usage:U.STORAGE|U.COPY_DST|U.COPY_SRC
+ }));
+
+ device.queue.writeBuffer(b,0,data);
+
+ return b;
+}
+
+function output(n){
+
+ return track(device.createBuffer({
+  size:align(n*4),
+  usage:U.STORAGE|U.COPY_SRC
+ }));
+}
+
+async function readBuffer(buffer,n){
+
+ const read=track(device.createBuffer({
+  size:align(n*4),
+  usage:U.COPY_DST|U.MAP_READ
+ }));
+
+ const enc=device.createCommandEncoder();
+
+ enc.copyBufferToBuffer(
+  buffer,0,read,0,n*4
+ );
+
+ device.queue.submit([enc.finish()]);
+
+ await read.mapAsync(GPUMapMode.READ);
+
+ const result=new Float32Array(
+  read.getMappedRange().slice(0)
+ );
+
+ read.unmap();
+
+ return result;
+}
+
+/* ================= 比较 ================= */
+
+function compare(a,b,label,maxLimit,rmsLimit){
+
+ check(a.length===b.length,label+"长度不一致");
+
+ let max=0;
+ let sum=0;
+ let nan=0;
+ let inf=0;
+
+ for(let i=0;i<a.length;i++){
+
+  if(Number.isNaN(b[i]))nan++;
+  if(!Number.isFinite(b[i]))inf++;
+
+  const d=Math.abs(a[i]-b[i]);
+
+  if(d>max)max=d;
+
+  sum+=d*d;
+ }
+
+ const rms=Math.sqrt(sum/a.length);
+
+ log(label+" Max Error："+max);
+ log(label+" RMS Error："+rms);
+ log(label+" NaN："+nan+" Inf："+inf);
+
+ const pass=
+  max<maxLimit&&
+  rms<rmsLimit&&
+  nan===0&&
+  inf===0;
+
+ log(label+"："+(pass?"PASS":"FAIL"));
+
+ return pass;
+}
+
+/* ================= GPU 测试 ================= */
+
+async function run(){
+
+ $("run").disabled=true;
+ clearLog();
+ buffers=[];
+
+ try{
+
+  check(file,"请先选择模型文件");
+
+  log("========== DreamLite V6.88 ==========");
+
+  log("文件："+file.name);
+  log("大小："+file.size);
+
+  log("\n========== Safetensors ==========");
+
+  const count=await parseFile(file);
+
+  log("Header PASS");
+  log("Tensor数量："+count);
+  log("数据区："+dataStart);
+
+  log("\n========== 读取真实 GroupNorm ==========");
+
+  const prefix="down_blocks.1.attentions.0.norm.";
+
+  const weight=await tensor(prefix+"weight",[C]);
+  const bias=await tensor(prefix+"bias",[C]);
+
+  log("Weight：[512] BF16");
+  log("Bias：[512] BF16");
+
+  log("\n========== CPU Oracle ==========");
+
+  const input=rand(C*S,20261228);
+
+  const expected=oracle(input,weight,bias);
+
+  log("输入：[1,512,4,4]");
+  log("CPU Oracle计算完成");
+
+  log("\n========== GPU 初始化 ==========");
+
+  check(navigator.gpu,"WebGPU不可用");
+
+  const adapter=await navigator.gpu.requestAdapter();
+
+  check(adapter,"GPU Adapter获取失败");
+
+  device=await adapter.requestDevice();
+
+  device.addEventListener("uncapturederror",e=>{
+   log("GPU UNCAPTURED ERROR："+e.error.message);
+  });
+
+  log("GPU设备初始化成功");
+
+  const module=device.createShaderModule({
+   code:shader
+  });
+
+  const info=await module.getCompilationInfo();
+
+  const errors=info.messages.filter(
+   x=>x.type==="error"
+  );
+
+  if(errors.length){
+   throw Error(
+    errors.map(x=>x.message).join("\n")
+   );
+  }
+
+  const pipeline=await device.createComputePipelineAsync({
+   layout:"auto",
+   compute:{
+    module,
+    entryPoint:"main"
+   }
+  });
+
+  log("GroupNorm Pipeline创建成功");
+
+  log("\n========== GPU Buffer 上传 ==========");
+
+  const inputB=storage(input);
+  const weightB=storage(weight);
+  const biasB=storage(bias);
+
+  const resultB=output(C*S);
+  const debugB=output(GROUPS*3);
+
+  log("Input Buffer创建成功");
+  log("Weight Buffer创建成功");
+  log("Bias Buffer创建成功");
+  log("Output Buffer创建成功");
+
+  log("\n========== GPU 上传回读检查 ==========");
+
+  const inputBack=await readBuffer(inputB,C*S);
+  const weightBack=await readBuffer(weightB,C);
+  const biasBack=await readBuffer(biasB,C);
+
+  const inputPass=compare(
+   input,inputBack,"Input Buffer",1e-7,1e-8
+  );
+
+  const weightPass=compare(
+   weight,weightBack,"Weight Buffer",1e-7,1e-8
+  );
+
+  const biasPass=compare(
+   bias,biasBack,"Bias Buffer",1e-7,1e-8
+  );
+
+  check(
+   inputPass&&weightPass&&biasPass,
+   "GPU Buffer上传回读失败"
+  );
+
+  log("\n========== GPU GroupNorm ==========");
+
+  /*
+   * 重要修复：
+   * 这个独立 Pipeline 只使用5个明确声明的绑定。
+   * 不再使用V6.87通用dispatch函数。
+   * 不传递无关Uniform参数Buffer。
+   */
+
+  device.pushErrorScope("validation");
+
+  const bindGroup=device.createBindGroup({
+
+   layout:pipeline.getBindGroupLayout(0),
+
+   entries:[
+    {binding:0,resource:{buffer:inputB}},
+    {binding:1,resource:{buffer:weightB}},
+    {binding:2,resource:{buffer:biasB}},
+    {binding:3,resource:{buffer:resultB}},
+    {binding:4,resource:{buffer:debugB}}
+   ]
+  });
+
+  const enc=device.createCommandEncoder();
+
+  const pass=enc.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bindGroup);
+  pass.dispatchWorkgroups(32);
+  pass.end();
+
+  device.queue.submit([enc.finish()]);
+
+  await device.queue.onSubmittedWorkDone();
+
+  const validationError=await device.popErrorScope();
+
+  if(validationError){
+   throw Error(
+    "GPU Validation Error："+validationError.message
+   );
+  }
+
+  log("GPU计算提交成功");
+  log("GPU Validation Error：无");
+
+  log("\n========== GPU 回读 ==========");
+
+  const gpuResult=await readBuffer(resultB,C*S);
+  const gpuDebug=await readBuffer(debugB,GROUPS*3);
+
+  log("输出回读完成");
+  log("32组 Mean / Variance 已回读");
+
+  log("\n========== Mean / Variance 检查 ==========");
+
+  const gpuMeans=new Float32Array(GROUPS);
+  const gpuVars=new Float32Array(GROUPS);
+
+  for(let g=0;g<GROUPS;g++){
+
+   gpuMeans[g]=gpuDebug[g*3];
+   gpuVars[g]=gpuDebug[g*3+1];
+
+   if(g<4){
+
+    log(
+     "Group "+g+
+     " Mean CPU="+expected.means[g]+
+     " GPU="+gpuMeans[g]
+    );
+
+    log(
+     "Group "+g+
+     " Variance CPU="+expected.vars[g]+
+     " GPU="+gpuVars[g]
+    );
+   }
+  }
+
+  const meanPass=compare(
+   expected.means,
+   gpuMeans,
+   "Group Mean",
+   0.00001,
+   0.000002
+  );
+
+  const variancePass=compare(
+   expected.vars,
+   gpuVars,
+   "Group Variance",
+   0.00001,
+   0.000002
+  );
+
+  log("\n========== 最终输出检查 ==========");
+
+  const outputPass=compare(
+   expected.out,
+   gpuResult,
+   "GroupNorm GPU Output",
+   0.002,
+   0.0002
+  );
+
+  log("\n========== V6.88 诊断报告 ==========");
+
+  log("Input Buffer："+(inputPass?"PASS":"FAIL"));
+  log("Weight Buffer："+(weightPass?"PASS":"FAIL"));
+  log("Bias Buffer："+(biasPass?"PASS":"FAIL"));
+  log("Mean："+(meanPass?"PASS":"FAIL"));
+  log("Variance："+(variancePass?"PASS":"FAIL"));
+  log("Output："+(outputPass?"PASS":"FAIL"));
+
+  if(
+   inputPass&&weightPass&&biasPass&&
+   meanPass&&variancePass&&outputPass
+  ){
+   log("\nV6.88 GROUPNORM GPU：PASS");
+  }else{
+   log("\nV6.88 GROUPNORM GPU：FAIL");
+  }
+
+  log("\n说明：本测试只验证GroupNorm。");
+  log("尚未验证完整UNet或文生图。");
+
+ }catch(e){
+
+  log("\n========== ERROR ==========");
+  log(e.stack||e.message||String(e));
+
+ }finally{
+
+  try{
+   await device?.queue?.onSubmittedWorkDone();
+  }catch(e){}
+
+  for(const b of buffers){
+   try{b.destroy()}catch(e){}
+  }
+
+  buffers=[];
+  $("run").disabled=false;
+ }
+}
+
+/* ================= 页面事件 ================= */
+
+$("file").addEventListener("change",async e=>{
+
+ file=e.target.files[0];
+
+ if(!file)return;
+
+ $("run").disabled=true;
+ clearLog();
+
+ try{
+
+  log("正在检查模型文件...");
+
+  const count=await parseFile(file);
+
+  $("info").textContent=
+   "文件："+file.name+
+   " | "+file.size+
+   " bytes | Tensor："+count;
+
+  log("模型文件Header读取成功");
+  log("Tensor数量："+count);
+
+  $("run").disabled=false;
+
+ }catch(err){
+
+  log("文件检查失败："+err.message);
+
+ }
+});
+
+$("run").addEventListener("click",run);
+
+</script>
+</body>
+</html>
