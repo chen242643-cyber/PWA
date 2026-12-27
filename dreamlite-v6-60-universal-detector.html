@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V6.60 通用模型检测器</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:15px;background:#100f18;color:#eee;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+main{max-width:950px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#211e2d;border:1px solid #393348;border-radius:13px;padding:15px;margin:13px 0}
+button,input{width:100%;padding:13px;margin:8px 0;border-radius:9px}
+button{background:#a78bfa;color:#171222;border:0;font-weight:bold;font-size:15px}
+input{background:#171521;color:#eee;border:1px solid #55476d}
+pre{white-space:pre-wrap;word-break:break-word;background:#171521;padding:12px;border-radius:9px;font-size:12px;line-height:1.6;max-height:65vh;overflow:auto}
+.note{font-size:12px;color:#bdb2d7;line-height:1.7}
+.good{color:#8fe5ad}
+.bad{color:#ff8b9a}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td,th{border-bottom:1px solid #494155;padding:8px;text-align:left;word-break:break-all}
+#status{color:#8fe5ad;font-weight:bold}
+</style>
+</head>
+<body>
+<main>
+
+<h2>DreamLite V6.60 通用模型检测器</h2>
+
+<div class="card">
+<b>① 选择 Safetensors 模型文件</b>
+<p class="note">
+支持单个 .safetensors 文件。<br>
+自动识别模型结构、Tensor、精度、LoRA 和 DreamLite 兼容性。
+</p>
+<input id="file" type="file" accept=".safetensors">
+<button id="scan">开始自动检测</button>
+<div id="status">等待选择模型</div>
+</div>
+
+<div class="card">
+<b>② 模型识别结果</b>
+<pre id="summary">尚未检测</pre>
+</div>
+
+<div class="card">
+<b>③ Tensor 搜索</b>
+<input id="search" placeholder="输入名称，例如 attn2.to_q.weight">
+<button id="searchBtn">搜索 Tensor</button>
+<pre id="searchResult">等待搜索</pre>
+</div>
+
+<div class="card">
+<b>④ Tensor 结构清单</b>
+<p class="note">默认显示前200项，可通过搜索查看其他项目。</p>
+<pre id="tensorList">等待扫描</pre>
+</div>
+
+<div class="card">
+<b>⑤ DreamLite V6.59 兼容性检查</b>
+<pre id="compat">等待检测</pre>
+</div>
+
+<div class="card">
+<b>⑥ 完整检测报告</b>
+<button id="copy">复制完整报告</button>
+<pre id="report">等待检测</pre>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+let current=null;
+let reportText="";
+let tensorEntries=[];
+
+function setStatus(s){
+ $("status").textContent=s;
+}
+
+function log(s){
+ reportText+=s+"\n";
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function fmtBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1048576)return (n/1024).toFixed(2)+" KB";
+ if(n<1073741824)return (n/1048576).toFixed(2)+" MB";
+ return (n/1073741824).toFixed(3)+" GB";
+}
+
+function addCount(map,key){
+ map[key]=(map[key]||0)+1;
+}
+
+async function parseFile(file){
+ if(file.size<8)throw Error("文件太小");
+
+ const first=await file.slice(0,8).arrayBuffer();
+ const length=Number(new DataView(first).getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(length)||length<=0||
+ length>128*1024*1024||length+8>file.size){
+  throw Error("Safetensors Header 长度异常");
+ }
+
+ const raw=await file.slice(8,8+length).arrayBuffer();
+ const text=new TextDecoder().decode(raw);
+ const header=JSON.parse(text);
+
+ return {
+  header,
+  dataStart:8+length,
+  headerLength:length
+ };
+}
+
+function detectArchitecture(names,metadata){
+ const all=names.join("\n").toLowerCase();
+ const meta=JSON.stringify(metadata||{}).toLowerCase();
+ const text=all+"\n"+meta;
+
+ const results=[];
+
+ const checks=[
+  ["DreamLite","dreamliteunetmodel|dreamlite|down_blocks\\.0\\.attentions"],
+  ["FLUX","double_blocks\\.|single_blocks\\.|guidance_in|img_in\\.weight|txt_in\\.weight"],
+  ["SDXL","conditioner\\.embedders\\.|add_embedding|label_emb\\.0"],
+  ["Stable Diffusion / SD 1.x","model\\.diffusion_model\\.|first_stage_model\\.|cond_stage_model\\."],
+  ["Diffusers UNet","down_blocks\\.|up_blocks\\.|mid_block\\."],
+  ["Transformer","transformer_blocks\\.|self_attn\\.|cross_attn\\."],
+  ["Qwen / LLM","model\\.layers\\.|q_proj\\.weight|k_proj\\.weight|embed_tokens"],
+  ["CLIP / Text Encoder","text_model\\.encoder\\.layers\\.|token_embedding"],
+  ["VAE","encoder\\.down_blocks\\.|decoder\\.up_blocks\\.|quant_conv"],
+  ["LoRA","lora_down|lora_up|lora_a|lora_b|lora_linear_layer"]
+ ];
+
+ for(const [label,pattern] of checks){
+  if(new RegExp(pattern,"i").test(text)){
+   results.push(label);
+  }
+ }
+
+ if(!results.length)results.push("未知 / 自定义模型");
+
+ return results;
+}
+
+function detectLoRA(names){
+ const matches=names.filter(n=>
+  /lora_(down|up|a|b)|lora_linear_layer|\.lora\./i.test(n)
+ );
+
+ return {
+  found:matches.length>0,
+  count:matches.length,
+  names:matches
+ };
+}
+
+function detectPrecision(entries){
+ const counts={};
+
+ for(const t of entries){
+  addCount(counts,t.dtype||"UNKNOWN");
+ }
+
+ return counts;
+}
+
+function detectComponents(names){
+ const all=names.join("\n").toLowerCase();
+
+ return {
+  UNet:/down_blocks\.|up_blocks\.|mid_block\.|diffusion_model/.test(all),
+  Transformer:/transformer_blocks\.|double_blocks\.|single_blocks\./.test(all),
+  TextEncoder:/text_model\.|text_encoder\.|embed_tokens|token_embedding/.test(all),
+  VAE:/\.encoder\.|\.decoder\.|quant_conv|post_quant_conv/.test(all),
+  LoRA:/lora_(down|up|a|b)|lora_linear_layer/i.test(all),
+  Scheduler:false
+ };
+}
+
+function dreamLiteCheck(header){
+ const prefix="down_blocks.0.attentions.1.transformer_blocks.0.";
+
+ const required={
+  "norm1.weight":["BF16",[256]],
+  "norm1.bias":["BF16",[256]],
+  "norm2.weight":["BF16",[256]],
+  "norm2.bias":["BF16",[256]],
+  "norm3.weight":["BF16",[256]],
+  "norm3.bias":["BF16",[256]],
+  "attn2.to_q.weight":["BF16",[256,256]],
+  "attn2.to_k.weight":["BF16",[64,2304]],
+  "attn2.to_v.weight":["BF16",[64,2304]],
+  "attn2.norm_q.weight":["BF16",[64]],
+  "attn2.norm_k.weight":["BF16",[64]],
+  "attn2.to_out.0.weight":["BF16",[256,256]],
+  "attn2.to_out.0.bias":["BF16",[256]],
+  "ff.net.0.proj.weight":["BF16",[1536,256]],
+  "ff.net.0.proj.bias":["BF16",[1536]],
+  "ff.net.2.weight":["BF16",[256,768]],
+  "ff.net.2.bias":["BF16",[256]]
+ };
+
+ const results=[];
+ let pass=0;
+ let fail=0;
+
+ for(const [name,expected] of Object.entries(required)){
+  const full=prefix+name;
+  const t=header[full];
+
+  if(!t){
+   results.push("缺少："+name);
+   fail++;
+   continue;
+  }
+
+  const dtypeOK=t.dtype===expected[0];
+  const shapeOK=JSON.stringify(t.shape)===JSON.stringify(expected[1]);
+
+  if(dtypeOK&&shapeOK){
+   results.push("PASS："+name+" "+JSON.stringify(t.shape));
+   pass++;
+  }else{
+   results.push(
+    "不匹配："+name+
+    " | dtype="+t.dtype+
+    " | shape="+JSON.stringify(t.shape)+
+    " | 预期="+expected[0]+" "+JSON.stringify(expected[1])
+   );
+   fail++;
+  }
+ }
+
+ return {
+  pass,fail,total:Object.keys(required).length,
+  compatible:fail===0,
+  details:results
+ };
+}
+
+function tensorSize(t){
+ if(!Array.isArray(t.shape))return 0;
+ return product(t.shape);
+}
+
+function makeEntries(header){
+ const entries=[];
+
+ for(const [name,t] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+
+  const size=tensorSize(t);
+  const start=Number(t.data_offsets?.[0]);
+  const end=Number(t.data_offsets?.[1]);
+
+  entries.push({
+   name,
+   dtype:t.dtype||"UNKNOWN",
+   shape:t.shape||[],
+   elements:size,
+   bytes:end-start,
+   start,end
+  });
+ }
+
+ return entries;
+}
+
+function checkFileIntegrity(entries,file,parsed){
+ let valid=0;
+ let invalid=0;
+
+ for(const t of entries){
+  const good=
+   Number.isSafeInteger(t.start)&&
+   Number.isSafeInteger(t.end)&&
+   t.start>=0&&
+   t.end>=t.start&&
+   parsed.dataStart+t.end<=file.size&&
+   t.bytes>=0;
+
+  if(good)valid++;
+  else invalid++;
+ }
+
+ return {valid,invalid};
+}
+
+function renderTensorList(entries){
+ const max=200;
+
+ let s="Tensor总数："+entries.length+"\n\n";
+
+ for(let i=0;i<Math.min(max,entries.length);i++){
+  const t=entries[i];
+
+  s+=
+   (i+1)+". "+t.name+"\n"+
+   "   dtype: "+t.dtype+
+   " | shape: "+JSON.stringify(t.shape)+
+   " | size: "+fmtBytes(t.bytes)+"\n";
+ }
+
+ if(entries.length>max){
+  s+="\n其余 "+(entries.length-max)+" 项请使用搜索功能查看。\n";
+ }
+
+ $("tensorList").textContent=s;
+}
+
+function searchTensor(){
+ if(!tensorEntries.length){
+  $("searchResult").textContent="请先检测模型";
+  return;
+ }
+
+ const q=$("search").value.trim().toLowerCase();
+
+ if(!q){
+  $("searchResult").textContent="请输入搜索内容";
+  return;
+ }
+
+ const found=tensorEntries.filter(t=>
+  t.name.toLowerCase().includes(q)
+ );
+
+ let s="搜索："+q+"\n";
+ s+="匹配数量："+found.length+"\n\n";
+
+ for(const t of found.slice(0,300)){
+  s+=
+   t.name+"\n"+
+   "dtype: "+t.dtype+
+   " | shape: "+JSON.stringify(t.shape)+
+   " | size: "+fmtBytes(t.bytes)+"\n\n";
+ }
+
+ $("searchResult").textContent=s;
+}
+
+async function scan(){
+ const file=$("file").files[0];
+
+ if(!file){
+  alert("请先选择 .safetensors 文件");
+  return;
+ }
+
+ reportText="";
+ $("summary").textContent="正在检测……";
+ $("compat").textContent="正在检查……";
+ $("tensorList").textContent="正在扫描……";
+
+ try{
+  setStatus("正在解析 Safetensors Header");
+
+  const parsed=await parseFile(file);
+  const header=parsed.header;
+
+  tensorEntries=makeEntries(header);
+  const names=tensorEntries.map(t=>t.name);
+  const metadata=header.__metadata__||{};
+
+  const arch=detectArchitecture(names,metadata);
+  const lora=detectLoRA(names);
+  const precision=detectPrecision(tensorEntries);
+  const components=detectComponents(names);
+  const compatibility=dreamLiteCheck(header);
+  const integrity=checkFileIntegrity(tensorEntries,file,parsed);
+
+  const totalTensorBytes=tensorEntries.reduce(
+   (s,t)=>s+t.bytes,0
+  );
+
+  const totalElements=tensorEntries.reduce(
+   (s,t)=>s+t.elements,0
+  );
+
+  const metaText=JSON.stringify(metadata,null,2);
+
+  let summary="========== 模型识别 ==========\n";
+  summary+="文件："+file.name+"\n";
+  summary+="文件大小："+fmtBytes(file.size)+"\n";
+  summary+="Header大小："+fmtBytes(parsed.headerLength)+"\n";
+  summary+="Tensor数量："+tensorEntries.length+"\n";
+  summary+="Tensor数据大小："+fmtBytes(totalTensorBytes)+"\n";
+  summary+="参数元素总数："+totalElements.toLocaleString()+"\n\n";
+
+  summary+="========== 模型架构 ==========\n";
+  summary+=arch.join("\n")+"\n\n";
+
+  summary+="========== 数据精度 ==========\n";
+
+  for(const [dtype,count] of Object.entries(precision)){
+   summary+=dtype+"："+count+" 个 Tensor\n";
+  }
+
+  summary+="\n========== 组件检测 ==========\n";
+
+  for(const [name,found] of Object.entries(components)){
+   summary+=name+"："+(found?"发现":"未发现")+"\n";
+  }
+
+  summary+="\n========== LoRA 检测 ==========\n";
+  summary+="LoRA："+(lora.found?"发现":"未发现")+"\n";
+  summary+="LoRA Tensor 数量："+lora.count+"\n";
+
+  summary+="\n========== 文件完整性 ==========\n";
+  summary+="有效数据范围："+integrity.valid+"\n";
+  summary+="异常数据范围："+integrity.invalid+"\n";
+
+  summary+="\n========== DreamLite 兼容性 ==========\n";
+  summary+="必需 Tensor："+compatibility.total+"\n";
+  summary+="匹配："+compatibility.pass+"\n";
+  summary+="不匹配："+compatibility.fail+"\n";
+  summary+="结果："+(compatibility.compatible?
+   "结构兼容":"不兼容或不完整")+"\n";
+
+  $("summary").textContent=summary;
+
+  let cs="========== DreamLite V6.59 兼容性审计 ==========\n";
+  cs+="检查目标：down_blocks.0.attentions.1.transformer_blocks.0\n\n";
+
+  cs+=compatibility.details.join("\n")+"\n\n";
+  cs+="匹配："+compatibility.pass+"/"+compatibility.total+"\n";
+  cs+="失败："+compatibility.fail+"\n";
+
+  if(compatibility.compatible){
+   cs+="\n结论：该文件包含 V6.59 测试所需的17个 Tensor，结构和精度匹配。";
+  }else{
+   cs+="\n结论：该文件不能直接通过当前 V6.59 测试。";
+  }
+
+  $("compat").textContent=cs;
+
+  renderTensorList(tensorEntries);
+
+  log("========== DreamLite V6.60 通用检测报告 ==========");
+  log("文件："+file.name);
+  log("大小："+file.size+" bytes");
+  log("Header："+parsed.headerLength+" bytes");
+  log("Tensor总数："+tensorEntries.length);
+  log("Tensor数据大小："+totalTensorBytes);
+  log("参数元素总数："+totalElements);
+  log("");
+  log("模型类型判断："+arch.join(" / "));
+  log("");
+  log("数据类型统计：");
+
+  for(const [dtype,count] of Object.entries(precision)){
+   log(dtype+"："+count);
+  }
+
+  log("");
+  log("组件检测：");
+
+  for(const [name,found] of Object.entries(components)){
+   log(name+"："+(found?"发现":"未发现"));
+  }
+
+  log("");
+  log("LoRA："+(lora.found?"发现":"未发现"));
+  log("LoRA Tensor："+lora.count);
+  log("");
+  log("文件数据范围有效："+integrity.valid);
+  log("文件数据范围异常："+integrity.invalid);
+  log("");
+  log("DreamLite 必需 Tensor："+compatibility.pass+"/"+compatibility.total);
+  log("DreamLite 不匹配："+compatibility.fail);
+  log("DreamLite 结构兼容："+compatibility.compatible);
+  log("");
+  log("========== 完整 Tensor 清单 ==========");
+
+  for(const t of tensorEntries){
+   log(
+    t.name+
+    " | "+t.dtype+
+    " | "+JSON.stringify(t.shape)+
+    " | "+t.bytes+" bytes"
+   );
+  }
+
+  if(metaText!=="{}"){
+   log("");
+   log("========== 模型 Metadata ==========");
+   log(metaText);
+  }
+
+  $("report").textContent=reportText;
+
+  if(integrity.invalid>0){
+   setStatus("检测完成，但发现异常数据范围");
+  }else if(compatibility.compatible){
+   setStatus("检测完成：DreamLite V6.59 结构兼容");
+  }else{
+   setStatus("检测完成：模型已识别，但不兼容当前 DreamLite 测试");
+  }
+
+ }catch(e){
+  const msg="检测失败："+(e.message||String(e));
+
+  $("summary").textContent=msg;
+  $("compat").textContent=msg;
+  $("report").textContent=msg;
+  setStatus(msg);
+ }
+}
+
+$("scan").addEventListener("click",scan);
+$("searchBtn").addEventListener("click",searchTensor);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   $("report").textContent
+  );
+  setStatus("完整报告已复制");
+ }catch(e){
+  const area=document.createElement("textarea");
+  area.value=$("report").textContent;
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand("copy");
+  area.remove();
+  setStatus("报告复制完成");
+ }
+});
+</script>
+</body>
+</html>
