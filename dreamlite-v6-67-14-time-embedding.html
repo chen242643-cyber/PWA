@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.14</title>
+<style>
+body{background:#101018;color:#eee;font-family:Arial;padding:16px}
+h2{color:#ff83bd}
+button{background:#a78bfa;color:white;border:0;border-radius:9px;padding:13px 18px;font-size:16px}
+input{margin:15px 0}
+pre{background:#191925;padding:14px;border-radius:10px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.14</h2>
+<p>Time Embedding：SiLU → Linear → Bias</p>
+<input id="file" type="file" accept=".safetensors">
+<br>
+<button id="run">开始GPU测试</button>
+<pre id="log">请选择 diffusion_pytorch_model.safetensors</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const box=$("log");
+function log(s){box.textContent+=s+"\n";}
+function fail(s){throw Error(s);}
+
+function parseHeader(buffer){
+ const v=new DataView(buffer);
+ const n=Number(v.getBigUint64(0,true));
+ if(!Number.isSafeInteger(n)||n<=0||n>buffer.byteLength-8)fail("Header长度错误");
+ const json=JSON.parse(new TextDecoder().decode(new Uint8Array(buffer,8,n)));
+ return {json,start:8+n};
+}
+
+function readBF16(buffer,start,json,name,shape){
+ const t=json[name];
+ if(!t)fail("缺少权重："+name);
+ if(JSON.stringify(t.shape)!==JSON.stringify(shape))
+  fail(name+" Shape错误："+JSON.stringify(t.shape));
+ if(t.dtype!=="BF16")fail(name+" 不是BF16");
+ const a=start+t.data_offsets[0],b=start+t.data_offsets[1];
+ const count=shape.reduce((x,y)=>x*y,1);
+ if(b-a!==count*2||b>buffer.byteLength)fail(name+" 数据范围错误");
+ const view=new DataView(buffer,a,b-a);
+ const out=new Float32Array(count);
+ for(let i=0;i<count;i++){
+  const bits=view.getUint16(i*2,true)<<16;
+  const tmp=new DataView(new ArrayBuffer(4));
+  tmp.setUint32(0,bits,true);
+  out[i]=tmp.getFloat32(0,true);
+ }
+ return out;
+}
+
+function silu(x){return x/(1+Math.exp(-x));}
+
+function cpu(input,w,bias){
+ const out=new Float32Array(1024);
+ const activated=new Float32Array(1024);
+ for(let i=0;i<1024;i++)activated[i]=silu(input[i]);
+ for(let o=0;o<1024;o++){
+  let sum=bias[o];
+  for(let i=0;i<1024;i++)sum+=activated[i]*w[o*1024+i];
+  out[o]=sum;
+ }
+ return out;
+}
+
+async function gpu(input,w,bias){
+ if(!navigator.gpu)fail("浏览器不支持WebGPU");
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)fail("无法取得GPU Adapter");
+ const device=await adapter.requestDevice();
+ log("GPU："+(adapter.name||"Apple GPU"));
+ log("maxBufferSize："+device.limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+device.limits.maxStorageBufferBindingSize);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> inputData:array<f32>;
+@group(0) @binding(1) var<storage,read> weightData:array<f32>;
+@group(0) @binding(2) var<storage,read> biasData:array<f32>;
+@group(0) @binding(3) var<storage,read_write> outputData:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let o=gid.x;
+ if(o>=1024u){return;}
+ var sum=biasData[o];
+ for(var i=0u;i<1024u;i=i+1u){
+  let x=inputData[i];
+  let a=x/(1.0+exp(-x));
+  sum=sum+a*weightData[o*1024u+i];
+ }
+ outputData[o]=sum;
+}`;
+
+ const module=device.createShaderModule({code:shader});
+ const info=await module.getCompilationInfo();
+ for(const m of info.messages)if(m.type==="error")fail("Shader错误："+m.message);
+ log("Time Embedding Shader编译成功");
+
+ function makeBuffer(data,extra=0){
+  const b=device.createBuffer({
+   size:data.byteLength,
+   usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|extra
+  });
+  device.queue.writeBuffer(b,0,data);
+  return b;
+ }
+ const ib=makeBuffer(input);
+ const wb=makeBuffer(w);
+ const bb=makeBuffer(bias);
+ const ob=device.createBuffer({
+  size:4096,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+ });
+ const rb=device.createBuffer({
+  size:4096,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+
+ const pipeline=device.createComputePipeline({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:ib}},
+   {binding:1,resource:{buffer:wb}},
+   {binding:2,resource:{buffer:bb}},
+   {binding:3,resource:{buffer:ob}}
+  ]
+ });
+ const enc=device.createCommandEncoder();
+ const pass=enc.beginComputePass();
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bind);
+ pass.dispatchWorkgroups(16);
+ pass.end();
+ enc.copyBufferToBuffer(ob,0,rb,0,4096);
+ device.queue.submit([enc.finish()]);
+ await rb.mapAsync(GPUMapMode.READ);
+ const result=new Float32Array(rb.getMappedRange().slice(0));
+ rb.unmap();
+ [ib,wb,bb,ob,rb].forEach(x=>x.destroy());
+ device.destroy();
+ return result;
+}
+
+function error(a,b){
+ let m=0;
+ for(let i=0;i<a.length;i++){
+  if(!Number.isFinite(b[i]))return Infinity;
+  m=Math.max(m,Math.abs(a[i]-b[i]));
+ }
+ return m;
+}
+
+$("run").onclick=async()=>{
+ $("run").disabled=true;
+ box.textContent="";
+ try{
+  const file=$("file").files[0];
+  if(!file)fail("请先选择模型文件");
+  log("========== DreamLite V6.67.14 ==========");
+  log("文件："+file.name);
+  const buffer=await file.arrayBuffer();
+  const {json,start}=parseHeader(buffer);
+  log("Header解析成功");
+
+  const p="down_blocks.1.resnets.0.time_emb_proj.";
+  const w=readBF16(buffer,start,json,p+"weight",[1024,1024]);
+  const b=readBF16(buffer,start,json,p+"bias",[1024]);
+  log("读取真实Weight：[1024,1024]");
+  log("读取真实Bias：[1024]");
+
+  const input=new Float32Array(1024);
+  for(let i=0;i<1024;i++)input[i]=Math.sin(i*0.013)*0.5;
+  log("Time Embedding输入：[1,1024]（合成测试输入）");
+
+  log("\n========== CPU参考 ==========");
+  const c=cpu(input,w,b);
+  log("SiLU → Linear → Bias 完成");
+
+  log("\n========== GPU执行 ==========");
+  const g=await gpu(input,w,b);
+  log("GPU计算完成");
+
+  const e=error(c,g);
+  log("CPU/GPU最大误差："+e);
+  if(e>0.0002)fail("误差超过阈值");
+  log("PASS Time Embedding Projection");
+
+  log("\n========== 输出检查 ==========");
+  let bad=0;
+  for(const x of g)if(!Number.isFinite(x))bad++;
+  log("NaN/Inf数量："+bad);
+  if(bad)fail("输出存在非有限数值");
+
+  log("\n========== 最终结果 ==========");
+  log("Time Embedding SiLU → Linear → Bias GPU测试通过");
+  log("真实模型BF16权重，合成Time Embedding输入。");
+  log("尚未连接完整ResNet计算链。");
+ }catch(e){
+  log("\nERROR："+e.message);
+  console.error(e);
+ }finally{
+  $("run").disabled=false;
+ }
+};
+</script>
+</body>
+</html>
