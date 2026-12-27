@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.12 ResNet Audit</title>
+<style>
+body{background:#101018;color:#eee;font-family:Arial,sans-serif;padding:16px}
+h2{color:#ff83bd}
+button{background:#a78bfa;color:white;border:0;border-radius:9px;padding:13px 18px;font-size:16px}
+input{margin:16px 0}
+pre{background:#191925;padding:14px;border-radius:10px;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55}
+</style>
+</head>
+<body>
+<h2>DreamLite V6.67.12</h2>
+<p>ResNet 真实权重与架构审计</p>
+<input id="file" type="file" accept=".safetensors">
+<br>
+<button id="run">开始完整审计</button>
+<pre id="log">请选择 diffusion_pytorch_model.safetensors</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const box=$("log");
+
+function log(s){box.textContent+=s+"\n";}
+function fail(s){throw new Error(s);}
+
+function formatBytes(n){
+ if(n<1024)return n+" B";
+ if(n<1024*1024)return (n/1024).toFixed(2)+" KiB";
+ return (n/1024/1024).toFixed(3)+" MiB";
+}
+
+function product(shape){
+ return shape.reduce((a,b)=>a*b,1);
+}
+
+function audit(buffer){
+ if(buffer.byteLength<8)fail("文件过小");
+
+ const view=new DataView(buffer);
+ const headerLength=Number(view.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerLength)||
+    headerLength<=0||
+    headerLength>buffer.byteLength-8){
+  fail("Safetensors Header长度无效");
+ }
+
+ const headerText=new TextDecoder().decode(
+  new Uint8Array(buffer,8,headerLength)
+ );
+
+ const json=JSON.parse(headerText);
+ const dataStart=8+headerLength;
+
+ log("Header解析成功");
+ log("数据区起点："+dataStart);
+ log("Header Tensor数量："+Object.keys(json).filter(k=>k!=="__metadata__").length);
+
+ const prefix="down_blocks.1.resnets.0.";
+ const entries=Object.entries(json)
+  .filter(([name])=>name.startsWith(prefix))
+  .sort((a,b)=>a[0].localeCompare(b[0]));
+
+ if(entries.length===0){
+  fail("没有找到 "+prefix+" 开头的权重");
+ }
+
+ log("\n========== ResNet Tensor清单 ==========");
+ log("目标："+prefix);
+ log("找到Tensor："+entries.length);
+
+ let totalBytes=0;
+ let totalParams=0;
+ let valid=0;
+ let invalid=0;
+
+ const groups={};
+
+ for(const [name,t] of entries){
+  if(!Array.isArray(t.shape)||
+     !Array.isArray(t.data_offsets)||
+     t.data_offsets.length!==2){
+   log("\nERROR 元数据格式错误："+name);
+   invalid++;
+   continue;
+  }
+
+  const count=product(t.shape);
+  const start=t.data_offsets[0];
+  const end=t.data_offsets[1];
+  const bytes=end-start;
+  const absoluteStart=dataStart+start;
+  const absoluteEnd=dataStart+end;
+
+  const rangeValid=
+   Number.isSafeInteger(start)&&
+   Number.isSafeInteger(end)&&
+   start>=0&&
+   end>=start&&
+   absoluteEnd<=buffer.byteLength;
+
+  const expectedBytes=count*2;
+  const sizeValid=bytes===expectedBytes;
+
+  const dtypeValid=t.dtype==="BF16";
+
+  log("\n"+name);
+  log("  Shape："+JSON.stringify(t.shape));
+  log("  Dtype："+t.dtype);
+  log("  参数量："+count.toLocaleString());
+  log("  权重大小："+formatBytes(bytes));
+  log("  Offset："+start+" - "+end);
+
+  if(!rangeValid){
+   log("  FAIL：数据范围越界或Offset错误");
+   invalid++;
+   continue;
+  }
+
+  if(!sizeValid){
+   log("  WARNING：实际字节数与BF16预期不一致");
+   log("  BF16预期："+expectedBytes+" bytes");
+   invalid++;
+   continue;
+  }
+
+  if(!dtypeValid){
+   log("  WARNING：该Tensor不是BF16");
+  }
+
+  log("  PASS：数据范围和长度有效");
+
+  valid++;
+  totalBytes+=bytes;
+  totalParams+=count;
+
+  const group=name.slice(prefix.length).split(".")[0];
+  groups[group]=(groups[group]||0)+1;
+ }
+
+ log("\n========== 分组统计 ==========");
+ for(const [name,count] of Object.entries(groups)){
+  log(name+"： "+count+" 个Tensor");
+ }
+
+ log("\n========== 关键权重检查 ==========");
+
+ const required=[
+  "norm1.weight",
+  "norm1.bias",
+  "norm2.weight",
+  "norm2.bias",
+  "conv1.depthwise.weight",
+  "conv1.pointwise.weight",
+  "conv2.depthwise.weight",
+  "conv2.pointwise.weight",
+  "time_emb_proj.weight",
+  "conv_shortcut.weight"
+ ];
+
+ for(const key of required){
+  const name=prefix+key;
+  const t=json[name];
+
+  if(t){
+   log("FOUND "+key+" "+JSON.stringify(t.shape));
+  }else{
+   log("MISSING "+key);
+  }
+ }
+
+ const optional=[
+  "conv1.depthwise.bias",
+  "conv1.pointwise.bias",
+  "conv2.depthwise.bias",
+  "conv2.pointwise.bias",
+  "time_emb_proj.bias",
+  "conv_shortcut.bias"
+ ];
+
+ log("\n========== 可选Bias检查 ==========");
+ for(const key of optional){
+  const name=prefix+key;
+  if(json[name]){
+   log("FOUND "+key+" "+JSON.stringify(json[name].shape));
+  }else{
+   log("ABSENT "+key);
+  }
+ }
+
+ log("\n========== 其他ResNet相关Tensor ==========");
+ for(const [name,t] of entries){
+  if(!required.some(k=>name===prefix+k)&&
+     !optional.some(k=>name===prefix+k)){
+   log(name+" "+JSON.stringify(t.shape));
+  }
+ }
+
+ log("\n========== 审计汇总 ==========");
+ log("有效Tensor："+valid);
+ log("异常Tensor："+invalid);
+ log("总参数量："+totalParams.toLocaleString());
+ log("总权重大小："+formatBytes(totalBytes));
+ log("文件大小："+buffer.byteLength+" bytes");
+
+ if(invalid===0){
+  log("\n结构数据范围审计：PASS");
+ }else{
+  log("\n结构数据范围审计：存在异常，请检查");
+ }
+
+ log("\n注意：");
+ log("本次仅审计真实模型Header、Tensor名称、Shape和数据范围。");
+ log("没有执行ResNet推理。");
+ log("GroupNorm组数、epsilon、卷积顺序、padding、stride及激活位置");
+ log("仍需结合模型配置和官方实现核实。");
+}
+
+$("run").onclick=async()=>{
+ $("run").disabled=true;
+ box.textContent="";
+
+ try{
+  const file=$("file").files[0];
+  if(!file)fail("请先选择模型文件");
+
+  log("========== DreamLite V6.67.12 ==========");
+  log("模型："+file.name);
+  log("文件大小："+file.size+" bytes");
+
+  const buffer=await file.arrayBuffer();
+  audit(buffer);
+
+ }catch(e){
+  log("\nERROR："+(e.message||String(e)));
+  console.error(e);
+ }finally{
+  $("run").disabled=false;
+ }
+};
+</script>
+</body>
+</html>
