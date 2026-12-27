@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.67.2 GroupNorm Diagnostic</title>
+<style>
+body{
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif;
+ padding:18px;line-height:1.6
+}
+h2{color:#ff83bd}
+button{
+ background:#a78bfa;color:white;border:0;
+ padding:14px 20px;border-radius:10px;
+ font-size:16px;margin-top:12px
+}
+input{margin:15px 0;max-width:100%}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#1c1a28;padding:14px;
+ border-radius:10px;font-size:12px
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.67.2</h2>
+<p>GroupNorm CPU / GPU 专项诊断</p>
+
+<input type="file" id="model" accept=".safetensors">
+<br>
+<button onclick="run()">开始诊断</button>
+<pre id="log">等待选择模型文件...</pre>
+
+<script>
+const $=id=>document.getElementById(id);
+const THRESHOLD=0.0002;
+
+function log(s){
+ $("log").textContent+=s+"\n";
+}
+
+function maxError(a,b){
+ if(a.length!==b.length)throw Error("数组长度不同");
+ let m=0;
+ for(let i=0;i<a.length;i++){
+  const e=Math.abs(a[i]-b[i]);
+  if(e>m)m=e;
+ }
+ return m;
+}
+
+function compare(name,a,b){
+ const e=maxError(a,b);
+ log(name+" 最大误差："+e.toExponential(8)+
+ (e<=THRESHOLD?" PASS":" FAIL"));
+ return e<=THRESHOLD;
+}
+
+function bf16ToFloat(v){
+ const u=new Uint32Array(1);
+ const f=new Float32Array(u.buffer);
+ u[0]=v<<16;
+ return f[0];
+}
+
+function parseSafetensors(buffer){
+ const dv=new DataView(buffer);
+ const len=Number(dv.getBigUint64(0,true));
+ if(len<=0||len>buffer.byteLength-8)
+  throw Error("Header长度错误");
+
+ const header=JSON.parse(
+  new TextDecoder().decode(
+   new Uint8Array(buffer,8,len)
+  )
+ );
+
+ return {
+  header,
+  dataStart:8+len,
+  dv
+ };
+}
+
+function tensor(parsed,key){
+ const t=parsed.header[key];
+ if(!t)throw Error("缺少Tensor："+key);
+
+ const [start,end]=t.data_offsets;
+ const out=new Float32Array((end-start)/2);
+ const base=parsed.dataStart+start;
+
+ for(let i=0;i<out.length;i++){
+  out[i]=bf16ToFloat(
+   parsed.dv.getUint16(base+i*2,true)
+  );
+ }
+ return out;
+}
+
+function makeData(n,seed){
+ const out=new Float32Array(n);
+ let x=seed>>>0;
+
+ for(let i=0;i<n;i++){
+  x=(1664525*x+1013904223)>>>0;
+  out[i]=(x/4294967296-0.5)*0.2;
+ }
+ return out;
+}
+
+/* CPU GroupNorm：两遍计算 */
+function groupNormCPU(x,gamma,beta,C,H,W,G){
+ const HW=H*W;
+ const cg=C/G;
+ const out=new Float32Array(x.length);
+ const stats=new Float32Array(G*2);
+
+ for(let g=0;g<G;g++){
+  const start=g*cg*HW;
+  const count=cg*HW;
+
+  let sum=0;
+  for(let i=0;i<count;i++)
+   sum+=x[start+i];
+
+  const mean=sum/count;
+
+  let sq=0;
+  for(let i=0;i<count;i++){
+   const d=x[start+i]-mean;
+   sq+=d*d;
+  }
+
+  const variance=sq/count;
+  const inv=1/Math.sqrt(variance+1e-5);
+
+  stats[g*2]=mean;
+  stats[g*2+1]=variance;
+
+  for(let c=0;c<cg;c++){
+   const ch=g*cg+c;
+   const base=ch*HW;
+
+   for(let p=0;p<HW;p++){
+    const i=base+p;
+    out[i]=(x[i]-mean)*inv*gamma[ch]+beta[ch];
+   }
+  }
+ }
+
+ return {out,stats};
+}
+
+const shader=`
+struct Params {
+ c:u32,
+ h:u32,
+ w:u32,
+ groups:u32,
+ eps:f32
+};
+
+@group(0) @binding(0)
+var<storage,read> x:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> gamma:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> beta:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> y:array<f32>;
+
+@group(0) @binding(4)
+var<storage,read_write> stats:array<f32>;
+
+@group(0) @binding(5)
+var<uniform> p:Params;
+
+@compute @workgroup_size(1)
+fn main(@builtin(workgroup_id) id:vec3<u32>) {
+
+ let g=id.x;
+ let hw=p.h*p.w;
+ let cg=p.c/p.groups;
+ let count=cg*hw;
+ let start=g*count;
+
+ var sum=0.0;
+
+ for(var i=0u;i<count;i++){
+  sum=sum+x[start+i];
+ }
+
+ let mean=sum/f32(count);
+
+ var sq=0.0;
+
+ for(var i=0u;i<count;i++){
+  let d=x[start+i]-mean;
+  sq=sq+d*d;
+ }
+
+ let variance=sq/f32(count);
+ let inv=inverseSqrt(variance+p.eps);
+
+ stats[g*2u]=mean;
+ stats[g*2u+1u]=variance;
+
+ for(var c=0u;c<cg;c++){
+  let ch=g*cg+c;
+
+  for(var q=0u;q<hw;q++){
+   let i=ch*hw+q;
+   y[i]=(x[i]-mean)*inv*gamma[ch]+beta[ch];
+  }
+ }
+}
+`;
+
+async function readGPU(device,buffer,n){
+ const read=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.COPY_DST|
+        GPUBufferUsage.MAP_READ
+ });
+
+ const enc=device.createCommandEncoder();
+ enc.copyBufferToBuffer(buffer,0,read,0,n*4);
+ device.queue.submit([enc.finish()]);
+
+ await read.mapAsync(GPUMapMode.READ);
+ const result=new Float32Array(
+  read.getMappedRange().slice(0)
+ );
+ read.unmap();
+ read.destroy();
+
+ return result;
+}
+
+async function gpuNorm(device,x,gamma,beta,C,H,W,G){
+ const n=x.length;
+
+ function makeBuffer(data,usage){
+  const b=device.createBuffer({
+   size:Math.max(4,data.byteLength),
+   usage
+  });
+  device.queue.writeBuffer(b,0,data);
+  return b;
+ }
+
+ const bx=makeBuffer(x,GPUBufferUsage.STORAGE);
+ const bg=makeBuffer(gamma,GPUBufferUsage.STORAGE);
+ const bb=makeBuffer(beta,GPUBufferUsage.STORAGE);
+
+ const by=device.createBuffer({
+  size:n*4,
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_SRC
+ });
+
+ const bs=device.createBuffer({
+  size:G*2*4,
+  usage:GPUBufferUsage.STORAGE|
+        GPUBufferUsage.COPY_SRC
+ });
+
+ const raw=new ArrayBuffer(32);
+ const dv=new DataView(raw);
+
+ dv.setUint32(0,C,true);
+ dv.setUint32(4,H,true);
+ dv.setUint32(8,W,true);
+ dv.setUint32(12,G,true);
+ dv.setFloat32(16,1e-5,true);
+
+ const bp=device.createBuffer({
+  size:32,
+  usage:GPUBufferUsage.UNIFORM|
+        GPUBufferUsage.COPY_DST
+ });
+
+ device.queue.writeBuffer(bp,0,raw);
+
+ const module=device.createShaderModule({code:shader});
+
+ const pipeline=await device.createComputePipelineAsync({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:bx}},
+   {binding:1,resource:{buffer:bg}},
+   {binding:2,resource:{buffer:bb}},
+   {binding:3,resource:{buffer:by}},
+   {binding:4,resource:{buffer:bs}},
+   {binding:5,resource:{buffer:bp}}
+  ]
+ });
+
+ const enc=device.createCommandEncoder();
+ const pass=enc.beginComputePass();
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bind);
+ pass.dispatchWorkgroups(G);
+ pass.end();
+
+ device.queue.submit([enc.finish()]);
+ await device.queue.onSubmittedWorkDone();
+
+ const output=await readGPU(device,by,n);
+ const stats=await readGPU(device,bs,G*2);
+ const inputBack=await readGPU(device,bx,n);
+ const gammaBack=await readGPU(device,bg,gamma.length);
+ const betaBack=await readGPU(device,bb,beta.length);
+
+ [bx,bg,bb,by,bs,bp].forEach(b=>b.destroy());
+
+ return {output,stats,inputBack,gammaBack,betaBack};
+}
+
+function range(name,a){
+ let min=Infinity,max=-Infinity;
+ for(const v of a){
+  if(v<min)min=v;
+  if(v>max)max=v;
+ }
+ log(name+"：min="+min+" max="+max);
+}
+
+async function run(){
+ $("log").textContent="";
+
+ try{
+  const file=$("model").files[0];
+  if(!file)throw Error("请先选择模型文件");
+
+  log("DreamLite V6.67.2 GroupNorm诊断");
+  log("文件："+file.name);
+  log("大小："+file.size+" bytes");
+
+  const parsed=parseSafetensors(
+   await file.arrayBuffer()
+  );
+
+  log("Header解析成功");
+  log("Tensor数量："+Object.keys(parsed.header).length);
+
+  const root="down_blocks.1.resnets.0.norm1.";
+
+  const gamma=tensor(parsed,root+"weight");
+  const beta=tensor(parsed,root+"bias");
+
+  log("Norm1 Weight："+gamma.length);
+  log("Norm1 Bias："+beta.length);
+
+  if(gamma.length!==256||beta.length!==256)
+   throw Error("Norm1权重形状不正确");
+
+  range("Gamma",gamma);
+  range("Beta",beta);
+
+  const C=256,H=8,W=8,G=32;
+  const input=makeData(C*H*W,101);
+
+  log("\n========== CPU诊断 ==========");
+
+  const cpu=groupNormCPU(
+   input,gamma,beta,C,H,W,G
+  );
+
+  range("Input",input);
+  range("CPU Mean",cpu.stats.filter((v,i)=>i%2===0));
+  range("CPU Variance",cpu.stats.filter((v,i)=>i%2===1));
+  range("CPU Output",cpu.out);
+
+  log("\n========== GPU初始化 ==========");
+
+  if(!navigator.gpu)
+   throw Error("浏览器不支持WebGPU");
+
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter)throw Error("GPU Adapter获取失败");
+
+  const device=await adapter.requestDevice();
+
+  log("GPU："+(adapter.name||"WebGPU"));
+  log("maxBufferSize："+device.limits.maxBufferSize);
+  log("maxStorageBufferBindingSize："+device.limits.maxStorageBufferBindingSize);
+
+  log("\n========== GPU GroupNorm ==========");
+
+  const gpu=await gpuNorm(
+   device,input,gamma,beta,C,H,W,G
+  );
+
+  range("GPU Mean",gpu.stats.filter((v,i)=>i%2===0));
+  range("GPU Variance",gpu.stats.filter((v,i)=>i%2===1));
+  range("GPU Output",gpu.output);
+
+  log("\n========== 数据传输核对 ==========");
+
+  compare("Input Buffer",input,gpu.inputBack);
+  compare("Gamma Buffer",gamma,gpu.gammaBack);
+  compare("Beta Buffer",beta,gpu.betaBack);
+
+  log("\n========== 中间结果核对 ==========");
+
+  const cpuMeans=new Float32Array(G);
+  const gpuMeans=new Float32Array(G);
+  const cpuVars=new Float32Array(G);
+  const gpuVars=new Float32Array(G);
+
+  for(let i=0;i<G;i++){
+   cpuMeans[i]=cpu.stats[i*2];
+   cpuVars[i]=cpu.stats[i*2+1];
+   gpuMeans[i]=gpu.stats[i*2];
+   gpuVars[i]=gpu.stats[i*2+1];
+  }
+
+  compare("Group Mean",cpuMeans,gpuMeans);
+  compare("Group Variance",cpuVars,gpuVars);
+
+  log("\n========== 最终输出核对 ==========");
+
+  compare("GroupNorm Output",cpu.out,gpu.output);
+
+  log("\n========== 前5组详细数据 ==========");
+
+  for(let i=0;i<Math.min(5,G);i++){
+   log(
+    "Group "+i+
+    " CPU Mean="+cpuMeans[i]+
+    " GPU Mean="+gpuMeans[i]+
+    " CPU Var="+cpuVars[i]+
+    " GPU Var="+gpuVars[i]
+   );
+  }
+
+  log("\n诊断结束。");
+  log("本测试使用真实Norm权重和合成输入。");
+  log("这里只验证GroupNorm算子数值，不代表完整ResNet推理。");
+
+ }catch(e){
+  log("\n========== 测试中断 ==========");
+  log(e.stack||e.message||String(e));
+ }
+}
+</script>
+</body>
+</html>
