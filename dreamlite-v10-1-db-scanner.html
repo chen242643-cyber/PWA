@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.1 数据库扫描修复</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#201d2c;padding:16px;border-radius:13px;margin:14px 0}
+button,select{border:0;border-radius:9px;padding:13px;margin:5px 3px;font-size:14px}
+button{background:#a78bfa;color:#171321;font-weight:bold}
+button:disabled{opacity:.4}
+select{background:#302b40;color:white;width:100%}
+pre{white-space:pre-wrap;word-break:break-word;background:#11101a;padding:13px;border-radius:8px;font-size:12px;line-height:1.6}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+.good{color:#8be9a8}
+.bad{color:#ff8585}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V10.1 · 数据库扫描修复</h2>
+
+<div class="card">
+<h3>① 扫描浏览器数据库</h3>
+<button id="scan">扫描全部数据库</button>
+<pre id="dbstatus">等待扫描</pre>
+</div>
+
+<div class="card">
+<h3>② 找到的模型 ZIP</h3>
+<select id="files">
+<option value="">等待扫描</option>
+</select>
+<pre id="filestatus">尚未找到文件</pre>
+<button id="verify" disabled>检查 ZIP 文件</button>
+</div>
+
+<div class="card">
+<h3>③ 扫描结果</h3>
+<pre id="report">尚无报告</pre>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+let found=[];
+let selected=null;
+
+function say(id,text){
+ $(id).textContent=text;
+}
+
+function formatSize(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(2)+" GiB";
+ if(n>=1024**2)return (n/1024**2).toFixed(2)+" MiB";
+ return n+" bytes";
+}
+
+function isZipName(name){
+ return /\.zip$/i.test(String(name||""));
+}
+
+function isZipBlob(blob,name){
+ if(!(blob instanceof Blob))return false;
+ return isZipName(name)||
+        blob.type==="application/zip"||
+        blob.type==="application/x-zip-compressed";
+}
+
+function openExistingDatabase(name){
+ return new Promise((resolve,reject)=>{
+  let req;
+
+  try{
+   req=indexedDB.open(name);
+  }catch(e){
+   reject(e);
+   return;
+  }
+
+  let created=false;
+
+  req.onupgradeneeded=()=>{
+   created=true;
+  };
+
+  req.onsuccess=()=>{
+   const db=req.result;
+
+   if(created){
+    db.close();
+    reject(new Error("数据库不存在，已跳过新建数据库："+name));
+    return;
+   }
+
+   resolve(db);
+  };
+
+  req.onerror=()=>reject(req.error||new Error("打开数据库失败"));
+  req.onblocked=()=>reject(new Error("数据库被其他页面占用："+name));
+ });
+}
+
+function readStore(db,storeName){
+ return new Promise((resolve,reject)=>{
+  let tx;
+
+  try{
+   tx=db.transaction(storeName,"readonly");
+  }catch(e){
+   reject(e);
+   return;
+  }
+
+  const store=tx.objectStore(storeName);
+  const req=store.getAll();
+
+  req.onsuccess=()=>resolve(req.result||[]);
+  req.onerror=()=>reject(req.error||new Error("读取数据表失败"));
+ });
+}
+
+function extractBlobs(value,dbName,storeName,index,path,output,depth=0){
+ if(depth>5||value==null)return;
+
+ if(value instanceof Blob){
+  const name=value.name||"";
+  if(isZipBlob(value,name)){
+   output.push({
+    dbName,
+    storeName,
+    index,
+    name:name||"未命名 ZIP",
+    size:value.size,
+    blob:value,
+    path
+   });
+  }
+  return;
+ }
+
+ if(Array.isArray(value)){
+  value.forEach((v,i)=>{
+   extractBlobs(v,dbName,storeName,index,
+    path+"["+i+"]",output,depth+1);
+  });
+  return;
+ }
+
+ if(typeof value==="object"){
+  const name=value.name||value.filename||value.fileName||"";
+  const candidates=[
+   "blob","file","data","content","archive"
+  ];
+
+  for(const key of candidates){
+   const v=value[key];
+
+   if(v instanceof Blob&&isZipBlob(v,name)){
+    output.push({
+     dbName,
+     storeName,
+     index,
+     name:name||"模型 ZIP",
+     size:v.size,
+     blob:v,
+     path:path+"."+key
+    });
+   }else if(v&&typeof v==="object"){
+    extractBlobs(v,dbName,storeName,index,
+     path+"."+key,output,depth+1);
+   }
+  }
+ }
+}
+
+async function listDatabaseNames(){
+ if(typeof indexedDB.databases==="function"){
+  const list=await indexedDB.databases();
+  return list.map(x=>x.name).filter(Boolean);
+ }
+
+ return ["studio-ai-ultimate"];
+}
+
+async function scanAll(){
+ found=[];
+ selected=null;
+
+ $("files").innerHTML="";
+ $("verify").disabled=true;
+
+ const lines=[];
+ lines.push("========== DREAMLITE V10.1 ==========");
+ lines.push("开始扫描 IndexedDB");
+ lines.push("当前网页："+location.origin);
+
+ let names=[];
+
+ try{
+  names=await listDatabaseNames();
+ }catch(e){
+  lines.push("读取数据库目录失败："+e.message);
+ }
+
+ if(!names.length){
+  names=["studio-ai-ultimate"];
+  lines.push("数据库列表不可用，尝试旧版数据库名称");
+ }
+
+ lines.push("数据库数量："+names.length);
+
+ for(const name of names){
+  lines.push("");
+  lines.push("数据库："+name);
+
+  let db;
+
+  try{
+   db=await openExistingDatabase(name);
+  }catch(e){
+   lines.push("打开失败："+e.message);
+   continue;
+  }
+
+  try{
+   const stores=[...db.objectStoreNames];
+   lines.push("数据表："+(stores.join(", ")||"无"));
+
+   for(const storeName of stores){
+    try{
+     const rows=await readStore(db,storeName);
+     lines.push("  "+storeName+"：记录 "+rows.length);
+
+     rows.forEach((row,index)=>{
+      extractBlobs(
+       row,name,storeName,index,
+       "record",found
+      );
+     });
+
+    }catch(e){
+     lines.push("  读取失败："+storeName+"："+e.message);
+    }
+   }
+
+  }finally{
+   db.close();
+  }
+ }
+
+ lines.push("");
+ lines.push("========== 扫描结果 ==========");
+ lines.push("发现 ZIP："+found.length);
+
+ found.forEach((f,i)=>{
+  lines.push(
+   (i+1)+". "+f.name+
+   " | "+formatSize(f.size)+
+   " | "+f.dbName+
+   " / "+f.storeName+
+   " | "+f.path
+  );
+
+  const op=document.createElement("option");
+  op.value=String(i);
+  op.textContent=f.name+" · "+formatSize(f.size);
+  $("files").appendChild(op);
+ });
+
+ if(found.length){
+  selected=found[0];
+  $("files").value="0";
+  $("verify").disabled=false;
+
+  say("filestatus",
+   "找到 "+found.length+" 个 ZIP。\n"+
+   "数据库："+selected.dbName+
+   "\n数据表："+selected.storeName+
+   "\n文件大小："+formatSize(selected.size)
+  );
+
+  lines.push("状态：ZIP 已找到");
+ }else{
+  $("files").innerHTML='<option value="">没有找到 ZIP</option>';
+
+  say("filestatus",
+   "没有发现 ZIP 文件。\n"+
+   "请检查是否在当前网站导入过模型，"+
+   "以及导入页面是否使用了其他存储方式。"
+  );
+
+  lines.push("状态：未发现 ZIP");
+ }
+
+ say("dbstatus",lines.join("\n"));
+ say("report",lines.join("\n"));
+}
+
+$("scan").onclick=async()=>{
+ $("scan").disabled=true;
+ say("dbstatus","正在扫描浏览器数据库，请稍候……");
+
+ try{
+  await scanAll();
+ }catch(e){
+  say("dbstatus","扫描失败："+e.message);
+ }finally{
+  $("scan").disabled=false;
+ }
+};
+
+$("files").onchange=()=>{
+ const index=Number($("files").value);
+ selected=found[index]||null;
+
+ if(!selected){
+  $("verify").disabled=true;
+  return;
+ }
+
+ $("verify").disabled=false;
+
+ say("filestatus",
+  "已选择："+selected.name+
+  "\n大小："+formatSize(selected.size)+
+  "\n数据库："+selected.dbName+
+  "\n数据表："+selected.storeName+
+  "\n记录编号："+selected.index+
+  "\n存储字段："+selected.path
+ );
+};
+
+$("verify").onclick=async()=>{
+ if(!selected){
+  say("report","请先选择 ZIP 文件");
+  return;
+ }
+
+ try{
+  say("report","正在读取 ZIP 文件头……");
+
+  const head=new Uint8Array(
+   await selected.blob.slice(0,4).arrayBuffer()
+  );
+
+  const valid=
+   head.length===4&&
+   head[0]===0x50&&
+   head[1]===0x4b&&
+   head[2]===0x03&&
+   head[3]===0x04;
+
+  const lines=[
+   "========== ZIP FILE CHECK ==========",
+   "文件："+selected.name,
+   "大小："+selected.size+" bytes",
+   "大小："+formatSize(selected.size),
+   "数据库："+selected.dbName,
+   "数据表："+selected.storeName,
+   "存储位置："+selected.path,
+   "ZIP 文件头："+(valid?"PASS":"FAIL"),
+   "文件读取："+(valid?"PASS":"FAIL"),
+   "",
+   valid?
+    "结果：已找到可读取的 ZIP 文件。":
+    "结果：文件头不正确，需要进一步检查。"
+  ];
+
+  say("report",lines.join("\n"));
+
+ }catch(e){
+  say("report","ZIP 检查失败："+e.message);
+ }
+};
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText($("report").textContent);
+  alert("报告已复制");
+ }catch{
+  alert("请长按报告手动复制");
+ }
+};
+</script>
+</body>
+</html>
