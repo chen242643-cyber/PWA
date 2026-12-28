@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.115 Text Embedding Audit</title>
+<style>
+body {
+  background:#101018;
+  color:#eee;
+  font-family:Arial,sans-serif;
+  padding:20px;
+  line-height:1.6;
+}
+h2 { color:#ff83bd; }
+button,input {
+  font-size:16px;
+  margin:10px 0;
+}
+button {
+  padding:12px 20px;
+  background:#a78bfa;
+  border:0;
+  border-radius:8px;
+}
+.box {
+  background:#20202d;
+  padding:14px;
+  border-radius:10px;
+  margin-top:15px;
+  overflow-wrap:anywhere;
+}
+pre {
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+.good { color:#7dffad; }
+.warn { color:#ffd477; }
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.115</h2>
+<h3>Text Embedding 权重审计</h3>
+
+<p>选择 Hugging Face bucket 中的：</p>
+<p><b>text_encoder/model.safetensors</b></p>
+
+<input id="file" type="file" accept=".safetensors">
+
+<div class="box">
+  <button id="start">开始检查</button>
+  <pre id="log">等待选择模型文件……</pre>
+</div>
+
+<script>
+const log = document.getElementById("log");
+const fileInput = document.getElementById("file");
+
+function output(s) {
+  log.textContent += "\n" + s;
+}
+
+function formatNumber(n) {
+  return Number(n).toLocaleString("en-US");
+}
+
+document.getElementById("start").onclick = async () => {
+  log.textContent = "========== DREAMLITE V6.115 ==========";
+
+  const file = fileInput.files[0];
+
+  if (!file) {
+    output("错误：请先选择 model.safetensors");
+    return;
+  }
+
+  try {
+    output("文件：" + file.name);
+    output("文件大小：" + formatNumber(file.size) + " bytes");
+
+    // 只读取前8字节
+    const first8 = await file.slice(0, 8).arrayBuffer();
+    const view = new DataView(first8);
+
+    const headerLength = Number(view.getBigUint64(0, true));
+
+    output("Header长度：" + formatNumber(headerLength));
+
+    if (
+      !Number.isSafeInteger(headerLength) ||
+      headerLength <= 0 ||
+      headerLength > 100 * 1024 * 1024 ||
+      headerLength > file.size - 8
+    ) {
+      throw new Error("Header长度异常");
+    }
+
+    // 只读取Header，不读取4GB权重数据
+    const headerBuffer = await file.slice(
+      8,
+      8 + headerLength
+    ).arrayBuffer();
+
+    const headerText = new TextDecoder().decode(headerBuffer);
+    const header = JSON.parse(headerText);
+
+    output("Safetensors Header解析成功");
+
+    const entries = Object.entries(header)
+      .filter(([name, value]) =>
+        value &&
+        typeof value === "object" &&
+        Array.isArray(value.shape) &&
+        Array.isArray(value.data_offsets)
+      );
+
+    output("Tensor总数：" + entries.length);
+
+    const keywords = [
+      "embed_tokens",
+      "token_embedding",
+      "word_embeddings",
+      "wte"
+    ];
+
+    const candidates = entries.filter(([name]) =>
+      keywords.some(k => name.toLowerCase().includes(k))
+    );
+
+    output("");
+    output("========== Embedding候选 ==========");
+
+    if (candidates.length === 0) {
+      output("没有找到常见Embedding名称。");
+      output("下面列出名称中包含 embed/token/word 的Tensor：");
+
+      const related = entries.filter(([name]) =>
+        /embed|token|word/i.test(name)
+      );
+
+      for (const [name, tensor] of related) {
+        output(
+          name +
+          "\nShape：" + JSON.stringify(tensor.shape) +
+          "\nDtype：" + tensor.dtype +
+          "\nOffsets：" + JSON.stringify(tensor.data_offsets)
+        );
+      }
+    } else {
+      for (const [name, tensor] of candidates) {
+        output("");
+        output("名称：" + name);
+        output("Shape：" + JSON.stringify(tensor.shape));
+        output("Dtype：" + tensor.dtype);
+        output("Offsets：" + JSON.stringify(tensor.data_offsets));
+
+        const rows = tensor.shape[0];
+
+        output("第一维行数：" + formatNumber(rows));
+
+        if (rows === 151936) {
+          output("判断：与 text_config.vocab_size 一致");
+        } else if (rows === 151669) {
+          output("判断：与 tokenizer 已定义 token 数一致");
+        } else {
+          output("判断：需要进一步核对");
+        }
+      }
+    }
+
+    output("");
+    output("========== 参考配置 ==========");
+    output("Text Encoder vocab_size：151936");
+    output("Tokenizer已定义Token数：151669");
+    output("");
+    output("========== 检查完成 ==========");
+    output("本次只读取Safetensors Header，没有加载权重数据。");
+
+  } catch (e) {
+    output("");
+    output("检查失败：" + e.message);
+  }
+};
+</script>
+
+</body>
+</html>
