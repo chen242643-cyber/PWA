@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V10 · Real GPU Loader</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#201d2c;padding:16px;border-radius:13px;margin:14px 0}
+button,select{border:0;border-radius:9px;padding:13px;margin:5px 3px;font-size:14px}
+button{background:#a78bfa;color:#171321;font-weight:bold}
+button:disabled{opacity:.4}
+select{background:#302b40;color:white;max-width:100%}
+progress{width:100%;height:20px}
+pre{white-space:pre-wrap;word-break:break-word;background:#11101a;padding:13px;border-radius:8px;font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+.good{color:#8be9a8}
+.bad{color:#ff8585}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V10 · 真实 GPU 权重加载</h2>
+<p class="small">
+直接读取 studio-ai-ultimate IndexedDB 中已经导入的 ZIP。
+逐个解压 Safetensors、读取真实 BF16 权重、转换 FP16、
+上传 WebGPU 并回读比对。
+</p>
+
+<div class="card">
+<h3>① 读取本地模型 ZIP</h3>
+<button id="scan">扫描已有模型</button>
+<select id="files" style="width:100%">
+<option value="">等待扫描</option>
+</select>
+<pre id="dbstatus">尚未扫描</pre>
+</div>
+
+<div class="card">
+<h3>② GPU 环境</h3>
+<button id="gpu">初始化 WebGPU</button>
+<pre id="gpustatus">尚未初始化</pre>
+</div>
+
+<div class="card">
+<h3>③ 真实权重加载</h3>
+<button id="start" disabled>开始 V10 全量验证</button>
+<button id="stop" disabled>停止</button>
+<progress id="progress" value="0" max="100"></progress>
+<pre id="status">等待开始</pre>
+</div>
+
+<div class="card">
+<h3>④ 最终报告</h3>
+<pre id="report">尚无报告</pre>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const MiB=1024*1024;
+const DB_NAME="studio-ai-ultimate";
+const STORE="models";
+const CHUNK=2*MiB;
+
+let db=null;
+let device=null;
+let selectedFile=null;
+let stopped=false;
+let running=false;
+let reportLines=[];
+
+function log(s){
+ $("status").textContent=s;
+}
+
+function report(s){
+ reportLines.push(s);
+ $("report").textContent=reportLines.join("\n");
+}
+
+function fail(s){
+ throw new Error(s);
+}
+
+function openDatabase(){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(DB_NAME);
+  req.onsuccess=()=>{
+   db=req.result;
+   if(!db.objectStoreNames.contains(STORE)){
+    reject(new Error("找不到 models 数据表"));
+    return;
+   }
+   resolve(db);
+  };
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+async function getSavedModels(){
+ await openDatabase();
+
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction(STORE,"readonly");
+  const req=tx.objectStore(STORE).getAll();
+  req.onsuccess=()=>resolve(req.result||[]);
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+$("scan").onclick=async()=>{
+ try{
+  $("dbstatus").textContent="正在扫描 IndexedDB...";
+  const rows=await getSavedModels();
+  const zipRows=rows.filter(x=>
+   x.blob instanceof Blob &&
+   (/\.zip$/i.test(x.name)||x.blob.type==="application/zip")
+  );
+
+  $("files").innerHTML="";
+  if(!zipRows.length){
+   $("dbstatus").textContent=
+    "没有找到 ZIP 文件。\n"+
+    "请确认模型 ZIP 已经导入当前网站的浏览器存储。";
+   return;
+  }
+
+  zipRows.forEach((f,i)=>{
+   const op=document.createElement("option");
+   op.value=String(i);
+   op.textContent=f.name+" · "+(f.size/MiB).toFixed(1)+" MiB";
+   $("files").appendChild(op);
+  });
+
+  selectedFile=zipRows;
+  $("dbstatus").textContent=
+   "找到 ZIP："+zipRows.length+
+   "\n数据库："+DB_NAME+
+   "\n数据表："+STORE+
+   "\n无需重新上传模型。";
+
+  $("files").onchange=()=>{
+   const f=zipRows[Number($("files").value)];
+   $("dbstatus").textContent=
+    "已选择："+f.name+
+    "\n大小："+f.size+" bytes";
+  };
+
+ }catch(e){
+  $("dbstatus").textContent="扫描失败："+e.message;
+ }
+};
+
+$("gpu").onclick=async()=>{
+ try{
+  if(!navigator.gpu)fail("当前浏览器没有 WebGPU");
+  const adapter=await navigator.gpu.requestAdapter();
+  if(!adapter)fail("没有找到 GPU Adapter");
+
+  device=await adapter.requestDevice();
+  const l=device.limits;
+
+  $("gpustatus").textContent=
+   "Secure Context："+window.isSecureContext+
+   "\nWebGPU：PASS"+
+   "\nGPU Device：PASS"+
+   "\nmaxBufferSize："+(l.maxBufferSize/MiB).toFixed(1)+" MiB"+
+   "\nmaxStorageBufferBindingSize："+(l.maxStorageBufferBindingSize/MiB).toFixed(1)+" MiB"+
+   "\nFP16 shader："+adapter.features.has("shader-f16")+
+   "\n状态：GPU 初始化成功";
+
+  device.lost.then(info=>{
+   device=null;
+   log("GPU 设备丢失："+info.message);
+  });
+
+  $("start").disabled=false;
+
+ }catch(e){
+  $("gpustatus").textContent="GPU 初始化失败："+e.message;
+ }
+};
+
+/* ZIP 中央目录解析 */
+
+async function parseZip(file){
+ const tailSize=Math.min(file.size,65557);
+ const tail=new DataView(await file.slice(file.size-tailSize).arrayBuffer());
+
+ let eocd=-1;
+ for(let i=tail.byteLength-22;i>=0;i--){
+  if(tail.getUint32(i,true)===0x06054b50){
+   eocd=i;
+   break;
+  }
+ }
+ if(eocd<0)fail("找不到 ZIP EOCD");
+
+ const disk=tail.getUint16(eocd+4,true);
+ const cdDisk=tail.getUint16(eocd+6,true);
+ const count=tail.getUint16(eocd+10,true);
+ const cdSize=tail.getUint32(eocd+12,true);
+ const cdOffset=tail.getUint32(eocd+16,true);
+
+ if(disk||cdDisk)fail("不支持分卷 ZIP");
+ if(count===65535||cdOffset===0xffffffff||cdSize===0xffffffff)
+  fail("检测到 ZIP64，本版本尚未支持 ZIP64");
+
+ const cd=new DataView(
+  await file.slice(cdOffset,cdOffset+cdSize).arrayBuffer()
+ );
+
+ const decoder=new TextDecoder();
+ const entries=[];
+ let p=0;
+
+ for(let i=0;i<count;i++){
+  if(cd.getUint32(p,true)!==0x02014b50)
+   fail("ZIP 中央目录格式错误");
+
+  const method=cd.getUint16(p+10,true);
+  const compressedSize=cd.getUint32(p+20,true);
+  const size=cd.getUint32(p+24,true);
+  const nameLen=cd.getUint16(p+28,true);
+  const extraLen=cd.getUint16(p+30,true);
+  const commentLen=cd.getUint16(p+32,true);
+  const localOffset=cd.getUint32(p+42,true);
+
+  const name=decoder.decode(
+   new Uint8Array(await file.slice(
+    cdOffset+p+46,
+    cdOffset+p+46+nameLen
+   ).arrayBuffer())
+  );
+
+  if(compressedSize===0xffffffff||
+     size===0xffffffff||
+     localOffset===0xffffffff)
+   fail("ZIP64 文件条目暂不支持："+name);
+
+  entries.push({
+   name,method,compressedSize,size,localOffset
+  });
+
+  p+=46+nameLen+extraLen+commentLen;
+ }
+
+ return entries;
+}
+
+/* 读取 ZIP 本地文件头 */
+
+async function getEntryDataOffset(file,entry){
+ const b=await file.slice(
+  entry.localOffset,
+  entry.localOffset+30
+ ).arrayBuffer();
+
+ const v=new DataView(b);
+ if(v.getUint32(0,true)!==0x04034b50)
+  fail("ZIP Local Header 错误："+entry.name);
+
+ const nameLen=v.getUint16(26,true);
+ const extraLen=v.getUint16(28,true);
+
+ return entry.localOffset+30+nameLen+extraLen;
+}
+
+/* 分块输入流，避免一次性读取压缩文件 */
+
+function blobChunkStream(blob){
+ let offset=0;
+
+ return new ReadableStream({
+  async pull(controller){
+   if(offset>=blob.size){
+    controller.close();
+    return;
+   }
+
+   const end=Math.min(offset+1024*1024,blob.size);
+   const part=await blob.slice(offset,end).arrayBuffer();
+   offset=end;
+   controller.enqueue(new Uint8Array(part));
+  }
+ });
+}
+
+function makeEntryStream(file,entry,dataOffset){
+ const compressed=file.slice(
+  dataOffset,dataOffset+entry.compressedSize
+ );
+
+ const source=blobChunkStream(compressed);
+
+ if(entry.method===0)return source;
+
+ if(entry.method===8){
+  if(typeof DecompressionStream==="undefined")
+   fail("浏览器不支持 DecompressionStream");
+
+  return source.pipeThrough(
+   new DecompressionStream("deflate-raw")
+  );
+ }
+
+ fail("不支持 ZIP 压缩方法："+entry.method);
+}
+
+/* 流读取器 */
+
+function streamReader(stream){
+ const reader=stream.getReader();
+ let buffer=new Uint8Array(0);
+ let ended=false;
+
+ async function ensure(n){
+  while(buffer.length<n&&!ended){
+   const r=await reader.read();
+   if(r.done){
+    ended=true;
+    break;
+   }
+
+   const next=new Uint8Array(buffer.length+r.value.length);
+   next.set(buffer);
+   next.set(r.value,buffer.length);
+   buffer=next;
+  }
+
+  if(buffer.length<n)
+   fail("解压数据长度不足");
+ }
+
+ async function read(n){
+  const chunks=[];
+  let remain=n;
+
+  while(remain>0){
+   if(stopped)fail("用户停止");
+
+   if(buffer.length===0){
+    await ensure(1);
+   }
+
+   const take=Math.min(remain,buffer.length);
+   chunks.push(buffer.slice(0,take));
+   buffer=buffer.slice(take);
+   remain-=take;
+  }
+
+  if(chunks.length===1)return chunks[0];
+
+  const out=new Uint8Array(n);
+  let p=0;
+  for(const c of chunks){
+   out.set(c,p);
+   p+=c.length;
+  }
+  return out;
+ }
+
+ async function skip(n){
+  let remain=n;
+  while(remain>0){
+   const size=Math.min(remain,CHUNK);
+   await read(size);
+   remain-=size;
+  }
+ }
+
+ return {read,skip,reader};
+}
+
+/* Safetensors Header */
+
+async function readSafetensorsHeader(reader){
+ const first=await reader.read(8);
+ const v=new DataView(first.buffer,first.byteOffset,8);
+ const headerLength=Number(v.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(headerLength)||
+    headerLength<=0||headerLength>32*1024*1024)
+  fail("Safetensors Header 长度异常："+headerLength);
+
+ const raw=await reader.read(headerLength);
+ const header=JSON.parse(new TextDecoder().decode(raw));
+
+ const tensors=[];
+
+ for(const [name,item] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+
+  if(!Array.isArray(item.shape)||
+     !Array.isArray(item.data_offsets))
+   fail("Tensor Header 格式错误："+name);
+
+  const start=item.data_offsets[0];
+  const end=item.data_offsets[1];
+
+  if(!Number.isSafeInteger(start)||
+     !Number.isSafeInteger(end)||
+     start<0||end<=start)
+   fail("Tensor 偏移异常："+name);
+
+  const elements=item.shape.reduce((a,b)=>a*b,1);
+  const bytes=end-start;
+
+  if(item.dtype==="BF16"&&bytes!==elements*2)
+   fail("BF16 Tensor 长度异常："+name);
+
+  tensors.push({
+   name,
+   dtype:item.dtype,
+   shape:item.shape,
+   start,
+   end,
+   bytes
+  });
+ }
+
+ tensors.sort((a,b)=>a.start-b.start);
+
+ let previous=0;
+ for(const t of tensors){
+  if(t.start<previous)
+   fail("Tensor 数据区域重叠："+t.name);
+  previous=t.end;
+ }
+
+ return {headerLength,tensors};
+}
+
+/* BF16 -> IEEE FP16 */
+
+function float32ToFloat16(value){
+ const f=new Float32Array(1);
+ const u=new Uint32Array(f.buffer);
+ f[0]=value;
+
+ const x=u[0];
+ const sign=(x>>>16)&0x8000;
+ let exp=((x>>>23)&0xff)-127+15;
+ let mant=x&0x7fffff;
+
+ if(exp<=0){
+  if(exp<-10)return sign;
+  mant=(mant|0x800000)>>(1-exp);
+  return sign+((mant+0x1000)>>13);
+ }
+
+ if(exp>=31){
+  if(((x>>>23)&0xff)===255&&mant!==0)
+   return sign|0x7e00;
+  return sign|0x7c00;
+ }
+
+ mant+=0x1000;
+ if(mant&0x800000){
+  mant=0;
+  exp++;
+  if(exp>=31)return sign|0x7c00;
+ }
+
+ return sign|(exp<<10)|(mant>>13);
+}
+
+function bf16ChunkToFP16(raw){
+ if(raw.byteLength%2!==0)
+  fail("BF16 数据长度不是偶数");
+
+ const src=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+ const out=new Uint16Array(raw.byteLength/2);
+
+ for(let i=0;i<out.length;i++){
+  const bf=src.getUint16(i*2,true);
+  const f32bits=bf<<16;
+  const f32=new Float32Array(1);
+  new Uint32Array(f32.buffer)[0]=f32bits;
+  out[i]=float32ToFloat16(f32[0]);
+ }
+
+ return new Uint8Array(out.buffer);
+}
+
+/* GPU 分块上传及回读 */
+
+async function uploadVerify(raw){
+ if(!device)fail("GPU 尚未初始化");
+
+ const converted=bf16ChunkToFP16(raw);
+ const size=Math.ceil(converted.byteLength/4)*4;
+
+ const padded=new Uint8Array(size);
+ padded.set(converted);
+
+ const buffer=device.createBuffer({
+  size,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC
+ });
+
+ const staging=device.createBuffer({
+  size,
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+
+ try{
+  device.queue.writeBuffer(buffer,0,padded);
+  const encoder=device.createCommandEncoder();
+  encoder.copyBufferToBuffer(buffer,0,staging,0,size);
+  device.queue.submit([encoder.finish()]);
+
+  await staging.mapAsync(GPUMapMode.READ);
+
+  const actual=new Uint8Array(
+   staging.getMappedRange()
+  ).slice(0,converted.byteLength);
+
+  if(actual.length!==converted.length)
+   fail("GPU 回读长度不一致");
+
+  for(let i=0;i<actual.length;i++){
+   if(actual[i]!==converted[i])
+    fail("GPU 回读比对失败，字节偏移："+i);
+  }
+
+  staging.unmap();
+  return converted.byteLength;
+
+ }finally{
+  try{if(staging.mapState==="mapped")staging.unmap()}catch{}
+  staging.destroy();
+  buffer.destroy();
+ }
+}
+
+/* 单个 Safetensors 权重文件 */
+
+async function processWeight(file,entry,label,totalState){
+ const dataOffset=await getEntryDataOffset(file,entry);
+
+ const stream=makeEntryStream(file,entry,dataOffset);
+ const reader=streamReader(stream);
+
+ const info=await readSafetensorsHeader(reader);
+ const dataStart=8+info.headerLength;
+
+ report(label+" Header PASS");
+ report(label+" Tensor 数量："+info.tensors.length);
+
+ if(entry.size<dataStart)
+  fail(label+" 文件大小小于 Header");
+
+ let cursor=0;
+ let fileUploaded=0;
+
+ for(let i=0;i<info.tensors.length;i++){
+  if(stopped)break;
+
+  const t=info.tensors[i];
+
+  if(t.dtype!=="BF16"){
+   fail(label+" 出现非 BF16 Tensor："+t.name+" ("+t.dtype+")");
+  }
+
+  if(t.start<cursor)
+   fail("Tensor 偏移顺序异常："+t.name);
+
+  await reader.skip(t.start-cursor);
+  cursor=t.start;
+
+  let remain=t.bytes;
+
+  while(remain>0){
+   if(stopped)break;
+
+   const n=Math.min(CHUNK,remain);
+   const raw=await reader.read(n);
+
+   const uploaded=await uploadVerify(raw);
+
+   fileUploaded+=uploaded;
+   totalState.uploaded+=uploaded;
+   remain-=n;
+   cursor+=n;
+
+   $("progress").value=
+    totalState.uploaded/totalState.expected*100;
+
+   log(
+    label+
+    "\nTensor："+(i+1)+"/"+info.tensors.length+
+    "\n当前："+t.name+
+    "\nGPU 已验证："+(totalState.uploaded/MiB).toFixed(2)+" MiB"+
+    "\n组件已验证："+(fileUploaded/MiB).toFixed(2)+" MiB"
+   );
+  }
+
+  if(stopped)break;
+
+  totalState.tensorCount++;
+ }
+
+ try{await reader.reader.cancel()}catch{}
+
+ if(!stopped){
+  report(label+" GPU 上传及回读验证 PASS");
+  report(label+" 验证字节："+fileUploaded);
+ }
+
+ return info.tensors.length;
+}
+
+/* 主流程 */
+
+$("start").onclick=async()=>{
+ if(running)return;
+
+ if(!device)fail("请先初始化 WebGPU");
+ if(!selectedFile?.length)fail("请先扫描本地 ZIP");
+
+ const file=selectedFile[Number($("files").value)];
+ if(!file?.blob)fail("没有找到 ZIP Blob");
+
+ running=true;
+ stopped=false;
+ reportLines=[];
+ $("report").textContent="";
+ $("start").disabled=true;
+ $("stop").disabled=false;
+ $("progress").value=0;
+
+ const state={
+  uploaded:0,
+  expected:0,
+  tensorCount:0
+ };
+
+ try{
+  log("正在解析 ZIP...");
+  const entries=await parseZip(file.blob);
+
+  report("========== DREAMLITE V10 ==========");
+  report("ZIP："+file.name);
+  report("ZIP 大小："+file.size+" bytes");
+  report("ZIP Entries："+entries.length);
+
+  const findEntry=suffix=>{
+   const matches=entries.filter(e=>
+    e.name.replace(/\\/g,"/").endsWith(suffix)
+   );
+   if(!matches.length)fail("ZIP 缺少模型文件："+suffix);
+   if(matches.length>1)fail("ZIP 中存在重复模型路径："+suffix);
+   return matches[0];
+  };
+
+  const models=[
+   {
+    label:"TEXT_ENCODER",
+    entry:findEntry("text_encoder/model.safetensors")
+   },
+   {
+    label:"UNET",
+    entry:findEntry("unet/diffusion_pytorch_model.safetensors")
+   },
+   {
+    label:"VAE",
+    entry:findEntry("vae/diffusion_pytorch_model.safetensors")
+   }
+  ];
+
+  state.expected=models.reduce((a,m)=>a+m.entry.size,0);
+
+  report("权重文件数量："+models.length);
+  report("权重总字节："+state.expected);
+  report("开始逐个解压及 GPU 回读验证");
+
+  for(const m of models){
+   if(stopped)break;
+
+   report("========== "+m.label+" ==========");
+
+   await processWeight(
+    file.blob,m.entry,m.label,state
+   );
+  }
+
+  report("========== FINAL REPORT ==========");
+  report("Tensor 已处理："+state.tensorCount);
+  report("FP16 GPU 回读验证字节："+state.uploaded);
+  report("预期原始权重字节："+state.expected);
+  report("完成比例："+(state.uploaded/state.expected*100).toFixed(2)+"%");
+
+  if(stopped){
+   report("状态：USER STOPPED");
+  }else if(state.uploaded===state.expected){
+   report("状态：ALL WEIGHTS GPU TRANSFER VERIFIED");
+  }else{
+   report("状态：INCOMPLETE");
+  }
+
+  log(stopped?"已停止":"V10 验证完成");
+
+ }catch(e){
+  report("ERROR："+e.name+"："+e.message);
+  log("发生错误："+e.message);
+ }finally{
+  running=false;
+  $("start").disabled=!device;
+  $("stop").disabled=true;
+ }
+};
+
+$("stop").onclick=()=>{
+ stopped=true;
+ log("正在停止，请等待当前 GPU 操作结束...");
+};
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText($("report").textContent);
+  alert("报告已复制");
+ }catch{
+  alert("复制失败，请长按报告手动复制");
+ }
+};
+</script>
+</body>
+</html>
