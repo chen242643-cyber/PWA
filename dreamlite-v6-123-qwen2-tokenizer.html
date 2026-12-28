@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.123 中文分词测试</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#100f18;
+  --panel:#1b1926;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#55e6a5;
+  --red:#ff7777;
+  --muted:#aaa3bc;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;padding:18px;background:var(--bg);color:#f3efff;
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",
+  "Microsoft YaHei",sans-serif
+}
+.container{max-width:850px;margin:auto}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:17px}
+.card{
+  background:var(--panel);border:1px solid #383246;
+  border-radius:14px;padding:15px;margin:13px 0
+}
+label{
+  display:block;color:var(--muted);
+  font-size:13px;margin:12px 0 7px
+}
+input,textarea,button{
+  width:100%;padding:12px;border-radius:9px;
+  border:1px solid #51485f;background:#100f18;
+  color:white;font-size:14px
+}
+button{
+  background:linear-gradient(120deg,#a78bfa,#ff83bd);
+  color:#17111f;font-weight:700;border:0;margin-top:12px
+}
+button:disabled{opacity:.5}
+pre{
+  white-space:pre-wrap;overflow-wrap:anywhere;
+  background:#100f18;border-radius:9px;padding:12px;
+  font-size:12px;line-height:1.7;
+  max-height:500px;overflow:auto
+}
+.status{
+  padding:10px;background:#100f18;border-radius:8px;
+  color:var(--muted);font-size:13px;line-height:1.7
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.small{font-size:12px;color:var(--muted);line-height:1.7}
+</style>
+</head>
+<body>
+
+<div class="container">
+
+<h1>DreamLite V6.123 中文分词测试</h1>
+<div class="small">
+本地中文提示词分词测试<br>
+读取真实模型分词文件 · 无需网络接口 · 无需服务器
+</div>
+
+<div class="card">
+<h2>一、导入分词文件</h2>
+<label>选择模型分词文件 tokenizer.json</label>
+<input id="file" type="file" accept=".json,application/json">
+<button id="load">加载分词文件</button>
+<div id="loadStatus" class="status">等待导入文件。</div>
+<pre id="modelReport">尚未加载文件。</pre>
+</div>
+
+<div class="card">
+<h2>二、输入中文提示词</h2>
+<label>请输入中文内容</label>
+<textarea id="prompt" rows="5">一只可爱的猫咪，坐在阳光照射的窗台上，真实摄影风格，高清细节。</textarea>
+<button id="run" disabled>开始中文分词</button>
+<div id="tokenStatus" class="status">等待执行。</div>
+</div>
+
+<div class="card">
+<h2>三、分词结果</h2>
+<pre id="result">等待分词。</pre>
+</div>
+
+<div class="card">
+<h2>四、模型词条范围检查</h2>
+<pre id="audit">等待检查。</pre>
+</div>
+
+</div>
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+let tokenizer = null;
+let vocab = null;
+let mergeRanks = null;
+let addedTokens = [];
+let byteEncoder = null;
+let regex = null;
+let bpeCache = new Map();
+
+const EMBEDDING_SIZE = 151936;
+
+const QWEN_PATTERN =
+  "(?:'s|'t|'re|'ve|'m|'ll|'d)" +
+  "|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+" +
+  "|\\p{N}" +
+  "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*" +
+  "|\\s*[\\r\\n]+" +
+  "|\\s+(?!\\S)" +
+  "|\\s+";
+
+function createByteEncoder(){
+  const bytes=[];
+
+  for(let i=33;i<=126;i++)bytes.push(i);
+  for(let i=161;i<=172;i++)bytes.push(i);
+  for(let i=174;i<=255;i++)bytes.push(i);
+
+  const chars=bytes.slice();
+  let extra=0;
+
+  for(let b=0;b<256;b++){
+    if(!bytes.includes(b)){
+      bytes.push(b);
+      chars.push(256+extra);
+      extra++;
+    }
+  }
+
+  const map=new Map();
+
+  for(let i=0;i<bytes.length;i++){
+    map.set(bytes[i],String.fromCodePoint(chars[i]));
+  }
+
+  return map;
+}
+
+function byteEncode(text){
+  const bytes=new TextEncoder().encode(text);
+  let output="";
+
+  for(const b of bytes){
+    const ch=byteEncoder.get(b);
+
+    if(ch===undefined){
+      throw new Error("字节编码失败：" + b);
+    }
+
+    output+=ch;
+  }
+
+  return output;
+}
+
+function buildMergeRanks(merges){
+  const ranks=new Map();
+
+  for(let i=0;i<merges.length;i++){
+    const item=merges[i];
+
+    let pair;
+
+    if(Array.isArray(item)){
+      pair=item[0]+" "+item[1];
+    }else{
+      pair=String(item);
+    }
+
+    ranks.set(pair,i);
+  }
+
+  return ranks;
+}
+
+function compileRegex(){
+  return new RegExp(QWEN_PATTERN,"giu");
+}
+
+function bpe(token){
+  if(bpeCache.has(token)){
+    return bpeCache.get(token);
+  }
+
+  if(token.length<=1){
+    return [token];
+  }
+
+  let parts=Array.from(token);
+
+  while(parts.length>1){
+    let bestRank=Infinity;
+    let bestIndex=-1;
+
+    for(let i=0;i<parts.length-1;i++){
+      const pair=parts[i]+" "+parts[i+1];
+      const rank=mergeRanks.get(pair);
+
+      if(rank!==undefined && rank<bestRank){
+        bestRank=rank;
+        bestIndex=i;
+      }
+    }
+
+    if(bestIndex<0)break;
+
+    parts.splice(
+      bestIndex,
+      2,
+      parts[bestIndex]+parts[bestIndex+1]
+    );
+  }
+
+  bpeCache.set(token,parts);
+
+  return parts;
+}
+
+function splitAddedTokens(text){
+  if(!addedTokens.length){
+    return [{text,special:false}];
+  }
+
+  const output=[];
+  let position=0;
+
+  while(position<text.length){
+    let best=null;
+
+    for(const item of addedTokens){
+      const content=item.content;
+
+      if(!content)continue;
+
+      if(text.startsWith(content,position)){
+        if(!best || content.length>best.content.length){
+          best=item;
+        }
+      }
+    }
+
+    if(best){
+      output.push({
+        text:best.content,
+        special:true,
+        id:best.id
+      });
+
+      position+=best.content.length;
+    }else{
+      let next=text.length;
+
+      for(const item of addedTokens){
+        const index=text.indexOf(item.content,position);
+
+        if(index>=0 && index<next){
+          next=index;
+        }
+      }
+
+      if(next===position)next++;
+
+      output.push({
+        text:text.slice(position,next),
+        special:false
+      });
+
+      position=next;
+    }
+  }
+
+  return output;
+}
+
+function tokenizeOrdinaryText(text){
+  const matches=text.match(regex)||[];
+  const output=[];
+
+  for(const piece of matches){
+    const encoded=byteEncode(piece);
+    const subTokens=bpe(encoded);
+
+    for(const token of subTokens){
+      const id=vocab[token];
+
+      if(id===undefined){
+        throw new Error(
+          "词表中找不到对应词条：" +
+          JSON.stringify(token)
+        );
+      }
+
+      output.push({
+        token,
+        id,
+        special:false
+      });
+    }
+  }
+
+  return output;
+}
+
+function tokenize(text){
+  const normalized=text.normalize("NFC");
+  const segments=splitAddedTokens(normalized);
+  const output=[];
+
+  for(const segment of segments){
+    if(segment.special){
+      output.push({
+        token:segment.text,
+        id:segment.id,
+        special:true
+      });
+    }else{
+      output.push(
+        ...tokenizeOrdinaryText(segment.text)
+      );
+    }
+  }
+
+  return {
+    normalized,
+    tokens:output
+  };
+}
+
+$("load").onclick=async()=>{
+  const button=$("load");
+  button.disabled=true;
+
+  try{
+    const file=$("file").files[0];
+
+    if(!file){
+      throw new Error("请先选择分词文件。");
+    }
+
+    const json=JSON.parse(await file.text());
+
+    if(!json.model || json.model.type!=="BPE"){
+      throw new Error("分词模型类型不正确。");
+    }
+
+    if(!json.model.vocab){
+      throw new Error("没有找到模型词表。");
+    }
+
+    if(!Array.isArray(json.model.merges)){
+      throw new Error("没有找到合并规则。");
+    }
+
+    if(!Array.isArray(json.added_tokens)){
+      throw new Error("没有找到附加词条。");
+    }
+
+    if(!json.normalizer || json.normalizer.type!=="NFC"){
+      throw new Error("文本标准化配置不符合预期。");
+    }
+
+    const pre=json.pre_tokenizer;
+
+    if(!pre ||
+       pre.type!=="Sequence" ||
+       !Array.isArray(pre.pretokenizers)){
+      throw new Error("分词预处理配置不正确。");
+    }
+
+    const split=pre.pretokenizers.find(
+      x=>x.type==="Split"
+    );
+
+    const byteLevel=pre.pretokenizers.find(
+      x=>x.type==="ByteLevel"
+    );
+
+    if(!split || !byteLevel){
+      throw new Error("缺少必要的分词处理规则。");
+    }
+
+    if(byteLevel.add_prefix_space!==false){
+      throw new Error("字节编码配置与模型不一致。");
+    }
+
+    vocab=json.model.vocab;
+    mergeRanks=buildMergeRanks(json.model.merges);
+
+    addedTokens=json.added_tokens
+      .slice()
+      .sort((a,b)=>b.content.length-a.content.length);
+
+    byteEncoder=createByteEncoder();
+    regex=compileRegex();
+
+    tokenizer=json;
+    bpeCache.clear();
+
+    const vocabCount=Object.keys(vocab).length;
+
+    const lines=[];
+
+    lines.push("========== 分词文件检查 ==========");
+    lines.push("文件名称："+file.name);
+    lines.push("文件大小："+file.size+" 字节");
+    lines.push("模型类型：BPE");
+    lines.push("词表数量："+vocabCount);
+    lines.push("合并规则数量："+json.model.merges.length);
+    lines.push("附加词条数量："+addedTokens.length);
+    lines.push("文本标准化：通过");
+    lines.push("预处理结构：通过");
+    lines.push("字节编码表数量："+byteEncoder.size);
+    lines.push("正则表达式：编译成功");
+    lines.push("合并规则：加载成功");
+    lines.push("");
+    lines.push("========== 特殊词条 ==========");
+
+    for(const item of addedTokens){
+      if(item.special){
+        lines.push("编号："+item.id+"  内容："+item.content);
+      }
+    }
+
+    $("modelReport").textContent=lines.join("\n");
+
+    $("loadStatus").className="status pass";
+    $("loadStatus").textContent=
+      "分词文件加载成功，可以开始输入中文提示词。";
+
+    $("run").disabled=false;
+
+  }catch(e){
+    tokenizer=null;
+    $("run").disabled=true;
+
+    $("loadStatus").className="status fail";
+    $("loadStatus").textContent=e.message;
+
+    $("modelReport").textContent=e.stack||e.message;
+
+  }finally{
+    button.disabled=false;
+  }
+};
+
+$("run").onclick=()=>{
+  const button=$("run");
+  button.disabled=true;
+
+  try{
+    if(!tokenizer){
+      throw new Error("请先加载分词文件。");
+    }
+
+    const prompt=$("prompt").value;
+
+    if(!prompt.trim()){
+      throw new Error("请输入中文提示词。");
+    }
+
+    if(prompt.length>4096){
+      throw new Error("提示词过长，请控制在4096个字符以内。");
+    }
+
+    const result=tokenize(prompt);
+    const tokens=result.tokens;
+    const ids=tokens.map(x=>x.id);
+
+    const lines=[];
+
+    lines.push("========== DREAMLITE V6.123 ==========");
+    lines.push("中文提示词分词结果");
+    lines.push("");
+
+    lines.push("输入内容：");
+    lines.push(prompt);
+    lines.push("");
+
+    lines.push("标准化内容：");
+    lines.push(result.normalized);
+    lines.push("");
+
+    lines.push("词条总数："+tokens.length);
+    lines.push("");
+
+    lines.push("========== 逐个词条 ==========");
+
+    for(let i=0;i<tokens.length;i++){
+      const item=tokens[i];
+
+      lines.push(
+        "第"+(i+1)+"个"+
+        " | 编号："+item.id+
+        " | 类型："+(item.special?"特殊词条":"普通词条")+
+        " | 内容："+JSON.stringify(item.token)
+      );
+    }
+
+    lines.push("");
+    lines.push("========== 词条编号 ==========");
+    lines.push(JSON.stringify(ids));
+
+    $("result").textContent=lines.join("\n");
+
+    const invalid=ids.filter(
+      id=>!Number.isInteger(id) ||
+          id<0 ||
+          id>=EMBEDDING_SIZE
+    );
+
+    const audit=[];
+
+    audit.push("========== 编号范围检查 ==========");
+    audit.push("模型词表数量："+Object.keys(vocab).length);
+    audit.push("Embedding 权重行数："+EMBEDDING_SIZE);
+    audit.push("生成词条数量："+ids.length);
+    audit.push("超出范围数量："+invalid.length);
+    audit.push("");
+
+    if(invalid.length===0){
+      audit.push("检查结果：通过");
+      audit.push("全部词条编号均在模型权重范围内。");
+    }else{
+      audit.push("检查结果：失败");
+      audit.push("异常编号："+JSON.stringify(invalid));
+    }
+
+    audit.push("");
+    audit.push("本次测试内容：");
+    audit.push("1. 中文文本标准化");
+    audit.push("2. 文本预分割");
+    audit.push("3. UTF-8 字节编码");
+    audit.push("4. BPE 词条合并");
+    audit.push("5. 特殊词条识别");
+    audit.push("6. 模型编号范围检查");
+    audit.push("");
+    audit.push("注意：尚未与官方分词结果逐项比对。");
+    audit.push("本次测试尚未执行文本编码器推理。");
+
+    $("audit").textContent=audit.join("\n");
+
+    $("tokenStatus").className="status pass";
+    $("tokenStatus").textContent=
+      "中文分词完成，共生成 "+tokens.length+" 个词条。";
+
+  }catch(e){
+    $("tokenStatus").className="status fail";
+    $("tokenStatus").textContent=e.message;
+
+    $("result").textContent=e.stack||e.message;
+
+  }finally{
+    button.disabled=false;
+  }
+};
+</script>
+
+</body>
+</html>
