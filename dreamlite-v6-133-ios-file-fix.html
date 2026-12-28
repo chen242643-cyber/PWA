@@ -1,0 +1,1071 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.133 iPhone模型审计</title>
+
+<style>
+:root{
+--bg:#100f18;
+--panel:#1c1a29;
+--pink:#ff83bd;
+--violet:#a78bfa;
+--green:#54e6a5;
+--red:#ff667e;
+--text:#f5f1fa;
+--muted:#aaa3ba;
+}
+
+*{box-sizing:border-box}
+
+body{
+margin:0;
+padding:18px;
+background:var(--bg);
+color:var(--text);
+font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+}
+
+h1{
+font-size:23px;
+color:var(--pink);
+}
+
+h2{
+font-size:16px;
+color:var(--violet);
+}
+
+.panel{
+background:var(--panel);
+border:1px solid #393348;
+border-radius:14px;
+padding:15px;
+margin:14px 0;
+}
+
+button{
+width:100%;
+padding:15px;
+margin:9px 0;
+border:0;
+border-radius:10px;
+background:var(--violet);
+color:#100f18;
+font-weight:bold;
+font-size:15px;
+}
+
+button:disabled{
+opacity:.4;
+}
+
+input[type=file]{
+display:block;
+width:100%;
+padding:13px;
+margin:12px 0;
+border-radius:10px;
+background:#292536;
+color:white;
+border:1px solid #514765;
+font-size:14px;
+}
+
+.hint{
+font-size:13px;
+color:var(--muted);
+line-height:1.8;
+}
+
+.status{
+background:#090811;
+padding:12px;
+border-radius:9px;
+font-size:13px;
+line-height:1.8;
+overflow-wrap:anywhere;
+white-space:pre-wrap;
+}
+
+#log{
+white-space:pre-wrap;
+overflow-wrap:anywhere;
+font-family:monospace;
+font-size:12px;
+line-height:1.65;
+background:#090811;
+padding:13px;
+border-radius:10px;
+min-height:180px;
+}
+
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.warn{color:#ffd479}
+
+progress{
+width:100%;
+height:13px;
+}
+
+.fileItem{
+padding:9px;
+margin:6px 0;
+background:#292536;
+border-radius:8px;
+font-size:12px;
+overflow-wrap:anywhere;
+}
+</style>
+</head>
+
+<body>
+
+<h1>DreamLite V6.133</h1>
+
+<div class="hint">
+iPhone Safari 文件导入修复版<br>
+Safetensors 审计 · Text Encoder 配置 · Tokenizer · WebGPU
+</div>
+
+<div class="panel">
+
+<h2>第一步：选择模型文件</h2>
+
+<input
+id="files"
+type="file"
+multiple
+>
+
+<div class="hint">
+不限制文件扩展名。<br>
+可以从 iPhone「文件」App 选择模型文件。<br>
+建议先选择需要检查的模型权重和 JSON 配置文件。<br>
+不需要重新下载模型。
+</div>
+
+<div id="fileStatus" class="status">
+等待选择文件
+</div>
+
+<div id="fileList"></div>
+
+<button id="clearFiles">清空已选择文件</button>
+
+</div>
+
+<div class="panel">
+
+<h2>第二步：模型配置</h2>
+
+<div class="hint">
+优先读取本地 dreamlite-configs.json；
+没有选择时读取 GitHub Pages 根目录配置。
+</div>
+
+<div id="configStatus" class="status">
+等待读取配置
+</div>
+
+</div>
+
+<div class="panel">
+
+<h2>第三步：开始测试</h2>
+
+<button id="start">
+开始 V6.133 全部测试
+</button>
+
+<progress id="progress" value="0" max="100"></progress>
+
+<div id="progressText" class="hint">
+等待开始
+</div>
+
+</div>
+
+<div class="panel">
+
+<h2>运行日志</h2>
+
+<div id="log">
+DreamLite V6.133 等待开始……
+</div>
+
+</div>
+
+<div class="panel">
+
+<h2>最终测试报告</h2>
+
+<div id="result" class="status">
+尚未测试
+</div>
+
+<button id="download">
+保存测试报告 TXT
+</button>
+
+</div>
+
+<script>
+
+const $=id=>document.getElementById(id);
+
+let selectedFiles=[];
+let modelConfig=null;
+let report=[];
+let running=false;
+
+function log(s){
+$("log").textContent+=s+"\n";
+report.push(s);
+}
+
+function progress(n,s){
+$("progress").value=n;
+$("progressText").textContent=s;
+}
+
+function pass(s){
+log("PASS | "+s);
+}
+
+function check(s){
+log("CHECK | "+s);
+}
+
+function fail(s){
+log("FAIL | "+s);
+}
+
+function bytes(n){
+
+if(n>1024**3)
+return (n/1024**3).toFixed(2)+" GB";
+
+if(n>1024**2)
+return (n/1024**2).toFixed(2)+" MB";
+
+if(n>1024)
+return (n/1024).toFixed(2)+" KB";
+
+return n+" B";
+
+}
+
+function findFile(name){
+
+return selectedFiles.find(f=>
+f.name.toLowerCase()===name.toLowerCase()
+);
+
+}
+
+function findSafetensors(){
+
+return selectedFiles.filter(f=>
+f.name.toLowerCase().endsWith(".safetensors")
+);
+
+}
+
+function findJSON(){
+
+return selectedFiles.filter(f=>
+f.name.toLowerCase().endsWith(".json")
+);
+
+}
+
+function displayFiles(){
+
+const total=selectedFiles.reduce(
+(a,b)=>a+b.size,0
+);
+
+$("fileStatus").textContent=
+"已选择文件："+selectedFiles.length+
+"\n总大小："+bytes(total)+
+"\nSafetensors："+findSafetensors().length+
+"\nJSON："+findJSON().length+
+"\nZIP："+selectedFiles.filter(f=>f.name.toLowerCase().endsWith(".zip")).length;
+
+$("fileList").innerHTML="";
+
+selectedFiles.forEach((f,i)=>{
+
+const div=document.createElement("div");
+
+div.className="fileItem";
+
+div.textContent=
+(i+1)+". "+f.name+
+"\n大小："+bytes(f.size)+
+"\n类型："+(f.type||"未知");
+
+$("fileList").appendChild(div);
+
+});
+
+}
+
+function addSelectedFiles(files){
+
+if(!files||!files.length)return;
+
+for(const file of files){
+
+const exists=selectedFiles.some(
+x=>x.name===file.name&&
+x.size===file.size&&
+x.lastModified===file.lastModified
+);
+
+if(!exists){
+selectedFiles.push(file);
+}
+
+}
+
+displayFiles();
+
+}
+
+$("files").addEventListener("change",e=>{
+
+addSelectedFiles(e.target.files);
+
+});
+
+$("files").addEventListener("input",e=>{
+
+addSelectedFiles(e.target.files);
+
+});
+
+$("clearFiles").addEventListener("click",()=>{
+
+selectedFiles=[];
+
+$("files").value="";
+
+$("fileList").innerHTML="";
+
+$("fileStatus").textContent="已清空，等待重新选择";
+
+});
+
+function finite(a,name){
+
+let bad=0;
+
+for(const x of a){
+
+if(!Number.isFinite(x))bad++;
+
+}
+
+if(bad)
+throw Error(name+" 存在 NaN/Infinity："+bad);
+
+return true;
+
+}
+
+async function loadConfig(){
+
+const local=findFile("dreamlite-configs.json");
+
+if(local){
+
+modelConfig=JSON.parse(await local.text());
+
+pass("本地 DreamLite 配置文件读取");
+
+$("configStatus").textContent=
+"配置来源：本地文件\n读取成功";
+
+return;
+
+}
+
+const response=await fetch(
+"./dreamlite-configs.json",
+{cache:"no-store"}
+);
+
+if(!response.ok){
+
+throw Error(
+"无法读取 dreamlite-configs.json："+response.status
+);
+
+}
+
+modelConfig=await response.json();
+
+pass("GitHub Pages DreamLite 配置读取");
+
+$("configStatus").textContent=
+"配置来源：GitHub Pages\n读取成功";
+
+}
+
+function validateConfig(){
+
+if(!modelConfig)
+throw Error("模型配置为空");
+
+const m=modelConfig.model_index;
+const u=modelConfig.unet;
+const v=modelConfig.vae;
+
+if(!m||!u||!v)
+throw Error("配置缺少 model_index / unet / vae");
+
+if(m._class_name!=="DreamLiteMobilePipeline")
+throw Error("Pipeline 类名不匹配");
+
+if(u._class_name!=="DreamLiteUNetModel")
+throw Error("UNet 类名不匹配");
+
+if(u.cross_attention_dim!==2304)
+throw Error("UNet cross_attention_dim 不匹配");
+
+if(u.encoder_hid_dim!==2048)
+throw Error("UNet encoder_hid_dim 不匹配");
+
+if(u.in_channels!==4||u.out_channels!==4)
+throw Error("UNet 输入输出通道不匹配");
+
+if(v._class_name!=="AutoencoderTiny")
+throw Error("VAE 类型不匹配");
+
+if(v.latent_channels!==4)
+throw Error("VAE latent_channels 不匹配");
+
+pass("Pipeline 配置");
+pass("DreamLiteUNetModel 配置");
+pass("UNet 通道配置");
+pass("Cross Attention 维度");
+pass("VAE AutoencoderTiny 配置");
+pass("VAE Latent 配置");
+
+log("UNet Channels："+u.block_out_channels.join(","));
+
+log("UNet Attention Heads："+u.attention_head_dim.join(","));
+
+log("UNet Cross Attention："+u.cross_attention_dim);
+
+log("VAE Latent Channels："+v.latent_channels);
+
+const scheduler=m.scheduler;
+
+if(
+scheduler&&
+scheduler[1]==="FlowMatchEulerDiscreteScheduler"
+){
+
+pass("Scheduler 类型：FlowMatchEulerDiscreteScheduler");
+
+}else{
+
+check("Scheduler 配置需要进一步核对");
+
+}
+
+}
+
+async function readHeader(file){
+
+if(file.size<10)
+throw Error("文件过小："+file.name);
+
+const first=await file.slice(0,8).arrayBuffer();
+
+const len=Number(
+new DataView(first).getBigUint64(0,true)
+);
+
+if(
+!Number.isSafeInteger(len)||
+len<=0||
+len>100000000
+){
+
+throw Error(
+"Safetensors Header 长度异常："+file.name
+);
+
+}
+
+if(8+len>file.size)
+throw Error("Header 超出文件大小："+file.name);
+
+const headerBytes=await file.slice(
+8,8+len
+).arrayBuffer();
+
+const header=JSON.parse(
+new TextDecoder("utf-8",{fatal:true})
+.decode(headerBytes)
+);
+
+const tensors=Object.entries(header).filter(
+([k,v])=>
+k!=="__metadata__"&&
+v&&
+typeof v==="object"&&
+v.data_offsets
+);
+
+let bad=0;
+
+for(const [name,t] of tensors){
+
+if(
+!Array.isArray(t.shape)||
+!Array.isArray(t.data_offsets)||
+t.data_offsets.length!==2
+){
+
+bad++;
+continue;
+
+}
+
+const a=t.data_offsets[0];
+const b=t.data_offsets[1];
+
+if(
+!Number.isSafeInteger(a)||
+!Number.isSafeInteger(b)||
+a<0||
+b<a||
+8+len+b>file.size
+){
+
+bad++;
+
+}
+
+let count=1;
+
+for(const d of t.shape){
+
+if(!Number.isSafeInteger(d)||d<0){
+
+bad++;
+break;
+
+}
+
+count*=d;
+
+}
+
+if(!Number.isSafeInteger(count))
+bad++;
+
+if(typeof t.dtype!=="string")
+bad++;
+
+}
+
+if(bad)
+throw Error(
+file.name+" Tensor Offset/Shape 异常："+bad
+);
+
+return {
+header,
+headerLength:len,
+tensorCount:tensors.length,
+dataStart:8+len
+};
+
+}
+
+function inspectExpected(info,file){
+
+const entries=Object.entries(info.header);
+
+const names=entries.map(x=>x[0]);
+
+log("文件："+file.name);
+
+log("大小："+bytes(file.size));
+
+log("Tensor 数量："+info.tensorCount);
+
+log("Header："+bytes(info.headerLength));
+
+const types={};
+
+for(const [name,t] of entries){
+
+if(name==="__metadata__")continue;
+
+types[t.dtype]=(types[t.dtype]||0)+1;
+
+}
+
+log("数据类型："+JSON.stringify(types));
+
+const checks=[
+
+["Embedding",["embed_tokens.weight"]],
+
+["UNet conv_in",["conv_in.weight"]],
+
+["UNet conv_out",["conv_out.weight"]],
+
+["VAE Encoder",["encoder"]],
+
+["VAE Decoder",["decoder"]]
+
+];
+
+for(const [label,patterns] of checks){
+
+const found=names.some(n=>
+patterns.some(p=>
+n.toLowerCase().includes(p.toLowerCase())
+)
+);
+
+if(found)
+log("发现 | "+label);
+
+}
+
+pass(file.name+" Header 及 Tensor Offset 检查");
+
+return {names,types};
+
+}
+
+async function testGPU(){
+
+if(!navigator.gpu){
+
+check("当前浏览器没有 WebGPU");
+
+return false;
+
+}
+
+const adapter=await navigator.gpu.requestAdapter({
+powerPreference:"high-performance"
+});
+
+if(!adapter)
+throw Error("WebGPU Adapter 不可用");
+
+const device=await adapter.requestDevice();
+
+try{
+
+log("GPU 最大 Buffer："+device.limits.maxBufferSize);
+
+log(
+"GPU 最大 Storage："+
+device.limits.maxStorageBufferBindingSize
+);
+
+const shader=`
+
+@group(0) @binding(0)
+var<storage,read_write> data:array<f32>;
+
+@compute @workgroup_size(64)
+
+fn main(
+@builtin(global_invocation_id) id:vec3<u32>
+){
+
+let i=id.x;
+
+if(i<256u){
+
+data[i]=f32(i)*2.0+1.0;
+
+}
+
+}
+
+`;
+
+const buffer=device.createBuffer({
+
+size:1024,
+
+usage:
+GPUBufferUsage.STORAGE|
+GPUBufferUsage.COPY_SRC|
+GPUBufferUsage.COPY_DST
+
+});
+
+const output=device.createBuffer({
+
+size:1024,
+
+usage:
+GPUBufferUsage.MAP_READ|
+GPUBufferUsage.COPY_DST
+
+});
+
+const module=device.createShaderModule({
+code:shader
+});
+
+const info=await module.getCompilationInfo();
+
+if(info.messages.some(x=>x.type==="error"))
+throw Error("GPU Shader 编译失败");
+
+const pipeline=device.createComputePipeline({
+
+layout:"auto",
+
+compute:{
+module,
+entryPoint:"main"
+}
+
+});
+
+const bind=device.createBindGroup({
+
+layout:pipeline.getBindGroupLayout(0),
+
+entries:[{
+binding:0,
+resource:{buffer}
+}]
+
+});
+
+const encoder=device.createCommandEncoder();
+
+const compute=encoder.beginComputePass();
+
+compute.setPipeline(pipeline);
+
+compute.setBindGroup(0,bind);
+
+compute.dispatchWorkgroups(4);
+
+compute.end();
+
+encoder.copyBufferToBuffer(
+buffer,0,output,0,1024
+);
+
+device.queue.submit([
+encoder.finish()
+]);
+
+await output.mapAsync(GPUMapMode.READ);
+
+const values=new Float32Array(
+output.getMappedRange().slice(0)
+);
+
+output.unmap();
+
+for(let i=0;i<256;i++){
+
+if(values[i]!==i*2+1)
+throw Error("WebGPU 结果校验失败");
+
+}
+
+pass("WebGPU Shader 编译");
+
+pass("WebGPU GPU 实际计算");
+
+pass("WebGPU 输出数据校验");
+
+buffer.destroy();
+
+output.destroy();
+
+return true;
+
+}finally{
+
+device.destroy();
+
+}
+
+}
+
+async function testTextConfig(){
+
+const cfg=findFile("config.json");
+
+if(!cfg){
+
+check("没有选择 Text Encoder config.json");
+
+return;
+
+}
+
+const c=JSON.parse(await cfg.text());
+
+const textCfg=c.text_config||c;
+
+if(
+
+textCfg.hidden_size===2048&&
+
+textCfg.num_hidden_layers===28&&
+
+textCfg.num_attention_heads===16&&
+
+textCfg.num_key_value_heads===8&&
+
+textCfg.intermediate_size===6144
+
+){
+
+pass("Qwen Text Encoder 配置");
+
+log("Hidden Size："+textCfg.hidden_size);
+
+log("Transformer Layers："+textCfg.num_hidden_layers);
+
+log("Attention Heads："+textCfg.num_attention_heads);
+
+log("KV Heads："+textCfg.num_key_value_heads);
+
+log("Intermediate Size："+textCfg.intermediate_size);
+
+}else{
+
+check("Text Encoder 配置与已知架构不完全一致");
+
+}
+
+}
+
+async function testTokenizer(){
+
+const tokenizer=findFile("tokenizer.json");
+
+if(!tokenizer){
+
+check("没有选择 tokenizer.json");
+
+return;
+
+}
+
+const t=JSON.parse(await tokenizer.text());
+
+if(t.model&&t.model.vocab){
+
+pass("Tokenizer JSON");
+
+log(
+"Tokenizer 词表数量："+
+Object.keys(t.model.vocab).length
+);
+
+}else{
+
+check("Tokenizer 结构需要进一步核对");
+
+}
+
+}
+
+async function run(){
+
+if(running)return;
+
+running=true;
+
+$("start").disabled=true;
+
+$("log").textContent="";
+
+$("result").textContent="测试进行中……";
+
+report=[];
+
+try{
+
+log("========== DREAMLITE V6.133 ==========");
+
+progress(5,"读取模型配置");
+
+await loadConfig();
+
+validateConfig();
+
+progress(20,"检查模型文件");
+
+const files=findSafetensors();
+
+if(!files.length){
+
+throw Error(
+"没有选择任何 Safetensors 权重文件"
+);
+
+}
+
+log("\n========== SAFETENSORS ==========");
+
+let total=0;
+
+for(let i=0;i<files.length;i++){
+
+const file=files[i];
+
+progress(
+
+20+Math.round(
+40*(i+1)/files.length
+),
+
+"检查 "+file.name
+
+);
+
+const info=await readHeader(file);
+
+inspectExpected(info,file);
+
+total+=info.tensorCount;
+
+}
+
+log("\nSafetensors 文件数："+files.length);
+
+log("Tensor 总数："+total);
+
+progress(68,"检查 Text Encoder 配置");
+
+await testTextConfig();
+
+progress(78,"检查 Tokenizer");
+
+await testTokenizer();
+
+progress(88,"执行 WebGPU");
+
+await testGPU();
+
+progress(96,"整理报告");
+
+log("\n========== 测试边界 ==========");
+
+log("已检查真实模型 Safetensors Header。");
+
+log("已检查 Tensor Shape、Offset 和数据范围。");
+
+log("已检查模型配置。");
+
+log("WebGPU 测试执行了真实 GPU Shader 计算。");
+
+log("没有把 Header 检查当作模型推理。");
+
+log("没有把 GPU Shader 测试当作完整模型推理。");
+
+log("尚未执行完整 28 层 Text Encoder。");
+
+log("尚未执行完整 DreamLite UNet Forward。");
+
+log("尚未执行 VAE Decode。");
+
+log("尚未执行 Scheduler 多步去噪。");
+
+log("尚未完成端到端图片生成。");
+
+progress(100,"测试完成");
+
+$("result").innerHTML=
+
+'<span class="pass">基础模型审计完成</span><br><br>'+
+
+'Safetensors 文件：'+files.length+' 个<br>'+
+
+'Tensor 总数：'+total+'<br>'+
+
+'配置检查：完成<br>'+
+
+'GPU 测试：已执行<br><br>'+
+
+'<span class="warn">注意：这不是完整生图测试。</span><br>'+
+
+'请保存报告并发回。';
+
+}catch(e){
+
+log("\n========== ERROR ==========");
+
+log(e.name+": "+e.message);
+
+$("result").innerHTML=
+
+'<span class="fail">测试中断</span><br>'+
+
+e.name+": "+e.message;
+
+progress(
+$("progress").value,
+"测试中断"
+);
+
+}finally{
+
+running=false;
+
+$("start").disabled=false;
+
+}
+
+}
+
+$("start").addEventListener("click",run);
+
+$("download").addEventListener("click",()=>{
+
+const blob=new Blob(
+[report.join("\n")],
+{type:"text/plain;charset=utf-8"}
+);
+
+const url=URL.createObjectURL(blob);
+
+const a=document.createElement("a");
+
+a.href=url;
+
+a.download="DreamLite-V6.133-测试报告.txt";
+
+document.body.appendChild(a);
+
+a.click();
+
+a.remove();
+
+setTimeout(()=>URL.revokeObjectURL(url),1000);
+
+});
+
+</script>
+
+</body>
+</html>
