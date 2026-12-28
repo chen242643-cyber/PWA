@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.116 Text Projection Audit</title>
+<style>
+body{
+  background:#101018;
+  color:#eee;
+  font-family:Arial,sans-serif;
+  padding:18px;
+  line-height:1.6;
+}
+h2{color:#ff83bd}
+.box{
+  background:#20202d;
+  padding:14px;
+  border-radius:10px;
+  margin-top:15px;
+}
+button{
+  background:#a78bfa;
+  color:#111;
+  border:0;
+  border-radius:8px;
+  padding:13px 20px;
+  font-size:16px;
+}
+input{margin:12px 0;font-size:16px}
+pre{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  font-size:13px;
+}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.116</h2>
+<h3>Text Projection 真实权重审计</h3>
+
+<p>选择 Hugging Face bucket 中的：</p>
+<p><b>text_encoder/model.safetensors</b></p>
+
+<input id="file" type="file" accept=".safetensors">
+
+<div class="box">
+<button id="start">开始审计</button>
+<pre id="log">等待选择模型文件……</pre>
+</div>
+
+<script>
+const log=document.getElementById("log");
+
+function write(s){
+  log.textContent+="\n"+s;
+}
+
+function fmt(n){
+  return Number(n).toLocaleString("en-US");
+}
+
+document.getElementById("start").onclick=async()=>{
+  log.textContent="========== DREAMLITE V6.116 ==========";
+
+  const file=document.getElementById("file").files[0];
+
+  if(!file){
+    write("错误：请先选择 model.safetensors");
+    return;
+  }
+
+  try{
+    write("文件："+file.name);
+    write("文件大小："+fmt(file.size)+" bytes");
+
+    const first=await file.slice(0,8).arrayBuffer();
+    const view=new DataView(first);
+    const length=Number(view.getBigUint64(0,true));
+
+    write("Header长度："+fmt(length));
+
+    if(
+      !Number.isSafeInteger(length)||
+      length<=0||
+      length>100*1024*1024||
+      length>file.size-8
+    ){
+      throw new Error("Header长度异常");
+    }
+
+    const buffer=await file.slice(8,8+length).arrayBuffer();
+    const header=JSON.parse(new TextDecoder().decode(buffer));
+
+    const tensors=Object.entries(header).filter(([name,t])=>
+      t&&typeof t==="object"&&
+      Array.isArray(t.shape)&&
+      Array.isArray(t.data_offsets)
+    );
+
+    write("Header解析成功");
+    write("Tensor总数："+tensors.length);
+
+    write("");
+    write("========== 配置目标 ==========");
+    write("输入维度：2048");
+    write("输出维度：2304");
+    write("encoder_hid_dim_type：text_proj_rms");
+
+    const patterns=[
+      /text.?proj/i,
+      /encoder.?hid/i,
+      /text.?projection/i,
+      /condition.*proj/i,
+      /proj.*condition/i,
+      /rms.*norm/i,
+      /norm.*rms/i
+    ];
+
+    const matched=tensors.filter(([name])=>
+      patterns.some(p=>p.test(name))
+    );
+
+    write("");
+    write("========== 相关权重 ==========");
+    write("匹配数量："+matched.length);
+
+    if(matched.length===0){
+      write("没有找到相关名称。");
+    }
+
+    for(const [name,t] of matched){
+      write("");
+      write("名称："+name);
+      write("Shape："+JSON.stringify(t.shape));
+      write("Dtype："+t.dtype);
+      write("Offsets："+JSON.stringify(t.data_offsets));
+
+      if(t.shape.length===2){
+        const [a,b]=t.shape;
+
+        if(a===2304&&b===2048){
+          write("识别：可能是 2048 → 2304 线性投影");
+        }else if(a===2048&&b===2304){
+          write("识别：可能是转置布局的投影权重");
+        }
+      }
+
+      if(t.shape.length===1&&t.shape[0]===2304){
+        write("识别：2304维向量，可能属于投影偏置或归一化参数");
+      }
+    }
+
+    write("");
+    write("========== 所有包含 proj 的权重 ==========");
+
+    const projections=tensors.filter(([name])=>
+      /proj/i.test(name)
+    );
+
+    write("Projection相关Tensor数量："+projections.length);
+
+    for(const [name,t] of projections){
+      write(
+        name+
+        " | "+t.dtype+
+        " | "+JSON.stringify(t.shape)
+      );
+    }
+
+    write("");
+    write("========== 审计结束 ==========");
+    write("本次只读取Header，没有读取模型权重数据。");
+
+  }catch(e){
+    write("审计失败："+e.message);
+  }
+};
+</script>
+
+</body>
+</html>
