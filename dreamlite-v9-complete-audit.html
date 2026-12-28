@@ -1,0 +1,674 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>DreamLite V9 Complete Audit</title>
+<style>
+:root{color-scheme:dark;--bg:#100f18;--panel:#1b1926;--pink:#ff83bd;--violet:#a78bfa;--green:#65e6a6;--red:#ff6b7a;--text:#eeeaf5;--muted:#aaa3b8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:18px}
+h1{font-size:23px;color:var(--pink);margin:5px 0}
+h2{font-size:16px;margin:0 0 12px}
+p{color:var(--muted);font-size:13px;line-height:1.6}
+.card{background:var(--panel);border:1px solid #383247;border-radius:14px;padding:15px;margin:13px 0}
+button,.filebtn{display:inline-block;background:var(--violet);color:#171321;border:0;border-radius:10px;padding:12px 15px;font-weight:700;font-size:14px;margin:5px 4px 5px 0}
+button:disabled{opacity:.4}
+input[type=file]{max-width:100%;font-size:13px}
+.progress{height:8px;background:#393345;border-radius:8px;overflow:hidden;margin:10px 0}
+.bar{height:100%;width:0;background:var(--pink);transition:width .15s}
+#log{white-space:pre-wrap;overflow-wrap:anywhere;background:#0a0910;border-radius:10px;padding:12px;font:12px/1.6 ui-monospace,monospace;min-height:150px;max-height:55vh;overflow:auto}
+.pass{color:var(--green)}.fail{color:var(--red)}.warn{color:#ffd17c}
+.stat{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.stat div{background:#242130;border-radius:9px;padding:10px;font-size:12px}
+.stat b{display:block;font-size:17px;color:var(--pink);margin-top:4px}
+.small{font-size:11px;color:var(--muted)}
+textarea{width:100%;height:130px;background:#0a0910;color:#eee;border:1px solid #514963;border-radius:8px;padding:10px}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V9</h1>
+<p>完整模型结构审计 · Safetensors Tensor Map · WebGPU真实权重分块测试 · 架构兼容性检查</p>
+
+<div class="card">
+<h2>① 选择现有模型 ZIP</h2>
+<input id="zip" type="file" accept=".zip,application/zip">
+<p>选择之前已经导入的 Upload file.zip。无需重新下载模型。</p>
+<button id="start">开始完整检测</button>
+<button id="stop">停止检测</button>
+<div class="progress"><div class="bar" id="bar"></div></div>
+<div class="small" id="status">等待选择模型</div>
+</div>
+
+<div class="card">
+<h2>② 检测摘要</h2>
+<div class="stat">
+<div>ZIP 文件<b id="sZip">等待</b></div>
+<div>Tensor 总数<b id="sTensor">0</b></div>
+<div>结构错误<b id="sError">0</b></div>
+<div>GPU 分块测试<b id="sGpu">等待</b></div>
+<div>BF16 权重<b id="sBF">0</b></div>
+<div>模型组件<b id="sComp">0 / 3</b></div>
+</div>
+</div>
+
+<div class="card">
+<h2>③ 完整检测日志</h2>
+<div id="log">DREAMLITE V9 READY</div>
+</div>
+
+<div class="card">
+<h2>④ Tensor Map / 架构报告</h2>
+<button id="copy">复制完整报告</button>
+<button id="download">下载 JSON 报告</button>
+<textarea id="report" placeholder="检测完成后在这里生成报告"></textarea>
+</div>
+
+<div class="card">
+<h2>⑤ 检测范围说明</h2>
+<p>本版本检查 ZIP 目录、模型配置、Safetensors Header、所有 Tensor 的 shape / dtype / offset / byte size、权重映射、架构维度和真实权重分块 GPU 上传。</p>
+<p>它不会把数 GB 权重一次性放进 iPhone 内存，也不会把小型 GPU 测试冒充成完整模型推理。完整图片生成还必须实现并验证 Text Encoder、UNet、Scheduler 和 VAE 的完整前向链路。</p>
+</div>
+
+<script>
+(()=>{
+"use strict";
+
+const $=id=>document.getElementById(id);
+const logEl=$("log");
+let stopped=false;
+let reportData=null;
+let errors=0;
+let totalTensors=0;
+let bf16Count=0;
+let gpuOK=false;
+
+function log(s,cls=""){
+ const line=document.createElement("div");
+ if(cls)line.className=cls;
+ line.textContent=s;
+ logEl.appendChild(line);
+ logEl.scrollTop=logEl.scrollHeight;
+}
+function setStatus(s){$("status").textContent=s}
+function progress(n){$("bar").style.width=Math.max(0,Math.min(100,n))+"%"}
+function pass(s){log("PASS | "+s,"pass")}
+function fail(s){errors++;log("FAIL | "+s,"fail");$("sError").textContent=errors}
+function warn(s){log("WARN | "+s,"warn")}
+function checkStop(){if(stopped)throw new Error("用户停止检测")}
+function bytesText(n){return (n/1024/1024/1024).toFixed(3)+" GiB"}
+function utf8(b){return new TextDecoder().decode(b)}
+function dtypeBytes(d){
+ return ({BOOL:1,I8:1,U8:1,F8_E4M3:1,F8_E5M2:1,I16:2,U16:2,F16:2,BF16:2,I32:4,U32:4,F32:4,I64:8,U64:8,F64:8})[d]||null;
+}
+function product(a){
+ let n=1;
+ for(const x of a){
+  if(!Number.isSafeInteger(x)||x<0)return null;
+  n*=x;
+  if(!Number.isSafeInteger(n))return null;
+ }
+ return n;
+}
+
+async function readBlob(blob){
+ return new Uint8Array(await blob.arrayBuffer());
+}
+
+/* Safari稳定分块输入解压流 */
+function makeChunkStream(blob,chunkSize=1024*1024){
+ let offset=0;
+ return new ReadableStream({
+  async pull(controller){
+   if(offset>=blob.size){controller.close();return}
+   const end=Math.min(offset+chunkSize,blob.size);
+   const part=await blob.slice(offset,end).arrayBuffer();
+   offset=end;
+   controller.enqueue(new Uint8Array(part));
+  }
+ });
+}
+
+async function inflatePrefix(blob,needed){
+ const ds=new DecompressionStream("deflate-raw");
+ const writer=ds.writable.getWriter();
+ const reader=ds.readable.getReader();
+ let written=0;
+ let output=new Uint8Array(needed);
+ let writeTask=(async()=>{
+  const streamReader=makeChunkStream(blob).getReader();
+  try{
+   while(true){
+    const {value,done}=await streamReader.read();
+    if(done)break;
+    await writer.write(value);
+   }
+   await writer.close();
+  }catch(e){
+   try{await writer.abort(e)}catch(_){}
+   throw e;
+  }
+ })();
+ try{
+  while(written<needed){
+   const {value,done}=await reader.read();
+   if(done)break;
+   const take=Math.min(value.length,needed-written);
+   output.set(value.subarray(0,take),written);
+   written+=take;
+  }
+  if(written<needed)throw new Error("解压数据不足："+written+"/"+needed);
+  try{await reader.cancel()}catch(_){}
+  writeTask.catch(()=>{});
+  return output;
+ }catch(e){
+  try{await reader.cancel()}catch(_){}
+  throw e;
+ }
+}
+
+async function inflateAll(blob,expectedMax=50*1024*1024){
+ const ds=new DecompressionStream("deflate-raw");
+ const writer=ds.writable.getWriter();
+ const reader=ds.readable.getReader();
+ let chunks=[],size=0;
+ const task=(async()=>{
+  const r=makeChunkStream(blob).getReader();
+  try{
+   while(true){
+    const {value,done}=await r.read();
+    if(done)break;
+    await writer.write(value);
+   }
+   await writer.close();
+  }catch(e){try{await writer.abort(e)}catch(_){};throw e}
+ })();
+ while(true){
+  const {value,done}=await reader.read();
+  if(done)break;
+  size+=value.length;
+  if(size>expectedMax){
+   await reader.cancel();
+   throw new Error("配置文件解压后超过安全限制");
+  }
+  chunks.push(value);
+ }
+ await task;
+ const out=new Uint8Array(size);
+ let p=0;
+ for(const c of chunks){out.set(c,p);p+=c.length}
+ return out;
+}
+
+async function extract(entry,zip,limit=50*1024*1024){
+ const b=zip.slice(entry.dataOffset,entry.dataOffset+entry.compressedSize);
+ if(entry.method===0){
+  if(b.size>limit)throw new Error("文件超过读取限制："+entry.name);
+  return readBlob(b);
+ }
+ if(entry.method===8)return inflateAll(b,limit);
+ throw new Error("不支持的ZIP压缩方法："+entry.method);
+}
+
+async function findZipEntries(file){
+ const tailSize=Math.min(file.size,65557);
+ const tail=await readBlob(file.slice(file.size-tailSize));
+ const dv=new DataView(tail.buffer,tail.byteOffset,tail.byteLength);
+ let eocd=-1;
+ for(let i=tail.length-22;i>=0;i--){
+  if(dv.getUint32(i,true)===0x06054b50){eocd=i;break}
+ }
+ if(eocd<0)throw new Error("找不到 ZIP EOCD");
+ const disk=dv.getUint16(eocd+4,true);
+ const cdDisk=dv.getUint16(eocd+6,true);
+ const entries=dv.getUint16(eocd+10,true);
+ const cdSize=dv.getUint32(eocd+12,true);
+ const cdOffset=dv.getUint32(eocd+16,true);
+ if(disk!==0||cdDisk!==0)throw new Error("不支持分卷ZIP");
+ if(entries===0xffff||cdSize===0xffffffff||cdOffset===0xffffffff)
+  throw new Error("检测到ZIP64目录，本版本需要ZIP64专用目录解析");
+ if(cdOffset+cdSize>file.size)throw new Error("中央目录越界");
+ const cd=await readBlob(file.slice(cdOffset,cdOffset+cdSize));
+ const v=new DataView(cd.buffer,cd.byteOffset,cd.byteLength);
+ let p=0;
+ const out=[];
+ for(let i=0;i<entries;i++){
+  checkStop();
+  if(v.getUint32(p,true)!==0x02014b50)throw new Error("中央目录签名错误："+i);
+  const flags=v.getUint16(p+8,true);
+  const method=v.getUint16(p+10,true);
+  const compressedSize=v.getUint32(p+20,true);
+  const uncompressedSize=v.getUint32(p+24,true);
+  const nameLen=v.getUint16(p+28,true);
+  const extraLen=v.getUint16(p+30,true);
+  const commentLen=v.getUint16(p+32,true);
+  const localOffset=v.getUint32(p+42,true);
+  const name=utf8(cd.slice(p+46,p+46+nameLen));
+  const extraStart=p+46+nameLen;
+  let q=extraStart;
+  while(q<extraStart+extraLen){
+   const id=v.getUint16(q,true),len=v.getUint16(q+2,true);
+   if(id===1)throw new Error("检测到ZIP64扩展字段："+name);
+   q+=4+len;
+  }
+  if(localOffset+30>file.size)throw new Error("Local Header越界："+name);
+  const lh=await readBlob(file.slice(localOffset,localOffset+30));
+  const lv=new DataView(lh.buffer);
+  if(lv.getUint32(0,true)!==0x04034b50)throw new Error("Local Header错误："+name);
+  const localName=lv.getUint16(26,true);
+  const localExtra=lv.getUint16(28,true);
+  const dataOffset=localOffset+30+localName+localExtra;
+  if(dataOffset+compressedSize>file.size)throw new Error("文件数据越界："+name);
+  out.push({name,flags,method,compressedSize,uncompressedSize,localOffset,dataOffset});
+  p+=46+nameLen+extraLen+commentLen;
+ }
+ return out;
+}
+
+function normalizePath(name){
+ return name.replace(/\\/g,"/").replace(/^Upload file\//,"").replace(/^\.\/+/,"");
+}
+function findEntry(entries,ends){
+ for(const suffix of ends){
+  const e=entries.find(x=>{
+   const n=normalizePath(x.name);
+   return n===suffix||n.endsWith("/"+suffix);
+  });
+  if(e)return e;
+ }
+ return null;
+}
+
+async function readSafeHeader(entry,zip){
+ const prefix=await inflatePrefix(
+  zip.slice(entry.dataOffset,entry.dataOffset+entry.compressedSize),8
+ );
+ const dv=new DataView(prefix.buffer,prefix.byteOffset,prefix.byteLength);
+ const headerLen=Number(dv.getBigUint64(0,true));
+ if(!Number.isSafeInteger(headerLen)||headerLen<=0||headerLen>20*1024*1024)
+  throw new Error("Safetensors Header长度异常："+headerLen);
+ const raw=await inflatePrefix(
+  zip.slice(entry.dataOffset,entry.dataOffset+entry.compressedSize),
+  8+headerLen
+ );
+ const header=JSON.parse(utf8(raw.subarray(8,8+headerLen)));
+ return {header,headerLen,dataBytes:entry.uncompressedSize-8-headerLen};
+}
+
+function scanTensorHeader(component,info){
+ const header=info.header;
+ const keys=Object.keys(header).filter(k=>k!=="__metadata__");
+ const tensors=[];
+ let localErrors=0;
+ for(const key of keys){
+  const t=header[key];
+  if(!t||!Array.isArray(t.shape)||!Array.isArray(t.data_offsets)){
+   localErrors++;continue;
+  }
+  const count=product(t.shape);
+  const b=dtypeBytes(t.dtype);
+  const expected=count===null||b===null?null:count*b;
+  const start=t.data_offsets[0],end=t.data_offsets[1];
+  const span=end-start;
+  const valid=Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&
+    start>=0&&end>=start&&end<=info.dataBytes&&
+    (expected===null||expected===span);
+  if(!valid)localErrors++;
+  if(t.dtype==="BF16")bf16Count++;
+  tensors.push({
+   component,key,dtype:t.dtype,shape:t.shape,
+   elements:count,offsetStart:start,offsetEnd:end,
+   bytes:span,expectedBytes:expected,valid
+  });
+ }
+ tensors.sort((a,b)=>a.offsetStart-b.offsetStart);
+ let previous=0;
+ for(const t of tensors){
+  if(t.offsetStart<previous){t.valid=false;localErrors++}
+  previous=Math.max(previous,t.offsetEnd);
+ }
+ totalTensors+=tensors.length;
+ errors+=localErrors;
+ $("sTensor").textContent=totalTensors;
+ $("sBF").textContent=bf16Count;
+ $("sError").textContent=errors;
+ log(component+" Tensor数量："+tensors.length);
+ log(component+" Header长度："+info.headerLen);
+ log(component+" 数据区："+bytesText(info.dataBytes));
+ log(component+" dtype统计："+JSON.stringify(
+  tensors.reduce((a,t)=>(a[t.dtype]=(a[t.dtype]||0)+1,a),{})
+ ));
+ log(component+" offset/shape错误："+localErrors,localErrors?"fail":"pass");
+ return {tensors,localErrors,header:info.header,dataBytes:info.dataBytes};
+}
+
+function recursiveFind(obj,wanted,path="",out=[]){
+ if(!obj||typeof obj!=="object")return out;
+ for(const [k,v] of Object.entries(obj)){
+  const p=path?path+"."+k:k;
+  if(wanted.has(k))out.push({path:p,value:v});
+  if(v&&typeof v==="object")recursiveFind(v,wanted,p,out);
+ }
+ return out;
+}
+
+function summarizeAttention(tensors){
+ const groups={self:{q:0,k:0,v:0,out:0},cross:{q:0,k:0,v:0,out:0},other:0};
+ const details=[];
+ for(const t of tensors){
+  if(!/attn[12]/i.test(t.key))continue;
+  const m=t.key.match(/attn([12])/i);
+  const group=m&&m[1]==="1"?"self":"cross";
+  const low=t.key.toLowerCase();
+  let kind=null;
+  if(/to_q|q_proj|query/.test(low))kind="q";
+  else if(/to_k|k_proj|key/.test(low))kind="k";
+  else if(/to_v|v_proj|value/.test(low))kind="v";
+  else if(/to_out|out_proj/.test(low))kind="out";
+  if(kind){groups[group][kind]++;details.push({key:t.key,shape:t.shape,group,kind})}
+  else groups.other++;
+ }
+ return {groups,details};
+}
+
+function findTensor(tensors,fragment){
+ return tensors.find(t=>t.key===fragment);
+}
+
+async function gpuTest(file,entry,tensor){
+ if(!navigator.gpu)throw new Error("navigator.gpu不存在");
+ const adapter=await navigator.gpu.requestAdapter();
+ if(!adapter)throw new Error("无法取得GPU Adapter");
+ const device=await adapter.requestDevice();
+ const limits=device.limits;
+ log("GPU maxBufferSize："+limits.maxBufferSize);
+ log("GPU maxStorageBufferBindingSize："+limits.maxStorageBufferBindingSize);
+ const max=1024*1024;
+ const n=Math.min(max,tensor.bytes);
+ const start=entry.dataOffset+8+currentHeaders[tensor.component].headerLen+tensor.offsetStart;
+ const sample=await readBlob(file.slice(start,start+n));
+ if(sample.length!==n)throw new Error("GPU权重样本读取长度不匹配");
+ const aligned=Math.max(4,Math.ceil(n/4)*4);
+ const padded=new Uint8Array(aligned);
+ padded.set(sample);
+ const buffer=device.createBuffer({
+  size:aligned,
+  usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC
+ });
+ device.queue.writeBuffer(buffer,0,padded);
+ await device.queue.onSubmittedWorkDone();
+ const back=device.createBuffer({
+  size:aligned,
+  usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST
+ });
+ const encoder=device.createCommandEncoder();
+ encoder.copyBufferToBuffer(buffer,0,back,0,aligned);
+ device.queue.submit([encoder.finish()]);
+ await back.mapAsync(GPUMapMode.READ);
+ const result=new Uint8Array(back.getMappedRange().slice(0,n));
+ back.unmap();
+ let same=true;
+ for(let i=0;i<n;i++){if(result[i]!==sample[i]){same=false;break}}
+ buffer.destroy();back.destroy();device.destroy();
+ if(!same)throw new Error("GPU权重上传回读校验不一致");
+ return {bytes:n,verified:true};
+}
+
+let currentHeaders={};
+
+async function run(){
+ stopped=false;errors=0;totalTensors=0;bf16Count=0;gpuOK=false;
+ currentHeaders={};reportData=null;
+ logEl.textContent="";
+ $("sError").textContent="0";$("sTensor").textContent="0";
+ $("sBF").textContent="0";$("sGpu").textContent="等待";
+ const file=$("zip").files[0];
+ if(!file){alert("请先选择 Upload file.zip");return}
+ try{
+  setStatus("读取 ZIP 目录");
+  log("========== DREAMLITE V9 COMPLETE AUDIT ==========");
+  log("ZIP："+file.name);
+  log("ZIP大小："+file.size+" bytes ("+bytesText(file.size)+")");
+  const entries=await findZipEntries(file);
+  pass("ZIP中央目录解析："+entries.length+" entries");
+  const real=entries.filter(e=>!normalizePath(e.name).startsWith("__MACOSX/")&&!e.name.endsWith("/"));
+  log("实际文件条目："+real.length);
+  log("AppleDouble附加文件："+(entries.length-real.length));
+
+  const components=[
+   {id:"text_encoder",label:"TEXT_ENCODER",path:"text_encoder/model.safetensors"},
+   {id:"unet",label:"UNET",path:"unet/diffusion_pytorch_model.safetensors"},
+   {id:"vae",label:"VAE",path:"vae/diffusion_pytorch_model.safetensors"}
+  ];
+  const results={};
+  for(let i=0;i<components.length;i++){
+   checkStop();
+   const c=components[i];
+   setStatus("读取 "+c.label+" Safetensors Header");
+   progress(5+i*18);
+   const entry=findEntry(entries,[c.path]);
+   if(!entry){fail("缺少权重："+c.path);continue}
+   log("权重："+c.path);
+   log("压缩方法："+entry.method+" 压缩大小："+entry.compressedSize+" 解压大小："+entry.uncompressedSize);
+   const info=await readSafeHeader(entry,file);
+   const scanned=scanTensorHeader(c.id,info);
+   results[c.id]={entry,info,scan:scanned};
+   currentHeaders[c.id]=info;
+   pass(c.label+" Header读取成功");
+  }
+
+  $("sComp").textContent=Object.keys(results).length+" / 3";
+  checkStop();
+
+  log("========== CONFIGURATION SCAN ==========");
+  const configPaths=[
+   "model_index.json",
+   "text_encoder/config.json",
+   "unet/config.json",
+   "vae/config.json",
+   "scheduler/scheduler_config.json",
+   "tokenizer/tokenizer_config.json",
+   "tokenizer/config.json",
+   "processor/preprocessor_config.json"
+  ];
+  const configs={};
+  for(const path of configPaths){
+   checkStop();
+   const e=findEntry(entries,[path]);
+   if(!e){warn("未找到配置："+path);continue}
+   try{
+    const raw=await extract(e,file,5*1024*1024);
+    const obj=JSON.parse(utf8(raw));
+    configs[path]=obj;
+    pass("配置读取："+path);
+   }catch(err){fail("配置读取失败："+path+" "+err.message)}
+  }
+
+  const wanted=new Set([
+   "hidden_size","num_hidden_layers","num_attention_heads",
+   "intermediate_size","vocab_size","model_type","architectures",
+   "cross_attention_dim","encoder_hid_dim","encoder_hid_dim_type",
+   "in_channels","out_channels","latent_channels",
+   "scaling_factor","shift_factor","block_out_channels",
+   "sample_size","layers_per_block","attention_head_dim"
+  ]);
+  const textCfg=configs["text_encoder/config.json"]||{};
+  const unetCfg=configs["unet/config.json"]||{};
+  const vaeCfg=configs["vae/config.json"]||{};
+  const modelIndex=configs["model_index.json"]||{};
+  const textFields=recursiveFind(textCfg,wanted);
+  const unetFields=recursiveFind(unetCfg,wanted);
+  const vaeFields=recursiveFind(vaeCfg,wanted);
+
+  log("========== CONFIG VALUES ==========");
+  log("Pipeline："+(modelIndex._class_name||"未声明"));
+  log("Diffusers："+(modelIndex._diffusers_version||"未声明"));
+  log("Text Encoder字段："+JSON.stringify(textFields));
+  log("UNet字段："+JSON.stringify(unetFields));
+  log("VAE字段："+JSON.stringify(vaeFields));
+
+  const allTensors=Object.values(results).flatMap(r=>r.scan.tensors);
+  const attention=results.unet? summarizeAttention(results.unet.scan.tensors):null;
+
+  log("========== UNET PROJECTION ==========");
+  const projectionNames=[
+   "encoder_hid_proj.0.weight",
+   "encoder_hid_proj.0.bias",
+   "encoder_hid_proj.1.weight"
+  ];
+  const projection={};
+  if(results.unet){
+   for(const name of projectionNames){
+    const t=findTensor(results.unet.scan.tensors,name);
+    projection[name]=t||null;
+    if(t)pass(name+" "+JSON.stringify(t.shape)+" "+t.dtype);
+    else warn("Projection未找到："+name);
+   }
+  }
+
+  const textDimCandidates=textFields.filter(x=>x.path.endsWith("hidden_size"));
+  const textDims=textDimCandidates.map(x=>x.value).filter(Number.isFinite);
+  const encoderDim=unetCfg.encoder_hid_dim;
+  const crossDim=unetCfg.cross_attention_dim;
+  const projectionWeight=projection["encoder_hid_proj.0.weight"];
+  let dimCompatible=null;
+  if(projectionWeight&&Array.isArray(projectionWeight.shape)&&encoderDim){
+   dimCompatible=projectionWeight.shape[1]===encoderDim&&projectionWeight.shape[0]===crossDim;
+  }
+  log("========== ARCHITECTURE COMPATIBILITY ==========");
+  log("Text hidden_size候选："+JSON.stringify(textDims));
+  log("UNet encoder_hid_dim："+encoderDim);
+  log("UNet cross_attention_dim："+crossDim);
+  log("Projection shape compatibility："+dimCompatible);
+  if(dimCompatible===true)pass("UNet text projection shape与config相容");
+  else if(dimCompatible===false)fail("UNet projection shape与config不匹配");
+  else warn("无法从配置和Projection权重确认完整维度连接");
+
+  log("UNet Attention统计："+JSON.stringify(attention?.groups||{}));
+  log("VAE latent_channels："+(vaeCfg.latent_channels??"未声明"));
+  log("VAE in/out："+(vaeCfg.in_channels??"?")+"/"+(vaeCfg.out_channels??"?"));
+
+  const architecture={
+   pipeline:modelIndex._class_name||null,
+   diffusersVersion:modelIndex._diffusers_version||null,
+   textEncoderFields:textFields,
+   unetFields,
+   vaeFields,
+   projection,
+   attention:attention?.groups||null,
+   textHiddenSizeCandidates:textDims,
+   encoderHiddenDim:encoderDim??null,
+   crossAttentionDim:crossDim??null,
+   projectionCompatible:dimCompatible,
+   vaeLatentChannels:vaeCfg.latent_channels??null
+  };
+
+  log("========== REAL GPU WEIGHT TRANSFER ==========");
+  setStatus("进行真实权重分块 GPU 上传和回读");
+  progress(75);
+  try{
+   const target=results.unet?.scan.tensors.find(t=>
+    t.valid&&t.dtype==="BF16"&&t.bytes>=64
+   );
+   if(!target)throw new Error("没有找到可用的UNet BF16 Tensor");
+   const gpu=await gpuTest(file,results.unet.entry,target);
+   gpuOK=true;
+   $("sGpu").textContent="PASS";
+   pass("真实UNet权重分块GPU上传与回读："+gpu.bytes+" bytes");
+   architecture.gpuWeightTransfer=gpu;
+  }catch(e){
+   $("sGpu").textContent="FAIL";
+   fail("真实权重GPU上传失败："+e.message);
+   architecture.gpuWeightTransfer={verified:false,error:e.message};
+  }
+
+  checkStop();
+  log("========== MODEL LOADER MAP ==========");
+  const loaderMap={};
+  for(const [id,r] of Object.entries(results)){
+   loaderMap[id]={
+    file:normalizePath(r.entry.name),
+    zipMethod:r.entry.method,
+    compressedSize:r.entry.compressedSize,
+    uncompressedSize:r.entry.uncompressedSize,
+    headerLength:r.info.headerLen,
+    dataBytes:r.scan.dataBytes,
+    tensorCount:r.scan.tensors.length,
+    tensors:r.scan.tensors
+   };
+   log(id+"："+r.scan.tensors.length+" tensors，"+bytesText(r.scan.dataBytes));
+  }
+
+  const summary={
+   version:"DreamLite V9 Complete Audit",
+   createdAt:new Date().toISOString(),
+   zip:{name:file.name,size:file.size,entries:entries.length,realFiles:real.length},
+   counts:{components:Object.keys(results).length,tensors:totalTensors,bf16:bf16Count,errors},
+   configuration:configs,
+   architecture,
+   loaderMap,
+   checks:{
+    zip:true,
+    textHeader:!!results.text_encoder,
+    unetHeader:!!results.unet,
+    vaeHeader:!!results.vae,
+    tensorStructureErrors:errors,
+    gpuWeightTransfer:gpuOK,
+    fullTextEncoderForward:false,
+    fullUNetForward:false,
+    fullVAEDecode:false,
+    imageGeneration:false
+   },
+   limitations:[
+    "GPU权重测试只上传并回读真实Tensor的一段数据，不代表完整模型已驻留GPU。",
+    "BF16权重需要适配WebGPU的数值转换或FP16计算路径。",
+    "完整Qwen3-VL Text Encoder前向尚未实现。",
+    "完整DreamLite UNet前向尚未实现。",
+    "完整VAE解码尚未实现。",
+    "当前结果不能作为图片生成成功的证明。"
+   ]
+  };
+  reportData=summary;
+  $("report").value=JSON.stringify(summary,null,2);
+  $("sError").textContent=errors;
+  $("sTensor").textContent=totalTensors;
+  $("sBF").textContent=bf16Count;
+  progress(100);
+  setStatus("V9检测完成");
+  log("========== FINAL REPORT ==========");
+  log("Tensor总数："+totalTensors);
+  log("BF16 Tensor："+bf16Count);
+  log("结构错误："+errors);
+  log("GPU真实权重上传："+(gpuOK?"PASS":"FAIL"));
+  log("完整Text Encoder前向：NOT IMPLEMENTED","warn");
+  log("完整UNet前向：NOT IMPLEMENTED","warn");
+  log("完整VAE解码：NOT IMPLEMENTED","warn");
+  log("图片生成：NOT TESTED","warn");
+  log("========== V9 AUDIT COMPLETE ==========");
+ }catch(e){
+  setStatus("检测中止："+e.message);
+  log("FATAL："+e.message,"fail");
+ }
+}
+
+$("start").addEventListener("click",run);
+$("stop").addEventListener("click",()=>{stopped=true;setStatus("正在停止……")});
+$("copy").addEventListener("click",async()=>{
+ if(!$("report").value){alert("请先完成检测");return}
+ try{await navigator.clipboard.writeText($("report").value);alert("报告已复制")}
+ catch(e){$("report").select();alert("请长按文本复制")}
+});
+$("download").addEventListener("click",()=>{
+ if(!$("report").value){alert("请先完成检测");return}
+ const blob=new Blob([$ ("report").value],{type:"application/json"});
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(blob);
+ a.download="dreamlite-v9-audit-report.json";
+ a.click();
+ setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+});
+})();
+</script>
+</body>
+</html>
