@@ -1,0 +1,1434 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.122 Tokenizer & Embedding Audit</title>
+
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#100f18;
+  --panel:#1b1926;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#55e6a5;
+  --red:#ff7777;
+  --text:#f3efff;
+  --muted:#aaa3bc;
+}
+
+* {
+  box-sizing:border-box;
+}
+
+body {
+  margin:0;
+  padding:18px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+
+.container {
+  max-width:850px;
+  margin:auto;
+}
+
+h1 {
+  color:var(--pink);
+  font-size:23px;
+  margin:8px 0;
+}
+
+.subtitle {
+  color:var(--muted);
+  font-size:13px;
+  line-height:1.6;
+  margin-bottom:20px;
+}
+
+.card {
+  background:var(--panel);
+  border:1px solid #383246;
+  border-radius:14px;
+  padding:15px;
+  margin:13px 0;
+}
+
+h2 {
+  color:var(--violet);
+  font-size:17px;
+  margin:0 0 12px;
+}
+
+label {
+  display:block;
+  font-size:13px;
+  color:var(--muted);
+  margin:12px 0 7px;
+}
+
+input,textarea,button {
+  width:100%;
+  border-radius:9px;
+  border:1px solid #51485f;
+  background:#100f18;
+  color:var(--text);
+  padding:12px;
+  font-size:14px;
+}
+
+input[type=file] {
+  font-size:12px;
+}
+
+button {
+  background:linear-gradient(120deg,#a78bfa,#ff83bd);
+  color:#17111f;
+  font-weight:700;
+  border:0;
+  margin-top:12px;
+  cursor:pointer;
+}
+
+button:disabled {
+  opacity:.45;
+}
+
+pre {
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  background:#100f18;
+  border-radius:9px;
+  padding:12px;
+  color:#d9d2eb;
+  font-size:12px;
+  line-height:1.6;
+  max-height:450px;
+  overflow:auto;
+}
+
+.status {
+  padding:10px;
+  border-radius:8px;
+  background:#100f18;
+  color:var(--muted);
+  font-size:13px;
+  line-height:1.6;
+  overflow-wrap:anywhere;
+}
+
+.pass {
+  color:var(--green);
+}
+
+.fail {
+  color:var(--red);
+}
+
+.warn {
+  color:#ffd479;
+}
+
+.small {
+  color:var(--muted);
+  font-size:12px;
+  line-height:1.6;
+}
+
+.progress {
+  height:8px;
+  border-radius:10px;
+  background:#383246;
+  overflow:hidden;
+  margin-top:10px;
+}
+
+.bar {
+  width:0%;
+  height:100%;
+  background:linear-gradient(90deg,#a78bfa,#ff83bd);
+  transition:width .2s;
+}
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+<h1>DREAMLITE V6.122</h1>
+
+<div class="subtitle">
+真实 Tokenizer 结构审计 · Safetensors Embedding 权重读取<br>
+本地文件分析 · 不使用 API · 不上传模型文件
+</div>
+
+
+<!-- TOKENIZER -->
+
+<div class="card">
+
+<h2>① Tokenizer 文件</h2>
+
+<label>选择 tokenizer.json</label>
+<input id="tokenizerFile" type="file" accept=".json,application/json">
+
+<label>选择 tokenizer_config.json</label>
+<input id="configFile" type="file" accept=".json,application/json">
+
+<label>选择 special_tokens_map.json（如果有）</label>
+<input id="specialFile" type="file" accept=".json,application/json">
+
+<button id="inspectTokenizer">
+检查 Tokenizer 文件
+</button>
+
+<div id="tokenizerStatus" class="status">
+等待选择 Tokenizer 文件。
+</div>
+
+<pre id="tokenizerReport">尚未检查。</pre>
+
+</div>
+
+
+<!-- MODEL -->
+
+<div class="card">
+
+<h2>② Text Encoder 权重</h2>
+
+<div class="small">
+选择真实文件：text_encoder/model.safetensors<br>
+文件约 4.25 GB。程序只读取 Safetensors Header 和指定 Token 对应的 Embedding 数据行，不会把整个模型载入内存。
+</div>
+
+<label>选择 model.safetensors</label>
+<input id="modelFile" type="file" accept=".safetensors">
+
+<button id="inspectModel">
+检查 Safetensors Header
+</button>
+
+<div id="modelStatus" class="status">
+等待选择模型文件。
+</div>
+
+<pre id="modelReport">尚未检查。</pre>
+
+</div>
+
+
+<!-- EMBEDDING -->
+
+<div class="card">
+
+<h2>③ 真实 Embedding Lookup</h2>
+
+<label>输入 Token ID</label>
+
+<textarea id="tokenIds" rows="3">151644,151643</textarea>
+
+<div class="small">
+请输入一个或多个 Token ID，使用英文逗号或空格分隔。<br>
+这里是手动输入 ID，不代表已经完成 Prompt 分词。
+</div>
+
+<button id="runEmbedding" disabled>
+读取真实 Embedding 权重
+</button>
+
+<div class="progress">
+<div id="progressBar" class="bar"></div>
+</div>
+
+<div id="embeddingStatus" class="status">
+等待模型 Header 检查成功。
+</div>
+
+<pre id="embeddingReport">尚未执行。</pre>
+
+</div>
+
+
+<!-- FINAL -->
+
+<div class="card">
+
+<h2>④ 最终审计结果</h2>
+
+<pre id="finalReport">
+V6.122 尚未完成。
+</pre>
+
+</div>
+
+</div>
+
+
+<script>
+"use strict";
+
+const $ = id => document.getElementById(id);
+
+let tokenizerData = null;
+let tokenizerConfig = null;
+let specialData = null;
+
+let modelFile = null;
+let safetensorsHeader = null;
+let embeddingInfo = null;
+let dataStart = 0;
+
+
+function logStatus(id,message,type="") {
+  const el = $(id);
+  el.className = "status " + type;
+  el.textContent = message;
+}
+
+
+function safeJSON(text,name) {
+  try {
+    return JSON.parse(text);
+  } catch(e) {
+    throw new Error(
+      name + " JSON 解析失败：" + e.message
+    );
+  }
+}
+
+
+function bytesToText(buffer) {
+  return new TextDecoder("utf-8").decode(buffer);
+}
+
+
+async function readJSONFile(file) {
+  if (!file) return null;
+
+  const text = await file.text();
+
+  return safeJSON(text,file.name);
+}
+
+
+/* =================================
+   1. TOKENIZER AUDIT
+================================= */
+
+$("inspectTokenizer").onclick = async () => {
+
+  const button = $("inspectTokenizer");
+  button.disabled = true;
+
+  try {
+
+    tokenizerData = null;
+    tokenizerConfig = null;
+    specialData = null;
+
+    const tokenizerFile =
+      $("tokenizerFile").files[0];
+
+    const configFile =
+      $("configFile").files[0];
+
+    const specialFile =
+      $("specialFile").files[0];
+
+    if (!tokenizerFile) {
+      throw new Error(
+        "请先选择 tokenizer.json"
+      );
+    }
+
+    tokenizerData =
+      await readJSONFile(tokenizerFile);
+
+    if (configFile) {
+      tokenizerConfig =
+        await readJSONFile(configFile);
+    }
+
+    if (specialFile) {
+      specialData =
+        await readJSONFile(specialFile);
+    }
+
+    const lines = [];
+
+    lines.push(
+      "========== TOKENIZER AUDIT =========="
+    );
+
+    lines.push(
+      "文件：" + tokenizerFile.name
+    );
+
+    lines.push(
+      "文件大小：" + tokenizerFile.size + " bytes"
+    );
+
+    lines.push("");
+
+    const model = tokenizerData.model || {};
+    const vocab = model.vocab || {};
+    const merges = model.merges || [];
+    const added = tokenizerData.added_tokens || [];
+
+    lines.push("========== MODEL ==========");
+
+    lines.push(
+      "Model Type: " + (model.type || "UNKNOWN")
+    );
+
+    lines.push(
+      "Vocabulary Entries: " +
+      Object.keys(vocab).length
+    );
+
+    lines.push(
+      "Merges Count: " + merges.length
+    );
+
+    lines.push(
+      "Added Tokens: " + added.length
+    );
+
+    lines.push("");
+
+    lines.push(
+      "========== TOKENIZER PIPELINE =========="
+    );
+
+    lines.push(
+      "Normalizer: " +
+      JSON.stringify(tokenizerData.normalizer ?? null)
+    );
+
+    lines.push(
+      "PreTokenizer: " +
+      JSON.stringify(tokenizerData.pre_tokenizer ?? null)
+    );
+
+    lines.push(
+      "PostProcessor: " +
+      JSON.stringify(tokenizerData.post_processor ?? null)
+    );
+
+    lines.push(
+      "Decoder: " +
+      JSON.stringify(tokenizerData.decoder ?? null)
+    );
+
+    lines.push("");
+
+    lines.push(
+      "========== SPECIAL TOKENS =========="
+    );
+
+    const specialTokens =
+      added.filter(x => x.special);
+
+    for (const token of specialTokens) {
+
+      lines.push(
+        "ID: " + token.id +
+        " | Token: " + token.content
+      );
+
+    }
+
+    if (!specialTokens.length) {
+      lines.push(
+        "没有发现 special=true 的 added_tokens。"
+      );
+    }
+
+    lines.push("");
+
+    lines.push(
+      "========== TOKENIZER CONFIG =========="
+    );
+
+    if (tokenizerConfig) {
+
+      lines.push(
+        "Tokenizer Class: " +
+        (tokenizerConfig.tokenizer_class || "未定义")
+      );
+
+      lines.push(
+        "Model Max Length: " +
+        (tokenizerConfig.model_max_length || "未定义")
+      );
+
+      lines.push(
+        "BOS Token: " +
+        JSON.stringify(tokenizerConfig.bos_token ?? null)
+      );
+
+      lines.push(
+        "EOS Token: " +
+        JSON.stringify(tokenizerConfig.eos_token ?? null)
+      );
+
+      lines.push(
+        "PAD Token: " +
+        JSON.stringify(tokenizerConfig.pad_token ?? null)
+      );
+
+      lines.push(
+        "UNK Token: " +
+        JSON.stringify(tokenizerConfig.unk_token ?? null)
+      );
+
+    } else {
+
+      lines.push(
+        "没有选择 tokenizer_config.json。"
+      );
+
+    }
+
+    lines.push("");
+
+    lines.push(
+      "========== SPECIAL TOKEN MAP =========="
+    );
+
+    if (specialData) {
+
+      lines.push(
+        JSON.stringify(specialData,null,2)
+      );
+
+    } else {
+
+      lines.push(
+        "没有选择 special_tokens_map.json。"
+      );
+
+    }
+
+    lines.push("");
+
+    lines.push(
+      "========== STRUCTURE CHECK =========="
+    );
+
+    const checks = [
+
+      ["Tokenizer JSON",!!tokenizerData],
+
+      ["Model Object",!!tokenizerData.model],
+
+      ["Vocab Object",!!model.vocab],
+
+      [
+        "Vocab Entries",
+        Object.keys(vocab).length > 0
+      ],
+
+      [
+        "Added Tokens Array",
+        Array.isArray(added)
+      ],
+
+      [
+        "Normalizer Field",
+        "normalizer" in tokenizerData
+      ],
+
+      [
+        "PreTokenizer Field",
+        "pre_tokenizer" in tokenizerData
+      ],
+
+      [
+        "PostProcessor Field",
+        "post_processor" in tokenizerData
+      ],
+
+      [
+        "Decoder Field",
+        "decoder" in tokenizerData
+      ]
+
+    ];
+
+    for (const [name,ok] of checks) {
+
+      lines.push(
+        name + ": " +
+        (ok ? "PASS" : "NOT FOUND")
+      );
+
+    }
+
+    $("tokenizerReport").textContent =
+      lines.join("\n");
+
+    logStatus(
+      "tokenizerStatus",
+      "Tokenizer JSON 解析成功。已检查词表、合并规则、特殊 Token 和处理流水线。",
+      "pass"
+    );
+
+  } catch(e) {
+
+    $("tokenizerReport").textContent =
+      e.stack || e.message;
+
+    logStatus(
+      "tokenizerStatus",
+      e.message,
+      "fail"
+    );
+
+  } finally {
+
+    button.disabled = false;
+
+  }
+
+};
+
+
+/* =================================
+   2. SAFETENSORS HEADER
+================================= */
+
+async function readSafetensorsHeader(file) {
+
+  if (file.size < 8) {
+    throw new Error(
+      "文件太小，不是有效 Safetensors 文件。"
+    );
+  }
+
+  const first8 =
+    await file.slice(0,8).arrayBuffer();
+
+  const view = new DataView(first8);
+
+  const headerLength =
+    Number(view.getBigUint64(0,true));
+
+  if (
+    !Number.isSafeInteger(headerLength) ||
+    headerLength <= 0 ||
+    headerLength > 50 * 1024 * 1024
+  ) {
+
+    throw new Error(
+      "Header 长度异常：" + headerLength
+    );
+
+  }
+
+  const headerEnd = 8 + headerLength;
+
+  if (headerEnd > file.size) {
+    throw new Error(
+      "Header 超出文件范围。"
+    );
+  }
+
+  const headerBuffer =
+    await file.slice(8,headerEnd).arrayBuffer();
+
+  const headerText =
+    bytesToText(headerBuffer);
+
+  const header =
+    safeJSON(headerText,"Safetensors Header");
+
+  return {
+    header,
+    headerLength,
+    dataStart:headerEnd
+  };
+
+}
+
+
+$("inspectModel").onclick = async () => {
+
+  const button = $("inspectModel");
+  button.disabled = true;
+
+  try {
+
+    modelFile = $("modelFile").files[0];
+
+    if (!modelFile) {
+      throw new Error(
+        "请先选择 model.safetensors"
+      );
+    }
+
+    logStatus(
+      "modelStatus",
+      "正在读取 Safetensors Header……"
+    );
+
+    const result =
+      await readSafetensorsHeader(modelFile);
+
+    safetensorsHeader = result.header;
+
+    dataStart = result.dataStart;
+
+    const tensorNames =
+      Object.keys(safetensorsHeader);
+
+    const candidates =
+      tensorNames.filter(name =>
+        name === "model.language_model.embed_tokens.weight" ||
+        name.endsWith("embed_tokens.weight")
+      );
+
+    if (!candidates.length) {
+      throw new Error(
+        "没有找到 embed_tokens.weight"
+      );
+    }
+
+    const tensorName =
+      candidates.includes(
+        "model.language_model.embed_tokens.weight"
+      )
+      ? "model.language_model.embed_tokens.weight"
+      : candidates[0];
+
+    embeddingInfo =
+      safetensorsHeader[tensorName];
+
+    const shape =
+      embeddingInfo.shape || [];
+
+    const dtype =
+      embeddingInfo.dtype;
+
+    const offsets =
+      embeddingInfo.data_offsets || [];
+
+    if (shape.length !== 2) {
+      throw new Error(
+        "Embedding 不是二维矩阵。"
+      );
+    }
+
+    if (dtype !== "BF16") {
+      throw new Error(
+        "当前代码要求 BF16，实际：" + dtype
+      );
+    }
+
+    if (offsets.length !== 2) {
+      throw new Error(
+        "Embedding data_offsets 不正确。"
+      );
+    }
+
+    if (shape[1] !== 2048) {
+      throw new Error(
+        "Embedding hidden size 不匹配：" + shape[1]
+      );
+    }
+
+    if (shape[0] !== 151936) {
+      throw new Error(
+        "Embedding vocabulary size 不匹配：" + shape[0]
+      );
+    }
+
+    const rowBytes = shape[1] * 2;
+
+    const expectedBytes =
+      shape[0] * rowBytes;
+
+    const actualBytes =
+      offsets[1] - offsets[0];
+
+    if (expectedBytes !== actualBytes) {
+
+      throw new Error(
+        "Embedding 数据长度不匹配。Expected=" +
+        expectedBytes +
+        " Actual=" +
+        actualBytes
+      );
+
+    }
+
+    if (
+      dataStart + offsets[1] >
+      modelFile.size
+    ) {
+
+      throw new Error(
+        "Embedding 权重超出文件范围。"
+      );
+
+    }
+
+    const lines = [];
+
+    lines.push(
+      "========== SAFETENSORS HEADER =========="
+    );
+
+    lines.push(
+      "File: " + modelFile.name
+    );
+
+    lines.push(
+      "File Size: " + modelFile.size + " bytes"
+    );
+
+    lines.push(
+      "Header Length: " + result.headerLength
+    );
+
+    lines.push(
+      "Data Start: " + dataStart
+    );
+
+    lines.push(
+      "Tensor Count: " + tensorNames.length
+    );
+
+    lines.push("");
+
+    lines.push(
+      "========== EMBEDDING =========="
+    );
+
+    lines.push(
+      "Tensor: " + tensorName
+    );
+
+    lines.push(
+      "Shape: [" + shape.join(",") + "]"
+    );
+
+    lines.push(
+      "Dtype: " + dtype
+    );
+
+    lines.push(
+      "Offsets: [" + offsets.join(",") + "]"
+    );
+
+    lines.push(
+      "Row Width: " + shape[1]
+    );
+
+    lines.push(
+      "Bytes Per Row: " + rowBytes
+    );
+
+    lines.push(
+      "Total Embedding Bytes: " + expectedBytes
+    );
+
+    lines.push("");
+
+    lines.push("Embedding Shape: PASS");
+    lines.push("Embedding Dtype: PASS");
+    lines.push("Embedding Offsets: PASS");
+    lines.push("Embedding File Range: PASS");
+
+    $("modelReport").textContent =
+      lines.join("\n");
+
+    $("runEmbedding").disabled = false;
+
+    logStatus(
+      "modelStatus",
+      "Safetensors Header PASS。真实 Embedding 权重已定位，可以进行指定 Token ID 的局部读取。",
+      "pass"
+    );
+
+    updateFinal();
+
+  } catch(e) {
+
+    embeddingInfo = null;
+
+    $("runEmbedding").disabled = true;
+
+    $("modelReport").textContent =
+      e.stack || e.message;
+
+    logStatus(
+      "modelStatus",
+      e.message,
+      "fail"
+    );
+
+  } finally {
+
+    button.disabled = false;
+
+  }
+
+};
+
+
+/* =================================
+   3. BF16 CONVERSION
+================================= */
+
+function bf16ToFloat32(value) {
+
+  const bits = value << 16;
+
+  const buffer = new ArrayBuffer(4);
+
+  const view = new DataView(buffer);
+
+  view.setUint32(0,bits,false);
+
+  return view.getFloat32(0,false);
+
+}
+
+
+/* =================================
+   4. TOKEN ID PARSER
+================================= */
+
+function parseTokenIds(text) {
+
+  const parts =
+    text.trim().split(/[\s,，;；]+/);
+
+  const ids = parts
+    .filter(Boolean)
+    .map(x => {
+
+      if (!/^\d+$/.test(x)) {
+        throw new Error(
+          "非法 Token ID：" + x
+        );
+      }
+
+      return Number(x);
+
+    });
+
+  if (!ids.length) {
+    throw new Error(
+      "请输入至少一个 Token ID。"
+    );
+  }
+
+  if (ids.length > 64) {
+    throw new Error(
+      "单次最多读取 64 个 Token ID。"
+    );
+  }
+
+  const max = embeddingInfo.shape[0];
+
+  for (const id of ids) {
+
+    if (
+      !Number.isSafeInteger(id) ||
+      id < 0 ||
+      id >= max
+    ) {
+
+      throw new Error(
+        "Token ID 超出范围：" +
+        id +
+        "，允许范围 0-" +
+        (max - 1)
+      );
+
+    }
+
+  }
+
+  return ids;
+
+}
+
+
+/* =================================
+   5. EMBEDDING STATISTICS
+================================= */
+
+function calculateStats(values) {
+
+  let min = Infinity;
+  let max = -Infinity;
+
+  let sum = 0;
+  let squareSum = 0;
+
+  let nan = 0;
+  let inf = 0;
+  let zero = 0;
+
+  for (const x of values) {
+
+    if (Number.isNaN(x)) {
+      nan++;
+      continue;
+    }
+
+    if (!Number.isFinite(x)) {
+      inf++;
+      continue;
+    }
+
+    if (x === 0) zero++;
+
+    min = Math.min(min,x);
+    max = Math.max(max,x);
+
+    sum += x;
+    squareSum += x*x;
+
+  }
+
+  const count = values.length;
+
+  return {
+
+    min,
+    max,
+
+    mean:sum/count,
+
+    rms:Math.sqrt(squareSum/count),
+
+    nan,
+    inf,
+    zero
+
+  };
+
+}
+
+
+/* =================================
+   6. REAL EMBEDDING LOOKUP
+================================= */
+
+$("runEmbedding").onclick = async () => {
+
+  const button = $("runEmbedding");
+
+  button.disabled = true;
+
+  $("progressBar").style.width = "0%";
+
+  try {
+
+    if (!modelFile || !embeddingInfo) {
+
+      throw new Error(
+        "请先完成模型 Header 检查。"
+      );
+
+    }
+
+    const ids =
+      parseTokenIds($("tokenIds").value);
+
+    const shape =
+      embeddingInfo.shape;
+
+    const offsets =
+      embeddingInfo.data_offsets;
+
+    const rowWidth =
+      shape[1];
+
+    const rowBytes =
+      rowWidth * 2;
+
+    const allResults = [];
+
+    let completed = 0;
+
+    logStatus(
+      "embeddingStatus",
+      "开始读取真实 BF16 Embedding 数据……"
+    );
+
+    for (const id of ids) {
+
+      const relativeStart =
+        offsets[0] + id * rowBytes;
+
+      const absoluteStart =
+        dataStart + relativeStart;
+
+      const absoluteEnd =
+        absoluteStart + rowBytes;
+
+      if (absoluteEnd > modelFile.size) {
+
+        throw new Error(
+          "Token " + id +
+          " 数据读取超出文件范围。"
+        );
+
+      }
+
+      const buffer =
+        await modelFile
+          .slice(absoluteStart,absoluteEnd)
+          .arrayBuffer();
+
+      if (buffer.byteLength !== rowBytes) {
+
+        throw new Error(
+          "Token " + id +
+          " 数据长度不完整。"
+        );
+
+      }
+
+      const view =
+        new DataView(buffer);
+
+      const values =
+        new Float32Array(rowWidth);
+
+      for (let i=0;i<rowWidth;i++) {
+
+        const bf16 =
+          view.getUint16(i*2,true);
+
+        values[i] =
+          bf16ToFloat32(bf16);
+
+      }
+
+      const stats =
+        calculateStats(values);
+
+      const firstValues =
+        Array.from(values.slice(0,12));
+
+      allResults.push({
+
+        id,
+
+        stats,
+
+        firstValues
+
+      });
+
+      completed++;
+
+      $("progressBar").style.width =
+        (completed / ids.length * 100).toFixed(1) + "%";
+
+      logStatus(
+        "embeddingStatus",
+        "已完成 " +
+        completed +
+        "/" +
+        ids.length +
+        " 个 Token，当前 ID：" +
+        id
+      );
+
+      await new Promise(
+        resolve => setTimeout(resolve,0)
+      );
+
+    }
+
+    const totalBytes =
+      ids.length * rowBytes;
+
+    const lines = [];
+
+    lines.push(
+      "========== DREAMLITE V6.122 =========="
+    );
+
+    lines.push(
+      "真实 Embedding Lookup"
+    );
+
+    lines.push(
+      "Model: " + modelFile.name
+    );
+
+    lines.push(
+      "Tensor Shape: [" + shape.join(",") + "]"
+    );
+
+    lines.push(
+      "Dtype: " + embeddingInfo.dtype
+    );
+
+    lines.push(
+      "Token Count: " + ids.length
+    );
+
+    lines.push("");
+
+    for (const result of allResults) {
+
+      lines.push(
+        "========== TOKEN " + result.id + " =========="
+      );
+
+      lines.push(
+        "读取状态：PASS"
+      );
+
+      lines.push(
+        "向量维度：" + rowWidth
+      );
+
+      lines.push(
+        "数据类型：BF16 → FP32"
+      );
+
+      lines.push(
+        "Min: " + result.stats.min
+      );
+
+      lines.push(
+        "Max: " + result.stats.max
+      );
+
+      lines.push(
+        "Mean: " + result.stats.mean
+      );
+
+      lines.push(
+        "RMS: " + result.stats.rms
+      );
+
+      lines.push(
+        "NaN: " + result.stats.nan
+      );
+
+      lines.push(
+        "Infinity: " + result.stats.inf
+      );
+
+      lines.push(
+        "Zero: " + result.stats.zero
+      );
+
+      lines.push(
+        "前 12 个数值："
+      );
+
+      lines.push(
+        JSON.stringify(result.firstValues)
+      );
+
+      lines.push("");
+
+    }
+
+    const allFinite =
+      allResults.every(x =>
+        x.stats.nan === 0 &&
+        x.stats.inf === 0
+      );
+
+    lines.push(
+      "========== FINAL =========="
+    );
+
+    lines.push(
+      "读取 Token 数量：" + ids.length
+    );
+
+    lines.push(
+      "实际读取字节：" + totalBytes
+    );
+
+    lines.push(
+      "整张 Embedding 矩阵未加载。"
+    );
+
+    lines.push(
+      "NaN/Infinity 检查完成。"
+    );
+
+    lines.push(
+      "Embedding Lookup: " +
+      (allFinite ? "PASS" : "FAIL")
+    );
+
+    $("embeddingReport").textContent =
+      lines.join("\n");
+
+    logStatus(
+      "embeddingStatus",
+      "真实 Embedding 局部读取完成。读取 " +
+      ids.length +
+      " 个 Token，共 " +
+      totalBytes +
+      " bytes。",
+      allFinite ? "pass" : "fail"
+    );
+
+    updateFinal(allFinite,ids.length);
+
+  } catch(e) {
+
+    $("embeddingReport").textContent =
+      e.stack || e.message;
+
+    logStatus(
+      "embeddingStatus",
+      e.message,
+      "fail"
+    );
+
+    updateFinal(false);
+
+  } finally {
+
+    button.disabled = false;
+
+  }
+
+};
+
+
+/* =================================
+   7. FINAL REPORT
+================================= */
+
+function updateFinal(
+  embeddingPass = null,
+  count = 0
+) {
+
+  const lines = [];
+
+  lines.push(
+    "========== DREAMLITE V6.122 =========="
+  );
+
+  lines.push("");
+
+  lines.push(
+    "Tokenizer JSON: " +
+    (tokenizerData ? "PASS" : "NOT TESTED")
+  );
+
+  lines.push(
+    "Tokenizer Config: " +
+    (tokenizerConfig ? "LOADED" : "NOT LOADED")
+  );
+
+  lines.push(
+    "Special Token Map: " +
+    (specialData ? "LOADED" : "NOT LOADED")
+  );
+
+  lines.push(
+    "Safetensors Header: " +
+    (safetensorsHeader ? "PASS" : "NOT TESTED")
+  );
+
+  lines.push(
+    "Embedding Tensor: " +
+    (embeddingInfo ? "PASS" : "NOT TESTED")
+  );
+
+  if (embeddingPass !== null) {
+
+    lines.push(
+      "Real Embedding Lookup: " +
+      (embeddingPass ? "PASS" : "FAIL")
+    );
+
+    lines.push(
+      "Tested Token Count: " + count
+    );
+
+  } else {
+
+    lines.push(
+      "Real Embedding Lookup: NOT TESTED"
+    );
+
+  }
+
+  lines.push("");
+
+  lines.push(
+    "========== SCOPE =========="
+  );
+
+  lines.push(
+    "已验证：Tokenizer JSON 结构。"
+  );
+
+  lines.push(
+    "已验证：真实 Safetensors Header。"
+  );
+
+  lines.push(
+    "已验证：Embedding 权重定位。"
+  );
+
+  lines.push(
+    "可验证：指定 Token ID 的真实 Embedding 行。"
+  );
+
+  lines.push("");
+
+  lines.push(
+    "尚未完成："
+  );
+
+  lines.push(
+    "1. 完整 Prompt Tokenization"
+  );
+
+  lines.push(
+    "2. Text Encoder Transformer Blocks"
+  );
+
+  lines.push(
+    "3. Attention / MLP / RoPE"
+  );
+
+  lines.push(
+    "4. 最终 Text Encoder Hidden States"
+  );
+
+  lines.push("");
+
+  lines.push(
+    "V6.122 不代表完整 Text Encoder Forward PASS。"
+  );
+
+  $("finalReport").textContent =
+    lines.join("\n");
+
+}
+
+
+updateFinal();
+
+</script>
+
+</body>
+</html>
