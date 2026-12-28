@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V6.112 Down Block Audit</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#10121b;color:#e8eaf2;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:16px}
+h2{font-size:21px}
+.card{background:#1b1e2b;border:1px solid #34394b;border-radius:14px;padding:15px;margin:12px 0}
+button,.pick{display:block;width:100%;padding:14px;border:0;border-radius:10px;background:#8b78ff;color:white;font-size:15px;font-weight:700;text-align:center;margin-top:10px}
+button:disabled{opacity:.4}
+input{display:none}
+pre{white-space:pre-wrap;word-break:break-word;background:#10121b;padding:12px;border-radius:9px;font-size:12px;line-height:1.6;max-height:65vh;overflow:auto}
+.status{color:#9ee6b1;line-height:1.7;white-space:pre-wrap;font-size:13px}
+.small{font-size:12px;color:#aab0c2;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V6.112</h2>
+<div class="small">Down Block 0 · Safetensors真实权重架构审计</div>
+
+<div class="card">
+<b>第一步：选择模型</b>
+<label class="pick">
+选择 diffusion_pytorch_model.safetensors
+<input id="file" type="file" accept=".safetensors,application/octet-stream">
+</label>
+<div id="status" class="status">等待选择模型文件。</div>
+</div>
+
+<div class="card">
+<b>第二步：审计结果</b>
+<div id="summary" class="status">尚未开始。</div>
+<button id="copy" disabled>复制完整审计报告</button>
+<button id="download" disabled>导出审计报告 TXT</button>
+</div>
+
+<div class="card">
+<b>Down Block 0 全部 Tensor</b>
+<pre id="output">等待读取...</pre>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+let report="";
+
+function fmt(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(3)+" GB";
+ if(n>=1024**2)return (n/1024**2).toFixed(2)+" MB";
+ if(n>=1024)return (n/1024).toFixed(2)+" KB";
+ return n+" B";
+}
+
+function shapeSize(shape){
+ return shape.reduce((a,b)=>a*b,1);
+}
+
+function classify(name){
+ if(name.includes(".resnets."))return "RESNET";
+ if(name.includes(".attentions."))return "ATTENTION";
+ if(name.includes(".downsamplers."))return "DOWNSAMPLER";
+ if(name.includes(".conv_shortcut."))return "SHORTCUT";
+ if(name.includes(".conv1."))return "CONV1";
+ if(name.includes(".conv2."))return "CONV2";
+ if(name.includes(".norm1."))return "NORM1";
+ if(name.includes(".norm2."))return "NORM2";
+ if(name.includes(".time_emb_proj."))return "TIME";
+ return "OTHER";
+}
+
+function analyze(name,t){
+ const shape=JSON.stringify(t.shape);
+ let note="";
+
+ if(name.includes(".conv1.depthwise.weight"))note="Depthwise Conv1";
+ if(name.includes(".conv1.pointwise.weight"))note="Pointwise Conv1";
+ if(name.includes(".conv2.depthwise.weight"))note="Depthwise Conv2";
+ if(name.includes(".conv2.pointwise.weight"))note="Pointwise Conv2";
+ if(name.includes(".conv_shortcut.weight"))note="Residual Shortcut";
+ if(name.includes(".time_emb_proj.weight"))note="Time Embedding Projection";
+ if(name.includes(".downsamplers.0.conv.weight"))note="Downsample Conv";
+
+ return {name,shape,dtype:t.dtype,
+ start:t.data_offsets[0],
+ end:t.data_offsets[1],
+ bytes:t.data_offsets[1]-t.data_offsets[0],
+ elements:shapeSize(t.shape),
+ group:classify(name),
+ note};
+}
+
+$("file").addEventListener("change",async e=>{
+ const f=e.target.files[0];
+ if(!f)return;
+
+ $("status").textContent="文件："+f.name+
+ "\n大小："+fmt(f.size)+
+ "\n正在读取Safetensors Header...";
+
+ $("summary").textContent="正在解析...";
+ $("output").textContent="";
+
+ try{
+  if(f.size<8)throw new Error("文件太小，不是有效Safetensors文件");
+
+  const first=await f.slice(0,8).arrayBuffer();
+  const dv=new DataView(first);
+  const headerLength=Number(dv.getBigUint64(0,true));
+
+  if(!Number.isSafeInteger(headerLength)||headerLength<=0)
+   throw new Error("Header长度无效");
+
+  if(headerLength>100*1024*1024)
+   throw new Error("Header异常过大，停止解析");
+
+  if(8+headerLength>f.size)
+   throw new Error("Header超出文件范围");
+
+  const headerBuffer=await f.slice(8,8+headerLength).arrayBuffer();
+  const headerText=new TextDecoder().decode(headerBuffer);
+  const header=JSON.parse(headerText);
+
+  const dataStart=8+headerLength;
+  const names=Object.keys(header).filter(k=>k!=="__metadata__");
+  const tensors=names.map(name=>({name,...header[name]}));
+
+  const bad=tensors.filter(t=>
+   !Array.isArray(t.shape)||
+   !Array.isArray(t.data_offsets)||
+   t.data_offsets.length!==2||
+   !Number.isSafeInteger(t.data_offsets[0])||
+   !Number.isSafeInteger(t.data_offsets[1])||
+   t.data_offsets[0]<0||
+   t.data_offsets[1]<t.data_offsets[0]||
+   dataStart+t.data_offsets[1]>f.size
+  );
+
+  if(bad.length)throw new Error("发现"+bad.length+"个Tensor数据边界异常");
+
+  const block=tensors
+   .filter(t=>t.name.startsWith("down_blocks.0."))
+   .map(t=>analyze(t.name,t))
+   .sort((a,b)=>a.name.localeCompare(b.name));
+
+  if(!block.length)
+   throw new Error("没有找到 down_blocks.0 权重");
+
+  const groups={};
+  for(const t of block){
+   groups[t.group]=(groups[t.group]||0)+1;
+  }
+
+  const bytes=block.reduce((s,t)=>s+t.bytes,0);
+  const types={};
+  for(const t of block)types[t.dtype]=(types[t.dtype]||0)+1;
+
+  const resnetIds=[...new Set(block.map(t=>{
+   const m=t.name.match(/down_blocks\.0\.resnets\.(\d+)/);
+   return m?Number(m[1]):null;
+  }).filter(x=>x!==null))].sort((a,b)=>a-b);
+
+  const attentionIds=[...new Set(block.map(t=>{
+   const m=t.name.match(/down_blocks\.0\.attentions\.(\d+)/);
+   return m?Number(m[1]):null;
+  }).filter(x=>x!==null))].sort((a,b)=>a-b);
+
+  const lines=[];
+
+  lines.push("========== DREAMLITE V6.112 ==========");
+  lines.push("文件："+f.name);
+  lines.push("文件大小："+f.size);
+  lines.push("Header长度："+headerLength);
+  lines.push("数据区起点："+dataStart);
+  lines.push("Safetensors Tensor总数："+tensors.length);
+  lines.push("");
+  lines.push("========== DOWN BLOCK 0 ==========");
+  lines.push("Tensor数量："+block.length);
+  lines.push("权重总大小："+fmt(bytes));
+  lines.push("ResNet索引："+JSON.stringify(resnetIds));
+  lines.push("Attention索引："+JSON.stringify(attentionIds));
+  lines.push("");
+  lines.push("========== 类型统计 ==========");
+
+  for(const [k,v] of Object.entries(groups))
+   lines.push(k+"："+v);
+
+  lines.push("");
+  lines.push("========== 数据类型 ==========");
+
+  for(const [k,v] of Object.entries(types))
+   lines.push(k+"："+v);
+
+  lines.push("");
+  lines.push("========== 完整Tensor清单 ==========");
+
+  for(const t of block){
+   lines.push(
+    "["+t.group+"] "+
+    t.name+
+    " | Shape="+t.shape+
+    " | dtype="+t.dtype+
+    " | bytes="+t.bytes+
+    " | offset=["+t.start+","+t.end+"]"+
+    (t.note?" | "+t.note:"")
+   );
+  }
+
+  lines.push("");
+  lines.push("========== 自动架构检查 ==========");
+
+  const hasSep1=block.some(t=>t.name.includes(".conv1.depthwise.weight"));
+  const hasSep2=block.some(t=>t.name.includes(".conv2.depthwise.weight"));
+  const hasPoint1=block.some(t=>t.name.includes(".conv1.pointwise.weight"));
+  const hasPoint2=block.some(t=>t.name.includes(".conv2.pointwise.weight"));
+  const hasNormal1=block.some(t=>t.name.includes(".conv1.weight"));
+  const hasNormal2=block.some(t=>t.name.includes(".conv2.weight"));
+  const hasShortcut=block.some(t=>t.name.includes(".conv_shortcut.weight"));
+  const hasDownsample=block.some(t=>t.name.includes(".downsamplers.0.conv.weight"));
+
+  lines.push("Conv1 Depthwise："+hasSep1);
+  lines.push("Conv1 Pointwise："+hasPoint1);
+  lines.push("Conv2 Depthwise："+hasSep2);
+  lines.push("Conv2 Pointwise："+hasPoint2);
+  lines.push("普通Conv1："+hasNormal1);
+  lines.push("普通Conv2："+hasNormal2);
+  lines.push("Residual Shortcut："+hasShortcut);
+  lines.push("Downsampler："+hasDownsample);
+
+  lines.push("");
+  lines.push("========== 安全检查 ==========");
+  lines.push("Tensor边界异常："+bad.length);
+  lines.push("本次只读取Header，没有加载权重数据。");
+  lines.push("输入数据没有执行GPU计算。");
+  lines.push("本报告不代表完整Down Block已通过。");
+
+  report=lines.join("\n");
+
+  $("summary").textContent=
+   "V6.112 HEADER AUDIT PASS\n"+
+   "Tensor总数："+tensors.length+"\n"+
+   "Block 0 Tensor："+block.length+"\n"+
+   "Block 0权重："+fmt(bytes)+"\n"+
+   "ResNet："+JSON.stringify(resnetIds)+"\n"+
+   "Attention："+JSON.stringify(attentionIds)+"\n"+
+   "数据边界检查：PASS";
+
+  $("output").textContent=report;
+  $("copy").disabled=false;
+  $("download").disabled=false;
+
+  $("status").textContent=
+   "文件："+f.name+
+   "\nHeader解析成功"+
+   "\n数据区起点："+dataStart+
+   "\n审计完成。";
+
+ }catch(err){
+  $("status").textContent="审计失败："+err.message;
+  $("summary").textContent="FAILED";
+  $("output").textContent=err.stack||err.message;
+  $("copy").disabled=true;
+  $("download").disabled=true;
+ }
+});
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(report);
+  $("status").textContent="完整报告已复制。";
+ }catch(e){
+  const ta=document.createElement("textarea");
+  ta.value=report;
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
+  $("status").textContent="复制操作已执行。";
+ }
+};
+
+$("download").onclick=()=>{
+ const blob=new Blob([report],{type:"text/plain;charset=utf-8"});
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+ a.href=url;
+ a.download="DreamLite-V6.112-DownBlock0-Audit.txt";
+ a.click();
+ setTimeout(()=>URL.revokeObjectURL(url),3000);
+};
+</script>
+</body>
+</html>
