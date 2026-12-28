@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V6.135 VAE GPU</title>
+<style>
+:root{
+--bg:#100f18;
+--card:#1b1926;
+--line:#393447;
+--pink:#ff83bd;
+--green:#71e0ad;
+--red:#ff7d91;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;background:var(--bg);
+color:#f5f1fa;
+font:15px -apple-system,BlinkMacSystemFont,sans-serif;
+line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h1{font-size:23px;color:var(--pink)}
+h2{font-size:17px;color:var(--pink)}
+.card{
+background:var(--card);
+border:1px solid var(--line);
+border-radius:15px;padding:16px;margin:14px 0
+}
+button,input{
+display:block;width:100%;padding:13px;
+margin:10px 0;border-radius:10px;
+border:1px solid var(--line);
+background:#292536;color:white;font-size:15px
+}
+button{
+background:var(--pink);
+color:#241321;font-weight:700;border:0
+}
+button:disabled{opacity:.45}
+pre{
+white-space:pre-wrap;word-break:break-word;
+background:#0b0a10;padding:13px;
+border-radius:10px;font-size:12px;
+max-height:70vh;overflow:auto
+}
+.small{font-size:12px;color:#aaa5b8}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V6.135</h1>
+<p>VAE Decoder 第一层真实 BF16 权重 GPU 测试</p>
+
+<div class="card">
+<h2>选择 VAE 权重</h2>
+
+<input id="file" type="file" accept=".safetensors">
+
+<p class="small">
+选择已经保存的：
+vae/diffusion_pytorch_model.safetensors
+不需要重新下载。
+</p>
+
+<button id="run">开始 VAE GPU 测试</button>
+<button id="copy" disabled>复制测试报告</button>
+<button id="save" disabled>保存 TXT 报告</button>
+</div>
+
+<div class="card">
+<h2>测试日志</h2>
+<pre id="log">等待选择 VAE 权重文件。</pre>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+let report="";
+
+function log(s){
+$("log").textContent+=s+"\n";
+}
+
+function bf16ToFloat(v){
+const b=new ArrayBuffer(4);
+const dv=new DataView(b);
+dv.setUint32(0,v<<16,true);
+return dv.getFloat32(0,true);
+}
+
+function readTensor(file,header,dataStart,name,shape){
+
+const t=header[name];
+
+if(!t)throw Error("缺少 Tensor："+name);
+
+if(t.dtype!=="BF16")
+throw Error(name+" 不是 BF16");
+
+if(JSON.stringify(t.shape)!==JSON.stringify(shape))
+throw Error(name+" Shape 不匹配："+JSON.stringify(t.shape));
+
+const [start,end]=t.data_offsets;
+const count=(end-start)/2;
+
+if(count!==shape.reduce((a,b)=>a*b,1))
+throw Error(name+" 数据长度错误");
+
+const out=new Float32Array(count);
+const base=dataStart+start;
+
+for(let i=0;i<count;i++){
+out[i]=bf16ToFloat(
+new DataView(file).getUint16(base+i*2,true)
+);
+}
+
+return out;
+}
+
+function makeInput(){
+const x=new Float32Array(4*8*8);
+let seed=13579;
+
+for(let i=0;i<x.length;i++){
+seed=(1664525*seed+1013904223)>>>0;
+x[i]=(seed/4294967296-0.5)*0.2;
+}
+
+return x;
+}
+
+/*
+NCHW:
+Input [1,4,8,8]
+Weight [64,4,3,3]
+Output [1,64,8,8]
+Padding=1
+*/
+
+function cpuConv(x,w,b){
+
+const IC=4,OC=64,H=8,W=8;
+const out=new Float32Array(OC*H*W);
+
+for(let oc=0;oc<OC;oc++){
+for(let y=0;y<H;y++){
+for(let xx=0;xx<W;xx++){
+
+let sum=b[oc];
+
+for(let ic=0;ic<IC;ic++){
+for(let ky=0;ky<3;ky++){
+for(let kx=0;kx<3;kx++){
+
+const iy=y+ky-1;
+const ix=xx+kx-1;
+
+if(iy<0||iy>=H||ix<0||ix>=W)continue;
+
+const xi=ic*H*W+iy*W+ix;
+const wi=((oc*IC+ic)*3+ky)*3+kx;
+
+sum+=x[xi]*w[wi];
+
+}
+}
+}
+
+out[oc*H*W+y*W+xx]=sum;
+
+}
+}
+}
+
+return out;
+}
+
+const shader=`
+struct Params{
+ ic:u32,
+ oc:u32,
+ h:u32,
+ w:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> inputData:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> weightData:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> biasData:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> outputData:array<f32>;
+
+@group(0) @binding(4)
+var<uniform> p:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+
+let i=gid.x;
+let hw=p.h*p.w;
+
+if(i>=p.oc*hw){return;}
+
+let oc=i/hw;
+let pos=i%hw;
+
+let y=pos/p.w;
+let x=pos%p.w;
+
+var sum=biasData[oc];
+
+for(var ic=0u;ic<p.ic;ic++){
+
+for(var ky=0u;ky<3u;ky++){
+for(var kx=0u;kx<3u;kx++){
+
+let iy=i32(y)+i32(ky)-1;
+let ix=i32(x)+i32(kx)-1;
+
+if(iy>=0&&iy<i32(p.h)&&
+ix>=0&&ix<i32(p.w)){
+
+let xi=ic*hw+
+u32(iy)*p.w+u32(ix);
+
+let wi=((oc*p.ic+ic)*3u+ky)*3u+kx;
+
+sum+=inputData[xi]*weightData[wi];
+
+}
+
+}
+}
+
+}
+
+outputData[i]=sum;
+
+}
+`;
+
+function createBuffer(device,data){
+
+const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+
+const b=device.createBuffer({
+size,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+});
+
+device.queue.writeBuffer(b,0,data);
+
+return b;
+}
+
+async function runGPU(device,x,w,b){
+
+const input=createBuffer(device,x);
+const weight=createBuffer(device,w);
+const bias=createBuffer(device,b);
+
+const output=device.createBuffer({
+size:64*8*8*4,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+});
+
+const params=device.createBuffer({
+size:16,
+usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+});
+
+const pv=new ArrayBuffer(16);
+const dv=new DataView(pv);
+
+dv.setUint32(0,4,true);
+dv.setUint32(4,64,true);
+dv.setUint32(8,8,true);
+dv.setUint32(12,8,true);
+
+device.queue.writeBuffer(params,0,pv);
+
+const module=device.createShaderModule({code:shader});
+
+const info=await module.getCompilationInfo();
+
+for(const m of info.messages){
+if(m.type==="error")throw Error("WGSL 编译失败："+m.message);
+}
+
+const pipeline=await device.createComputePipelineAsync({
+layout:"auto",
+compute:{module,entryPoint:"main"}
+});
+
+const group=device.createBindGroup({
+layout:pipeline.getBindGroupLayout(0),
+entries:[
+{binding:0,resource:{buffer:input}},
+{binding:1,resource:{buffer:weight}},
+{binding:2,resource:{buffer:bias}},
+{binding:3,resource:{buffer:output}},
+{binding:4,resource:{buffer:params}}
+]
+});
+
+const encoder=device.createCommandEncoder();
+const pass=encoder.beginComputePass();
+
+pass.setPipeline(pipeline);
+pass.setBindGroup(0,group);
+pass.dispatchWorkgroups(64);
+
+pass.end();
+
+device.queue.submit([encoder.finish()]);
+
+await device.queue.onSubmittedWorkDone();
+
+const staging=device.createBuffer({
+size:64*8*8*4,
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+});
+
+const copy=device.createCommandEncoder();
+
+copy.copyBufferToBuffer(
+output,0,staging,0,64*8*8*4
+);
+
+device.queue.submit([copy.finish()]);
+
+await staging.mapAsync(GPUMapMode.READ);
+
+const result=new Float32Array(
+staging.getMappedRange().slice(0)
+);
+
+staging.unmap();
+
+[input,weight,bias,output,params,staging].forEach(
+v=>v.destroy()
+);
+
+return result;
+}
+
+function compare(a,b){
+
+if(a.length!==b.length)
+throw Error("CPU/GPU 输出长度不同");
+
+let max=0;
+let sum=0;
+let bad=0;
+
+for(let i=0;i<a.length;i++){
+
+if(!Number.isFinite(a[i])||
+!Number.isFinite(b[i])){
+bad++;
+continue;
+}
+
+const e=Math.abs(a[i]-b[i]);
+
+if(e>max)max=e;
+sum+=e*e;
+
+}
+
+return {
+max,
+rmse:Math.sqrt(sum/a.length),
+bad,
+pass:bad===0&&max<0.0002
+};
+}
+
+async function main(){
+
+$("run").disabled=true;
+$("log").textContent="";
+
+try{
+
+log("========== DREAMLITE V6.135 ==========");
+
+const file=$("file").files[0];
+
+if(!file)throw Error("请先选择 VAE 权重文件");
+
+log("文件："+file.name);
+log("大小："+file.size+" bytes");
+
+const first=await file.slice(0,8).arrayBuffer();
+
+const headerLen=Number(
+new DataView(first).getBigUint64(0,true)
+);
+
+if(!Number.isSafeInteger(headerLen)||
+headerLen<=0||
+headerLen>file.size-8)
+throw Error("Safetensors Header 异常");
+
+const header=JSON.parse(
+await file.slice(8,8+headerLen).text()
+);
+
+const dataStart=8+headerLen;
+
+log("Header 解析：PASS");
+
+const all=Object.keys(header).filter(
+k=>k!=="__metadata__"
+);
+
+log("Tensor 数量："+all.length);
+
+const buffer=await file.arrayBuffer();
+
+log("");
+log("========== REAL VAE WEIGHTS ==========");
+
+const w=readTensor(
+buffer,header,dataStart,
+"decoder.layers.0.weight",
+[64,4,3,3]
+);
+
+const b=readTensor(
+buffer,header,dataStart,
+"decoder.layers.0.bias",
+[64]
+);
+
+log("decoder.layers.0.weight：[64,4,3,3] PASS");
+log("decoder.layers.0.bias：[64] PASS");
+log("BF16 转 Float32：PASS");
+
+log("");
+log("========== INPUT ==========");
+
+const x=makeInput();
+
+log("输入：[1,4,8,8]");
+log("输入类型：Float32 合成潜空间数据");
+log("输入元素："+x.length);
+
+log("");
+log("========== CPU CONV ==========");
+
+const cpu=cpuConv(x,w,b);
+
+log("CPU 真实权重卷积完成");
+
+log("");
+log("========== WEBGPU ==========");
+
+if(!navigator.gpu)
+throw Error("浏览器不支持 WebGPU");
+
+const adapter=await navigator.gpu.requestAdapter({
+powerPreference:"high-performance"
+});
+
+if(!adapter)throw Error("GPU Adapter 不可用");
+
+const device=await adapter.requestDevice();
+
+log("GPU Adapter：PASS");
+log("最大 Buffer："+device.limits.maxBufferSize);
+log("Storage Binding："+device.limits.maxStorageBufferBindingSize);
+
+const gpu=await runGPU(device,x,w,b);
+
+device.destroy();
+
+log("GPU 卷积完成");
+
+log("");
+log("========== CPU / GPU COMPARE ==========");
+
+const result=compare(cpu,gpu);
+
+log("输出 Shape：[1,64,8,8]");
+log("最大绝对误差："+result.max);
+log("RMSE："+result.rmse);
+log("NaN / Infinity："+result.bad);
+log("误差阈值：0.0002");
+
+log("CPU/GPU："+(result.pass?"PASS":"FAIL"));
+
+log("");
+log("========== FINAL ==========");
+
+if(result.pass){
+log("V6.135 VAE Decoder 第一层真实权重 GPU 卷积 PASS");
+}else{
+log("V6.135 GPU 数值对照 FAIL，需要检查计算实现");
+}
+
+log("");
+log("测试边界：");
+log("1. 使用真实 VAE BF16 权重。");
+log("2. 输入为合成潜空间数据。");
+log("3. 执行 decoder.layers.0 第一层卷积。");
+log("4. 尚未执行完整 Decoder 网络。");
+log("5. 尚未执行 VAE 最终 RGB 解码。");
+log("6. 尚未执行 UNet 和 Scheduler。");
+log("7. 本次结果不代表已经完成图片生成。");
+
+}catch(e){
+
+log("");
+log("ERROR："+(e.stack||e.message||String(e)));
+
+}
+
+$("run").disabled=false;
+
+report=$("log").textContent;
+
+$("copy").disabled=false;
+$("save").disabled=false;
+
+}
+
+$("run").addEventListener("click",main);
+
+$("copy").addEventListener("click",async()=>{
+
+try{
+await navigator.clipboard.writeText(report);
+log("报告已复制");
+}catch(e){
+log("请长按报告手动复制");
+}
+
+report=$("log").textContent;
+
+});
+
+$("save").addEventListener("click",()=>{
+
+const blob=new Blob([report],{
+type:"text/plain;charset=utf-8"
+});
+
+const url=URL.createObjectURL(blob);
+const a=document.createElement("a");
+
+a.href=url;
+a.download="DreamLite-V6.135-VAE-GPU.txt";
+a.click();
+
+setTimeout(()=>URL.revokeObjectURL(url),1500);
+
+});
+
+</script>
+</body>
+</html>
