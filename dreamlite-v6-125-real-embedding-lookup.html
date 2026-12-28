@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.125 真实 Embedding 查表测试</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:#100f18;color:#eee;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+.container{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#1c1928;border:1px solid #393147;border-radius:13px;padding:16px;margin:14px 0}
+button{background:#a78bfa;color:#100f18;border:0;border-radius:9px;padding:13px 18px;font-size:15px;font-weight:bold;margin:8px 0;width:100%}
+input{width:100%;padding:12px;background:#292438;color:white;border:1px solid #66577f;border-radius:8px}
+pre{white-space:pre-wrap;word-break:break-word;background:#090811;padding:14px;border-radius:9px;font-size:12px;line-height:1.65}
+.status{color:#ff83bd;font-weight:bold}
+.small{color:#aaa;font-size:13px;line-height:1.6}
+</style>
+</head>
+<body>
+<div class="container">
+<h2>DreamLite V6.125</h2>
+<p>真实 BF16 Embedding 查表测试</p>
+
+<div class="card">
+<h3>一、选择真实模型文件</h3>
+<p class="small">请选择 text_encoder/model.safetensors。本测试仅读取文件头及18个Token对应的Embedding数据，不会完整加载4GB模型。</p>
+<input id="modelFile" type="file" accept=".safetensors">
+</div>
+
+<div class="card">
+<h3>二、中文提示词</h3>
+<pre>一只可爱的猫咪，坐在阳光照射的窗台上，真实摄影风格，高清细节。</pre>
+<button id="runBtn">开始真实 Embedding 查表</button>
+</div>
+
+<div class="card">
+<h3>三、测试日志</h3>
+<div id="status" class="status">等待选择模型文件</div>
+<pre id="log">DreamLite V6.125 等待运行...</pre>
+</div>
+</div>
+
+<script>
+"use strict";
+
+const TOKEN_IDS=[
+102292,108541,116076,3837,
+104427,104166,113788,9370,
+100237,108141,3837,100267,
+101385,104040,3837,107245,
+104449,1773
+];
+
+const ROWS=151936;
+const DIM=2048;
+const TENSOR_NAME="model.language_model.embed_tokens.weight";
+
+const logBox=document.getElementById("log");
+const statusBox=document.getElementById("status");
+const fileInput=document.getElementById("modelFile");
+const runBtn=document.getElementById("runBtn");
+
+function log(s){logBox.textContent+="\n"+s;}
+function status(s){statusBox.textContent=s;}
+function pass(s){log("PASS | "+s);}
+function fail(s){throw new Error(s);}
+function fmt(n){return Number(n).toExponential(6);}
+
+async function readExact(file,start,length){
+ return await file.slice(start,start+length).arrayBuffer();
+}
+
+function bf16ToFloat(view,offset){
+ const bits=view.getUint16(offset,true)<<16;
+ const buffer=new ArrayBuffer(4);
+ const dv=new DataView(buffer);
+ dv.setUint32(0,bits,false);
+ return dv.getFloat32(0,false);
+}
+
+async function run(){
+ logBox.textContent="========== DREAMLITE V6.125 ==========";
+ status("正在检查模型文件...");
+
+ const file=fileInput.files[0];
+ if(!file)fail("请先选择模型文件");
+
+ log("文件名称："+file.name);
+ log("文件大小："+file.size+" bytes");
+
+ if(!file.name.toLowerCase().endsWith(".safetensors"))
+  fail("请选择 safetensors 文件");
+
+ const first=await readExact(file,0,8);
+ if(first.byteLength!==8)fail("无法读取文件头");
+
+ const headerLength=Number(new DataView(first).getBigUint64(0,true));
+ log("Header 长度："+headerLength);
+
+ if(!Number.isSafeInteger(headerLength)||headerLength<=0||headerLength>200000000)
+  fail("Header 长度异常");
+
+ const headerBuffer=await readExact(file,8,headerLength);
+ const headerText=new TextDecoder().decode(headerBuffer);
+ let header;
+
+ try{header=JSON.parse(headerText);}
+ catch(e){fail("Header JSON 解析失败："+e.message);}
+
+ pass("Safetensors Header JSON 解析");
+
+ const tensor=header[TENSOR_NAME];
+ if(!tensor)fail("找不到目标 Tensor："+TENSOR_NAME);
+
+ log("\n========== EMBEDDING TENSOR ==========");
+ log("名称："+TENSOR_NAME);
+ log("类型："+tensor.dtype);
+ log("Shape："+JSON.stringify(tensor.shape));
+ log("Offsets："+JSON.stringify(tensor.data_offsets));
+
+ if(tensor.dtype!=="BF16")fail("目标 Tensor 不是 BF16");
+ if(tensor.shape[0]!==ROWS||tensor.shape[1]!==DIM)
+  fail("Embedding Shape 不符合预期");
+
+ pass("BF16 数据类型检查");
+ pass("Embedding Shape 检查");
+
+ const offsets=tensor.data_offsets;
+ if(!Array.isArray(offsets)||offsets.length!==2)
+  fail("Tensor offsets 错误");
+
+ const tensorStart=Number(offsets[0]);
+ const tensorEnd=Number(offsets[1]);
+ const expectedBytes=ROWS*DIM*2;
+
+ if(tensorEnd-tensorStart!==expectedBytes)
+  fail("Tensor 字节数不正确");
+
+ const dataStart=8+headerLength;
+ if(dataStart+tensorEnd>file.size)
+  fail("Tensor 数据超出文件范围");
+
+ pass("Tensor 数据范围检查");
+
+ log("\n========== TOKEN ID CHECK ==========");
+ for(const id of TOKEN_IDS){
+  if(!Number.isInteger(id)||id<0||id>=ROWS)
+   fail("Token ID 超出范围："+id);
+ }
+ pass("18 个 Token ID 均有效");
+
+ log("\n========== REAL EMBEDDING LOOKUP ==========");
+
+ let totalNaN=0,totalInf=0,totalZero=0;
+ let allRowsPass=true;
+
+ for(let i=0;i<TOKEN_IDS.length;i++){
+  const id=TOKEN_IDS[i];
+  const relative=tensorStart+id*DIM*2;
+  const absolute=dataStart+relative;
+
+  const buffer=await readExact(file,absolute,DIM*2);
+  if(buffer.byteLength!==DIM*2)
+   fail("Token "+id+" 数据读取不完整");
+
+  const view=new DataView(buffer);
+  let min=Infinity,max=-Infinity,sum=0,sumSquares=0;
+  let zeros=0,nan=0,inf=0;
+
+  for(let j=0;j<DIM;j++){
+   const value=bf16ToFloat(view,j*2);
+
+   if(Number.isNaN(value)){nan++;continue;}
+   if(!Number.isFinite(value)){inf++;continue;}
+   if(value===0)zeros++;
+
+   min=Math.min(min,value);
+   max=Math.max(max,value);
+   sum+=value;
+   sumSquares+=value*value;
+  }
+
+  const mean=sum/DIM;
+  const rms=Math.sqrt(sumSquares/DIM);
+  const rowPass=nan===0&&inf===0&&rms>0&&min!==max;
+
+  totalNaN+=nan;
+  totalInf+=inf;
+  totalZero+=zeros;
+
+  if(!rowPass)allRowsPass=false;
+
+  log("\n第 "+(i+1)+" 项");
+  log("Token ID："+id);
+  log("维度："+DIM);
+  log("读取字节："+buffer.byteLength);
+  log("最小值："+fmt(min));
+  log("最大值："+fmt(max));
+  log("平均值："+fmt(mean));
+  log("RMS："+fmt(rms));
+  log("零值数量："+zeros);
+  log("NaN："+nan);
+  log("Infinity："+inf);
+  log("结果："+(rowPass?"PASS":"FAIL"));
+ }
+
+ log("\n========== FINAL AUDIT ==========");
+ log("Token 总数量："+TOKEN_IDS.length);
+ log("Embedding 维度："+DIM);
+ log("总读取数值："+(TOKEN_IDS.length*DIM));
+ log("NaN 总数："+totalNaN);
+ log("Infinity 总数："+totalInf);
+ log("零值总数："+totalZero);
+
+ const finalPass=allRowsPass&&totalNaN===0&&totalInf===0;
+
+ log("\n========== DREAMLITE V6.125 ==========");
+ log("Safetensors Header：PASS");
+ log("真实 BF16 Embedding 查表："+(allRowsPass?"PASS":"FAIL"));
+ log("NaN 检查："+(totalNaN===0?"PASS":"FAIL"));
+ log("Infinity 检查："+(totalInf===0?"PASS":"FAIL"));
+ log("\n最终结果："+(finalPass?"PASS":"FAIL"));
+ log("\n注意：本次只验证真实 Token Embedding 查表。");
+ log("尚未执行完整 Text Encoder 推理。");
+
+ status(finalPass?"V6.125 测试通过":"测试未通过，请检查日志");
+}
+
+runBtn.addEventListener("click",async()=>{
+ runBtn.disabled=true;
+ try{await run();}
+ catch(e){
+  log("\n测试中止："+e.message);
+  status("测试失败，请把完整日志发给我");
+ }finally{
+  runBtn.disabled=false;
+ }
+});
+</script>
+</body>
+</html>
