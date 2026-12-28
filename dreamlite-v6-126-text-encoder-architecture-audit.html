@@ -3,56 +3,40 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>DreamLite V6.126 架构审计</title>
+<title>DreamLite V6.126 文件兼容版</title>
 <style>
 :root{
---bg:#100f18;
---panel:#1c1a29;
---pink:#ff83bd;
---violet:#a78bfa;
---green:#54e6a5;
---red:#ff667e;
---text:#f5f1fa;
---muted:#aaa3ba;
+--bg:#100f18;--panel:#1c1a29;--pink:#ff83bd;
+--violet:#a78bfa;--green:#54e6a5;
+--red:#ff667e;--text:#f5f1fa;--muted:#aaa3ba;
 }
 *{box-sizing:border-box}
 body{
-margin:0;padding:18px;
-background:var(--bg);
+margin:0;padding:18px;background:var(--bg);
 color:var(--text);
 font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
 }
 h1{font-size:23px;color:var(--pink)}
 h2{font-size:17px;color:var(--violet)}
 .panel{
-background:var(--panel);
-border:1px solid #393348;
-border-radius:14px;
-padding:15px;
-margin:14px 0;
+background:var(--panel);border:1px solid #393348;
+border-radius:14px;padding:15px;margin:14px 0;
 }
 button{
-width:100%;
-padding:14px;
-border:0;
-border-radius:10px;
-background:var(--violet);
-color:#171321;
-font-size:15px;
-font-weight:bold;
-margin:7px 0;
+width:100%;padding:14px;border:0;border-radius:10px;
+background:var(--violet);color:#171321;
+font-size:15px;font-weight:bold;margin:7px 0;
 }
-input{display:none}
-.hint{font-size:13px;color:var(--muted);line-height:1.7}
+input[type=file]{
+display:block;width:100%;padding:12px;
+margin:10px 0;background:#292536;color:white;
+border:1px solid #514765;border-radius:10px;
+}
+.hint{font-size:13px;color:var(--muted);line-height:1.8}
 #log{
-white-space:pre-wrap;
-overflow-wrap:anywhere;
-font-family:monospace;
-font-size:12px;
-line-height:1.65;
-background:#090811;
-padding:13px;
-border-radius:10px;
+white-space:pre-wrap;overflow-wrap:anywhere;
+font-family:monospace;font-size:12px;line-height:1.65;
+background:#090811;padding:13px;border-radius:10px;
 min-height:180px;
 }
 .pass{color:var(--green)}
@@ -62,29 +46,36 @@ min-height:180px;
 <body>
 
 <h1>DreamLite V6.126</h1>
-<div class="hint">真实 Text Encoder 架构审计工具</div>
+<div class="hint">Safetensors 文件兼容版 · 中文架构审计</div>
 
 <div class="panel">
 <h2>选择模型文件</h2>
-<button onclick="document.getElementById('files').click()">
-选择 Text Encoder 模型文件
-</button>
-<input id="files" type="file" multiple
-accept=".json,.safetensors">
 
 <div class="hint">
-请尽量同时选择以下文件：<br>
-1. text_encoder/config.json<br>
-2. text_encoder/model.safetensors<br>
-3. text_encoder/model.safetensors.index.json（如果存在）<br>
-4. text_encoder/tokenizer_config.json（如果存在）<br><br>
-可以一次选择多个文件。模型权重只读取文件头，不会把整个 4GB 文件载入内存。
+新版本已经取消文件类型过滤。<br>
+可以选择 JSON、Safetensors 或其他文件。
+</div>
+
+<input id="files" type="file" multiple>
+
+<button onclick="document.getElementById('files').click()">
+重新选择模型文件
+</button>
+
+<div class="hint">
+建议选择：<br>
+1. config.json<br>
+2. generation_config.json<br>
+3. text_encoder/model.safetensors<br>
+4. model.safetensors.index.json（如果存在）<br><br>
+注意：Safetensors 只读取文件头和元数据，
+不会将整个 4.25GB 文件载入内存。
 </div>
 </div>
 
 <div class="panel">
 <h2>审计日志</h2>
-<div id="log">等待选择模型文件……</div>
+<div id="log">等待选择文件……</div>
 </div>
 
 <div class="panel">
@@ -94,11 +85,11 @@ accept=".json,.safetensors">
 
 <script>
 const $=id=>document.getElementById(id);
+
 let logs=[];
 let results=[];
 let configs=[];
 let tensors=[];
-let filesSeen=[];
 
 function log(s){
 logs.push(s);
@@ -107,7 +98,8 @@ $("log").textContent=logs.join("\n");
 
 function result(name,ok,detail=""){
 results.push({name,ok,detail});
-log((ok?"PASS":"CHECK")+" | "+name+(detail?" | "+detail:""));
+log((ok?"PASS":"CHECK")+" | "+name+
+(detail?" | "+detail:""));
 }
 
 function u64(view,offset){
@@ -127,12 +119,23 @@ reader.readAsText(file);
 });
 }
 
+function isSafetensors(file){
+return /\.safetensors$/i.test(file.name);
+}
+
+function isJSON(file){
+return /\.json$/i.test(file.name);
+}
+
 async function readSafetensors(file){
+
 log("\n========== SAFETENSORS ==========");
 log("文件："+file.name);
 log("大小："+file.size+" bytes");
 
-if(file.size<8)throw new Error("文件小于 Safetensors 最小长度");
+if(file.size<8){
+throw new Error("文件小于 Safetensors 最小长度");
+}
 
 const first=await file.slice(0,8).arrayBuffer();
 const view=new DataView(first);
@@ -148,45 +151,62 @@ if(8+headerLength>file.size){
 throw new Error("Header 超出文件范围");
 }
 
-const headerBuffer=await file.slice(8,8+headerLength).arrayBuffer();
-const headerText=new TextDecoder("utf-8",{fatal:true}).decode(headerBuffer);
+const headerBuffer=
+await file.slice(8,8+headerLength).arrayBuffer();
+
+const headerText=
+new TextDecoder("utf-8",{fatal:true}).decode(headerBuffer);
+
 const header=JSON.parse(headerText);
 
 const entries=Object.entries(header).filter(([k,v])=>
-k!=="__metadata__"&&v&&typeof v==="object"&&Array.isArray(v.shape)
+k!=="__metadata__"&&
+v&&typeof v==="object"&&
+Array.isArray(v.shape)
 );
 
 log("Tensor 数量："+entries.length);
 
-if(entries.length===0)throw new Error("没有找到 Tensor");
+if(entries.length===0){
+throw new Error("没有找到 Tensor");
+}
 
-let valid=true;
 let badOffsets=0;
 
 for(const [name,t] of entries){
-const shape=t.shape;
+
 const offsets=t.data_offsets;
+
 if(!Array.isArray(offsets)||offsets.length!==2){
-valid=false;badOffsets++;continue;
+badOffsets++;
+continue;
 }
+
 if(offsets[0]<0||offsets[1]<offsets[0]){
-valid=false;badOffsets++;continue;
+badOffsets++;
+continue;
 }
+
 if(8+headerLength+offsets[1]>file.size){
-valid=false;badOffsets++;continue;
+badOffsets++;
+continue;
 }
+
 tensors.push({
 file:file.name,
 name,
 dtype:t.dtype,
-shape,
+shape:t.shape,
 offsets
 });
 }
 
 result("Safetensors Header JSON",true);
-result("Tensor 数量检查",entries.length>0,String(entries.length));
-result("Tensor Offset 检查",badOffsets===0,"异常数量："+badOffsets);
+result("Tensor 数量检查",entries.length>0,
+String(entries.length));
+
+result("Tensor Offset 检查",badOffsets===0,
+"异常数量："+badOffsets);
 
 return entries.length;
 }
@@ -197,6 +217,7 @@ return c.text_config&&typeof c.text_config==="object"
 }
 
 function inspectConfig(c,name){
+
 log("\n========== CONFIGURATION ==========");
 log("配置文件："+name);
 
@@ -233,6 +254,7 @@ const required=[
 ];
 
 const missing=required.filter(k=>x[k]===undefined);
+
 result(
 "关键配置字段",
 missing.length===0,
@@ -243,7 +265,8 @@ if(x.hidden_size&&x.num_attention_heads){
 result(
 "Attention 维度整除",
 x.hidden_size%x.num_attention_heads===0,
-"Hidden="+x.hidden_size+" Heads="+x.num_attention_heads
+"Hidden="+x.hidden_size+
+" Heads="+x.num_attention_heads
 );
 }
 
@@ -251,7 +274,8 @@ if(x.num_attention_heads&&x.num_key_value_heads){
 result(
 "KV Head 配置",
 x.num_attention_heads%x.num_key_value_heads===0,
-"Q Heads="+x.num_attention_heads+" KV Heads="+x.num_key_value_heads
+"Q Heads="+x.num_attention_heads+
+" KV Heads="+x.num_key_value_heads
 );
 }
 
@@ -263,6 +287,7 @@ return tensors.filter(t=>pattern.test(t.name));
 }
 
 function inspectWeights(){
+
 log("\n========== WEIGHT ARCHITECTURE ==========");
 
 if(tensors.length===0){
@@ -286,30 +311,37 @@ const categories=[
 ];
 
 for(const [label,pattern] of categories){
+
 const found=findTensor(pattern);
+
 log("\n"+label+"："+found.length);
+
 for(const t of found.slice(0,3)){
 log("  "+t.name);
 log("  "+t.dtype+" "+JSON.stringify(t.shape));
 }
-if(found.length>3)log("  ……其余 "+(found.length-3)+" 项");
+
+if(found.length>3){
+log("  ……其余 "+(found.length-3)+" 项");
+}
 }
 
 const layerNumbers=new Set();
+
 for(const t of tensors){
 const matches=t.name.match(/(?:^|\.)(?:layers|h)\.(\d+)\./);
 if(matches)layerNumbers.add(Number(matches[1]));
 }
 
 const sorted=[...layerNumbers].sort((a,b)=>a-b);
+
 log("\n检测到 Transformer 层："+sorted.length);
 
 if(sorted.length){
 log("最小层编号："+sorted[0]);
 log("最大层编号："+sorted[sorted.length-1]);
 log("层编号连续："+(
-sorted.every((n,i)=>n===i)
-?"是":"否"
+sorted.every((n,i)=>n===i)?"是":"否"
 ));
 }
 
@@ -319,23 +351,29 @@ sorted.length>0,
 "检测到 "+sorted.length+" 层"
 );
 
-const cfg=configs.length?configs[configs.length-1].inner:null;
+const cfg=configs.length?
+configs[configs.length-1].inner:null;
 
 if(cfg&&cfg.num_hidden_layers!==undefined){
 result(
 "配置层数与权重层数一致",
 sorted.length===cfg.num_hidden_layers,
-"配置："+cfg.num_hidden_layers+" 实际："+sorted.length
+"配置："+cfg.num_hidden_layers+
+" 实际："+sorted.length
 );
 }
 
 if(cfg&&cfg.hidden_size!==undefined){
+
 const emb=findTensor(/embed_tokens\.weight$/);
+
 if(emb.length){
 result(
 "Embedding 隐藏维度匹配",
-emb[0].shape.length===2&&emb[0].shape[1]===cfg.hidden_size,
-"配置："+cfg.hidden_size+" 权重："+JSON.stringify(emb[0].shape)
+emb[0].shape.length===2&&
+emb[0].shape[1]===cfg.hidden_size,
+"配置："+cfg.hidden_size+
+" 权重："+JSON.stringify(emb[0].shape)
 );
 }
 }
@@ -357,11 +395,11 @@ result(label+" 权重存在",count>0,"数量："+count);
 }
 
 async function run(files){
+
 logs=[];
 results=[];
 configs=[];
 tensors=[];
-filesSeen=[];
 
 $("result").textContent="正在审计……";
 $("log").textContent="";
@@ -370,32 +408,54 @@ log("========== DREAMLITE V6.126 ==========");
 log("文件数量："+files.length);
 
 for(const file of files){
-try{
-filesSeen.push(file.name);
 
-if(file.name.endsWith(".safetensors")){
+try{
+
+log("\n识别文件："+file.name);
+
+if(isSafetensors(file)){
 await readSafetensors(file);
-}else if(file.name.endsWith(".json")){
-const textContent=await readText(file);
-const obj=JSON.parse(textContent);
+continue;
+}
+
+if(isJSON(file)){
+
+const content=await readText(file);
+const obj=JSON.parse(content);
 
 if(file.name==="config.json"||
 file.name==="text_config.json"){
+
 inspectConfig(obj,file.name);
+
 }else{
-log("\nJSON 文件："+file.name+" 解析成功");
-if(file.name.includes("index")){
+
+log("JSON 文件："+file.name+" 解析成功");
+
+if(file.name.toLowerCase().includes("index")){
 log("检测到权重索引文件");
+
 if(obj.weight_map){
-log("索引 Tensor 数量："+Object.keys(obj.weight_map).length);
+log("索引 Tensor 数量："+
+Object.keys(obj.weight_map).length);
 }
 }
+
 result(file.name+" JSON 解析",true);
 }
+
+}else{
+
+log("跳过非 JSON / Safetensors 文件："+file.name);
+
 }
+
 }catch(e){
+
 log("\nERROR | "+file.name+" | "+e.message);
+
 result(file.name+" 读取",false,e.message);
+
 }
 }
 
@@ -414,10 +474,8 @@ log("\n注意：本工具只审计架构配置和权重元数据。");
 log("没有执行 Transformer 前向推理。");
 log("没有生成真实 Text Encoder 输出。");
 
-const status=failed===0?"架构审计通过":"需要检查项目";
-
 $("result").innerHTML=
-"<b>"+status+"</b><br>"+
+"<b>"+(failed===0?"架构审计通过":"需要检查项目")+"</b><br>"+
 "检查项目："+results.length+"<br>"+
 "PASS："+passed+"<br>"+
 "CHECK/FAIL："+failed+"<br><br>"+
@@ -429,5 +487,6 @@ const files=[...e.target.files];
 if(files.length)run(files);
 });
 </script>
+
 </body>
 </html>
