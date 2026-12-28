@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.129</title>
+<style>
+:root{
+--bg:#100f18;
+--panel:#1c1a29;
+--pink:#ff83bd;
+--violet:#a78bfa;
+--green:#54e6a5;
+--red:#ff667e;
+--text:#f5f1fa;
+--muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;
+background:var(--bg);color:var(--text);
+font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:17px}
+.panel{
+background:var(--panel);
+border:1px solid #393348;
+border-radius:14px;
+padding:15px;margin:14px 0;
+}
+input,button{
+display:block;width:100%;
+padding:13px;margin:12px 0;
+border-radius:10px;
+}
+input{
+background:#292536;color:white;
+border:1px solid #514765;
+}
+button{
+border:0;background:var(--violet);
+font-weight:bold;font-size:15px;
+}
+button:disabled{opacity:.45}
+.hint{
+font-size:13px;color:var(--muted);line-height:1.8;
+}
+#log{
+white-space:pre-wrap;overflow-wrap:anywhere;
+font-family:monospace;font-size:12px;
+line-height:1.65;background:#090811;
+padding:13px;border-radius:10px;
+min-height:180px;
+}
+.status{
+background:#090811;padding:12px;
+border-radius:9px;font-size:13px;
+line-height:1.7;overflow-wrap:anywhere;
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V6.129</h1>
+<div class="hint">真实 Text Encoder · iPhone WebGPU · Q/K/V 投影测试</div>
+
+<div class="panel">
+<h2>第一步：选择模型权重</h2>
+<input id="weight" type="file">
+<div id="weightStatus" class="status">等待选择 model.safetensors</div>
+</div>
+
+<div class="panel">
+<h2>第二步：选择模型配置</h2>
+<input id="config" type="file" multiple>
+<div id="configStatus" class="status">等待选择 config.json</div>
+</div>
+
+<div class="panel">
+<h2>第三步：GPU 计算</h2>
+<div class="hint">
+使用真实 BF16 Embedding、Q/K/V 权重。
+读取文件所需的数据分块，不会把整个 4.25GB 文件载入内存。
+本次只执行第一层 Q/K/V 线性投影。
+</div>
+<button id="start">开始真实 GPU 计算</button>
+</div>
+
+<div class="panel">
+<h2>运行日志</h2>
+<div id="log">等待导入文件……</div>
+</div>
+
+<div class="panel">
+<h2>计算结果</h2>
+<div id="result" class="status">尚未开始</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+
+let weightFile=null;
+let configFile=null;
+let busy=false;
+
+const TOKEN_IDS=[
+102292,108541,116076,3837,104427,104166,
+113788,9370,100237,108141,3837,100267,
+101385,104040,3837,107245,104449,1773
+];
+
+function log(s){
+$("log").textContent+=s+"\n";
+}
+
+function status(id,s){
+$(id).textContent=s;
+}
+
+function readHeader(file){
+return new Promise(async(resolve,reject)=>{
+try{
+if(file.size<8)throw Error("文件太小");
+
+const first=await file.slice(0,8).arrayBuffer();
+const length=Number(new DataView(first).getBigUint64(0,true));
+
+if(!Number.isSafeInteger(length)||length<=0||length>100000000)
+throw Error("Safetensors Header 长度异常");
+
+if(8+length>file.size)
+throw Error("Header 超出文件大小");
+
+const bytes=await file.slice(8,8+length).arrayBuffer();
+const text=new TextDecoder("utf-8",{fatal:true}).decode(bytes);
+
+resolve({
+header:JSON.parse(text),
+dataStart:8+length
+});
+}catch(e){reject(e)}
+});
+}
+
+function getTensor(header,name){
+const t=header[name];
+if(!t)throw Error("找不到权重："+name);
+
+if(t.dtype!=="BF16")
+throw Error(name+" 不是 BF16，而是 "+t.dtype);
+
+if(!Array.isArray(t.shape)||!Array.isArray(t.data_offsets))
+throw Error(name+" 元数据异常");
+
+return t;
+}
+
+function bf16ToFloat32(bytes){
+if(bytes.byteLength%2!==0)
+throw Error("BF16 数据长度不是偶数");
+
+const input=new DataView(bytes);
+const count=bytes.byteLength/2;
+const output=new Float32Array(count);
+
+for(let i=0;i<count;i++){
+const bits=input.getUint16(i*2,true)<<16;
+const temp=new ArrayBuffer(4);
+const view=new DataView(temp);
+view.setUint32(0,bits,true);
+output[i]=view.getFloat32(0,true);
+}
+
+return output;
+}
+
+async function readTensor(file,dataStart,t){
+const start=dataStart+t.data_offsets[0];
+const end=dataStart+t.data_offsets[1];
+
+if(start<0||end>file.size||end<=start)
+throw Error("权重文件偏移异常");
+
+const bytes=await file.slice(start,end).arrayBuffer();
+
+const expected=t.shape.reduce((a,b)=>a*b,1);
+
+if(bytes.byteLength!==expected*2)
+throw Error("BF16 张量字节数不匹配");
+
+return bf16ToFloat32(bytes);
+}
+
+function validateFinite(array,name){
+let bad=0;
+let min=Infinity;
+let max=-Infinity;
+let sum=0;
+
+for(let i=0;i<array.length;i++){
+const v=array[i];
+
+if(!Number.isFinite(v)){
+bad++;
+continue;
+}
+
+if(v<min)min=v;
+if(v>max)max=v;
+sum+=v;
+}
+
+return {
+bad,min,max,
+mean:sum/array.length,
+count:array.length,
+name
+};
+}
+
+function makeShader(tokens,inputDim,outputDim){
+return `
+struct Data {
+ values: array<f32>
+};
+
+@group(0) @binding(0)
+var<storage,read> inputData: Data;
+
+@group(0) @binding(1)
+var<storage,read> weightData: Data;
+
+@group(0) @binding(2)
+var<storage,read_write> outputData: Data;
+
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+
+ let outIndex=id.x;
+ let tokenIndex=id.y;
+
+ if(outIndex>=${outputDim}u || tokenIndex>=${tokens}u){
+   return;
+ }
+
+ var sum=0.0;
+
+ for(var k=0u;k<${inputDim}u;k=k+1u){
+   let x=inputData.values[tokenIndex*${inputDim}u+k];
+   let w=weightData.values[outIndex*${inputDim}u+k];
+   sum=sum+x*w;
+ }
+
+ outputData.values[tokenIndex*${outputDim}u+outIndex]=sum;
+}
+`;
+}
+
+async function gpuProjection(device,input,weight,tokens,inputDim,outputDim,label){
+
+const inputBytes=input.byteLength;
+const weightBytes=weight.byteLength;
+const outputCount=tokens*outputDim;
+const outputBytes=outputCount*4;
+
+const limit=device.limits.maxStorageBufferBindingSize;
+const maxBuffer=device.limits.maxBufferSize;
+
+for(const [name,size] of [
+["Input",inputBytes],
+["Weight",weightBytes],
+["Output",outputBytes]
+]){
+if(size>limit||size>maxBuffer){
+throw Error(name+" 超出 GPU Buffer 限制："+size);
+}
+}
+
+const usage=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST;
+
+const inputBuffer=device.createBuffer({
+size:inputBytes,usage
+});
+const weightBuffer=device.createBuffer({
+size:weightBytes,usage
+});
+const outputBuffer=device.createBuffer({
+size:outputBytes,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+});
+const readBuffer=device.createBuffer({
+size:outputBytes,
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+});
+
+try{
+
+device.queue.writeBuffer(inputBuffer,0,input);
+device.queue.writeBuffer(weightBuffer,0,weight);
+
+const shader=makeShader(
+tokens,inputDim,outputDim
+);
+
+const module=device.createShaderModule({
+code:shader
+});
+
+const info=await module.getCompilationInfo();
+
+const errors=info.messages.filter(
+m=>m.type==="error"
+);
+
+if(errors.length){
+throw Error("GPU Shader 编译失败："+errors.map(x=>x.message).join("; "));
+}
+
+const pipeline=device.createComputePipeline({
+layout:"auto",
+compute:{
+module,
+entryPoint:"main"
+}
+});
+
+const bindGroup=device.createBindGroup({
+layout:pipeline.getBindGroupLayout(0),
+entries:[
+{binding:0,resource:{buffer:inputBuffer}},
+{binding:1,resource:{buffer:weightBuffer}},
+{binding:2,resource:{buffer:outputBuffer}}
+]
+});
+
+const encoder=device.createCommandEncoder();
+const pass=encoder.beginComputePass();
+
+pass.setPipeline(pipeline);
+pass.setBindGroup(0,bindGroup);
+pass.dispatchWorkgroups(
+Math.ceil(outputDim/8),
+Math.ceil(tokens/8)
+);
+pass.end();
+
+encoder.copyBufferToBuffer(
+outputBuffer,0,readBuffer,0,outputBytes
+);
+
+device.queue.submit([encoder.finish()]);
+
+await device.queue.onSubmittedWorkDone();
+
+await readBuffer.mapAsync(GPUMapMode.READ);
+
+const copy=readBuffer.getMappedRange().slice(0);
+const result=new Float32Array(copy);
+
+readBuffer.unmap();
+
+const stats=validateFinite(result,label);
+
+log("PASS | "+label+" GPU 计算完成");
+log("输出维度："+tokens+" × "+outputDim);
+log("输出数值："+stats.count);
+log("NaN/Infinity："+stats.bad);
+log("最小值："+stats.min);
+log("最大值："+stats.max);
+log("平均值："+stats.mean);
+
+return result;
+
+}finally{
+inputBuffer.destroy();
+weightBuffer.destroy();
+outputBuffer.destroy();
+readBuffer.destroy();
+}
+}
+
+$("weight").addEventListener("change",e=>{
+weightFile=e.target.files[0]||null;
+
+status("weightStatus",weightFile?
+"已选择："+weightFile.name+
+"\n大小："+weightFile.size+" bytes":
+"等待选择 model.safetensors");
+});
+
+$("config").addEventListener("change",e=>{
+const files=[...e.target.files];
+
+configFile=files.find(f=>
+f.name==="config.json"||
+f.name==="text_config.json"
+)||null;
+
+status("configStatus",configFile?
+"已选择："+configFile.name:
+"未找到 config.json");
+});
+
+async function run(){
+
+if(busy)return;
+
+if(!weightFile){
+alert("请先选择 model.safetensors");
+return;
+}
+
+if(!configFile){
+alert("请先选择 config.json");
+return;
+}
+
+if(!navigator.gpu){
+alert("当前 Safari 没有提供 WebGPU。");
+return;
+}
+
+busy=true;
+$("start").disabled=true;
+$("log").textContent="";
+$("result").textContent="正在计算……";
+
+let device=null;
+
+try{
+
+log("========== DREAMLITE V6.129 ==========");
+log("平台：Safari WebGPU");
+log("权重："+weightFile.name);
+log("大小："+weightFile.size);
+
+const adapter=await navigator.gpu.requestAdapter({
+powerPreference:"high-performance"
+});
+
+if(!adapter)throw Error("无法取得 WebGPU Adapter");
+
+device=await adapter.requestDevice();
+
+log("PASS | WebGPU Adapter");
+
+const config=JSON.parse(await configFile.text());
+const cfg=config.text_config||config;
+
+if(cfg.hidden_size!==2048)
+throw Error("隐藏维度不是 2048");
+
+if(cfg.num_hidden_layers!==28)
+throw Error("Transformer 层数不是 28");
+
+if(cfg.num_attention_heads!==16||
+cfg.num_key_value_heads!==8)
+throw Error("Attention 配置不符合已审计架构");
+
+log("PASS | 模型配置");
+log("Hidden Size："+cfg.hidden_size);
+log("Attention Heads："+cfg.num_attention_heads);
+log("KV Heads："+cfg.num_key_value_heads);
+
+const parsed=await readHeader(weightFile);
+const header=parsed.header;
+const dataStart=parsed.dataStart;
+
+log("PASS | Safetensors Header 读取");
+log("Header 数据起点："+dataStart);
+
+const embeddingName=
+"model.language_model.embed_tokens.weight";
+
+const qName=
+"model.language_model.layers.0.self_attn.q_proj.weight";
+
+const kName=
+"model.language_model.layers.0.self_attn.k_proj.weight";
+
+const vName=
+"model.language_model.layers.0.self_attn.v_proj.weight";
+
+const embeddingTensor=getTensor(header,embeddingName);
+const qTensor=getTensor(header,qName);
+const kTensor=getTensor(header,kName);
+const vTensor=getTensor(header,vName);
+
+if(JSON.stringify(embeddingTensor.shape)!==
+JSON.stringify([151936,2048]))
+throw Error("Embedding Shape 不匹配");
+
+if(JSON.stringify(qTensor.shape)!==
+JSON.stringify([2048,2048]))
+throw Error("Q Shape 不匹配");
+
+if(JSON.stringify(kTensor.shape)!==
+JSON.stringify([1024,2048]))
+throw Error("K Shape 不匹配");
+
+if(JSON.stringify(vTensor.shape)!==
+JSON.stringify([1024,2048]))
+throw Error("V Shape 不匹配");
+
+log("PASS | Embedding 权重 Shape");
+log("PASS | Q 权重 Shape");
+log("PASS | K 权重 Shape");
+log("PASS | V 权重 Shape");
+
+log("\n========== EMBEDDING LOOKUP ==========");
+
+const input=new Float32Array(
+TOKEN_IDS.length*2048
+);
+
+for(let i=0;i<TOKEN_IDS.length;i++){
+
+const id=TOKEN_IDS[i];
+
+if(id<0||id>=embeddingTensor.shape[0])
+throw Error("Token ID 超出词汇表："+id);
+
+const rowStart=
+dataStart+
+embeddingTensor.data_offsets[0]+
+id*2048*2;
+
+const rowEnd=rowStart+2048*2;
+
+const bytes=await weightFile.slice(
+rowStart,rowEnd
+).arrayBuffer();
+
+const row=bf16ToFloat32(bytes);
+
+input.set(row,i*2048);
+}
+
+const embeddingStats=validateFinite(input,"Embedding");
+
+if(embeddingStats.bad!==0)
+throw Error("Embedding 出现 NaN 或 Infinity");
+
+log("PASS | 真实 BF16 Embedding 查表");
+log("Token 数量："+TOKEN_IDS.length);
+log("向量维度：2048");
+log("总数值："+input.length);
+log("NaN/Infinity："+embeddingStats.bad);
+
+log("\n========== REAL WEIGHT LOADING ==========");
+
+const qWeight=await readTensor(
+weightFile,dataStart,qTensor
+);
+
+log("PASS | Q 权重读取："+qWeight.length);
+
+const kWeight=await readTensor(
+weightFile,dataStart,kTensor
+);
+
+log("PASS | K 权重读取："+kWeight.length);
+
+const vWeight=await readTensor(
+weightFile,dataStart,vTensor
+);
+
+log("PASS | V 权重读取："+vWeight.length);
+
+for(const [name,array] of [
+["Q",qWeight],["K",kWeight],["V",vWeight]
+]){
+const s=validateFinite(array,name);
+
+if(s.bad!==0)
+throw Error(name+" 权重出现非有限数值");
+
+log("PASS | "+name+" 权重数值检查");
+}
+
+log("\n========== GPU Q PROJECTION ==========");
+
+const qOutput=await gpuProjection(
+device,input,qWeight,
+TOKEN_IDS.length,2048,2048,"Q Projection"
+);
+
+log("\n========== GPU K PROJECTION ==========");
+
+const kOutput=await gpuProjection(
+device,input,kWeight,
+TOKEN_IDS.length,2048,1024,"K Projection"
+);
+
+log("\n========== GPU V PROJECTION ==========");
+
+const vOutput=await gpuProjection(
+device,input,vWeight,
+TOKEN_IDS.length,2048,1024,"V Projection"
+);
+
+const qStats=validateFinite(qOutput,"Q");
+const kStats=validateFinite(kOutput,"K");
+const vStats=validateFinite(vOutput,"V");
+
+if(qStats.bad||kStats.bad||vStats.bad)
+throw Error("GPU 输出出现 NaN 或 Infinity");
+
+log("\n========== FINAL RESULT ==========");
+log("真实 Embedding：PASS");
+log("真实 Q 权重：PASS");
+log("真实 K 权重：PASS");
+log("真实 V 权重：PASS");
+log("iPhone WebGPU Q：PASS");
+log("iPhone WebGPU K：PASS");
+log("iPhone WebGPU V：PASS");
+
+log("\n注意：");
+log("尚未执行 Q/K Norm、RoPE 和 Attention。");
+log("尚未执行 MLP 和后续 27 层。");
+log("这不是完整 Text Encoder 输出。");
+
+$("result").innerHTML=
+'<span class="pass">V6.129 计算完成</span><br><br>'+
+'真实 Embedding：PASS<br>'+
+'真实 Q Projection：PASS<br>'+
+'真实 K Projection：PASS<br>'+
+'真实 V Projection：PASS<br>'+
+'GPU 输出 NaN/Infinity：0<br><br>'+
+'请保存完整日志并发回。';
+
+}catch(e){
+
+log("\n========== ERROR ==========");
+log(e.name+": "+e.message);
+
+$("result").innerHTML=
+'<span class="fail">计算未完成</span><br>'+
+e.name+": "+e.message;
+
+}finally{
+
+if(device){
+device.destroy();
+}
+
+busy=false;
+$("start").disabled=false;
+
+}
+
+}
+
+$("start").addEventListener("click",run);
+</script>
+</body>
+</html>
