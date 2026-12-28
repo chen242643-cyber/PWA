@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V7.1 本地模型核验</title>
+<style>
+:root{
+ --bg:#100f18;
+ --card:#1b1926;
+ --line:#393447;
+ --pink:#ff83bd;
+ --green:#71e0ad;
+ --red:#ff7373;
+ --muted:#aaa5b8;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;
+ padding:18px;
+ background:var(--bg);
+ color:#f5f1fa;
+ font:15px -apple-system,BlinkMacSystemFont,sans-serif;
+ line-height:1.6;
+}
+main{max-width:850px;margin:auto}
+h1{color:var(--pink);font-size:24px}
+h2{color:var(--pink);font-size:17px}
+.card{
+ background:var(--card);
+ border:1px solid var(--line);
+ border-radius:15px;
+ padding:15px;
+ margin:14px 0;
+}
+button,input{
+ width:100%;
+ padding:13px;
+ margin:7px 0;
+ border-radius:10px;
+ border:1px solid var(--line);
+ background:#292536;
+ color:white;
+ font-size:15px;
+}
+button{
+ background:var(--pink);
+ color:#241321;
+ border:0;
+ font-weight:700;
+}
+button:disabled{opacity:.4}
+pre{
+ white-space:pre-wrap;
+ word-break:break-word;
+ background:#0b0a10;
+ padding:13px;
+ border-radius:10px;
+ font-size:12px;
+ max-height:65vh;
+ overflow:auto;
+}
+.small{font-size:12px;color:var(--muted)}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+.progress{
+ height:9px;
+ background:#393447;
+ border-radius:20px;
+ overflow:hidden;
+}
+#bar{
+ width:0%;
+ height:100%;
+ background:var(--green);
+}
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>DreamLite V7.1</h1>
+<p>本地模型文件核验系统</p>
+
+<div class="card">
+<h2>一、读取模型清单</h2>
+<p class="small">
+自动读取 GitHub 上的 DreamLite Bucket Manifest。
+不会读取或暴露 Hugging Face Token。
+</p>
+<button id="loadManifest">读取 27 文件清单</button>
+<div id="manifestStatus" class="small">等待读取</div>
+</div>
+
+<div class="card">
+<h2>二、导入本地模型文件夹</h2>
+
+<p class="small">
+优先使用文件夹选择。如果 iPhone Safari 不支持，
+可以使用下面的多文件选择。
+</p>
+
+<label>选择模型文件夹</label>
+<input id="folder" type="file" webkitdirectory directory multiple>
+
+<label>或者选择多个模型文件</label>
+<input id="files" type="file" multiple>
+
+<button id="check">开始 V7.1 完整文件核验</button>
+
+<div class="progress">
+<div id="bar"></div>
+</div>
+
+<p id="progressText" class="small">等待导入</p>
+</div>
+
+<div class="card">
+<h2>三、核验结果</h2>
+<pre id="log">DreamLite V7.1 READY</pre>
+</div>
+
+<div class="card">
+<h2>四、报告操作</h2>
+<button id="copy" disabled>复制完整报告</button>
+<button id="save" disabled>保存 JSON 核验报告</button>
+</div>
+
+<div class="card">
+<h2>核验说明</h2>
+<p class="small">
+本页面检查本地文件是否齐全、文件大小是否匹配、
+Safetensors Header 是否有效、Tensor 偏移是否异常。
+</p>
+<p class="small">
+不会把 5GB 模型整体载入内存，不会上传模型文件，
+也不会将文件核验结果冒充成完整模型推理结果。
+</p>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+const MANIFEST_URL="./data/dreamlite-bucket-manifest.json";
+
+let manifest=null;
+let selected=[];
+let report="";
+let result=null;
+
+function out(s){
+ $("log").textContent+=s+"\n";
+}
+
+function bytes(n){
+ if(n<1024)return n+" B";
+ if(n<1048576)return (n/1024).toFixed(2)+" KB";
+ if(n<1073741824)return (n/1048576).toFixed(2)+" MB";
+ return (n/1073741824).toFixed(3)+" GB";
+}
+
+function pathOf(f){
+ return f.webkitRelativePath||f.name;
+}
+
+async function loadManifest(){
+
+ $("loadManifest").disabled=true;
+ $("manifestStatus").textContent="正在读取...";
+
+ try{
+
+  const r=await fetch(
+   MANIFEST_URL+"?t="+Date.now(),
+   {cache:"no-store"}
+  );
+
+  if(!r.ok){
+   throw Error("Manifest HTTP "+r.status);
+  }
+
+  const data=await r.json();
+
+  if(!Array.isArray(data.files)||!data.file_count){
+   throw Error("Manifest 格式不正确");
+  }
+
+  manifest=data;
+
+  $("manifestStatus").innerHTML=
+   '<span class="good">PASS</span> | '+
+   data.file_count+" 个文件 | "+
+   bytes(data.total_bytes);
+
+  out("Manifest 读取成功");
+  out("Bucket: "+data.bucket_id);
+  out("文件数量: "+data.file_count);
+  out("总大小: "+bytes(data.total_bytes));
+
+ }catch(e){
+
+  $("manifestStatus").textContent=
+   "读取失败："+e.message;
+
+  out("Manifest ERROR: "+e.message);
+
+ }finally{
+
+  $("loadManifest").disabled=false;
+
+ }
+}
+
+function collectFiles(){
+
+ const all=[
+  ...$("folder").files,
+  ...$("files").files
+ ];
+
+ const map=new Map();
+
+ for(const f of all){
+
+  const p=pathOf(f).replace(/\\/g,"/");
+
+  map.set(p+"|"+f.size,f);
+
+ }
+
+ selected=[...map.values()];
+
+}
+
+const dtypeBytes={
+ BOOL:1,
+ U8:1,
+ I8:1,
+ F8_E4M3:1,
+ F8_E5M2:1,
+ I16:2,
+ U16:2,
+ F16:2,
+ BF16:2,
+ I32:4,
+ U32:4,
+ F32:4,
+ I64:8,
+ U64:8,
+ F64:8
+};
+
+async function inspectSafetensors(file){
+
+ if(file.size<8){
+  throw Error("文件不足 8 字节");
+ }
+
+ const first=await file.slice(0,8).arrayBuffer();
+
+ const len=Number(
+  new DataView(first).getBigUint64(0,true)
+ );
+
+ if(!Number.isSafeInteger(len)||
+    len<2||
+    len>file.size-8||
+    len>64*1024*1024){
+
+  throw Error("Header 长度异常");
+
+ }
+
+ const raw=await file.slice(8,8+len).text();
+ const header=JSON.parse(raw);
+
+ const dataStart=8+len;
+ const intervals=[];
+
+ let valid=0;
+ let invalid=0;
+ let overlap=0;
+ let params=0;
+ let unknown=0;
+
+ const dtypes=new Set();
+
+ for(const [name,t] of Object.entries(header)){
+
+  if(name==="__metadata__")continue;
+
+  if(!t||
+     !Array.isArray(t.shape)||
+     !Array.isArray(t.data_offsets)||
+     t.data_offsets.length!==2){
+
+   invalid++;
+   continue;
+
+  }
+
+  if(t.shape.some(x=>
+   !Number.isSafeInteger(x)||x<0
+  )){
+
+   invalid++;
+   continue;
+
+  }
+
+  const unit=dtypeBytes[t.dtype];
+
+  if(!unit){
+   unknown++;
+   continue;
+  }
+
+  const count=t.shape.reduce((a,b)=>a*b,1);
+
+  if(!Number.isSafeInteger(count)){
+   invalid++;
+   continue;
+  }
+
+  const expected=count*unit;
+  const [a,b]=t.data_offsets;
+
+  if(!Number.isSafeInteger(a)||
+     !Number.isSafeInteger(b)||
+     a<0||b<a||
+     b>file.size-dataStart||
+     b-a!==expected){
+
+   invalid++;
+   continue;
+
+  }
+
+  valid++;
+  params+=count;
+  dtypes.add(t.dtype);
+
+  intervals.push([a,b]);
+
+ }
+
+ intervals.sort((a,b)=>a[0]-b[0]);
+
+ for(let i=1;i<intervals.length;i++){
+
+  if(intervals[i][0]<intervals[i-1][1]){
+   overlap++;
+  }
+
+ }
+
+ return {
+  headerBytes:len,
+  tensorCount:Object.keys(header).filter(
+   k=>k!=="__metadata__"
+  ).length,
+  valid,
+  invalid,
+  overlap,
+  unknown,
+  params,
+  dtypes:[...dtypes]
+ };
+
+}
+
+async function runAudit(){
+
+ $("check").disabled=true;
+ $("log").textContent="";
+ $("bar").style.width="0%";
+
+ try{
+
+  if(!manifest){
+   throw Error("请先读取 Manifest");
+  }
+
+  collectFiles();
+
+  if(!selected.length){
+   throw Error("请先导入模型文件");
+  }
+
+  out("========== DREAMLITE V7.1 ==========");
+  out("Manifest 文件数: "+manifest.file_count);
+  out("本地导入文件数: "+selected.length);
+  out("本地文件总大小: "+bytes(
+   selected.reduce((n,f)=>n+f.size,0)
+  ));
+
+  const local=new Map();
+
+  for(const f of selected){
+
+   const p=pathOf(f).replace(/\\/g,"/");
+
+   local.set(p,f);
+
+   // 多文件选择没有目录层级时，
+   // 允许按文件名进行辅助匹配。
+   if(!local.has(f.name)){
+    local.set(f.name,f);
+   }
+
+  }
+
+  const files=[];
+  const missing=[];
+  const sizeMismatch=[];
+  const safetensors=[];
+  const jsonErrors=[];
+
+  for(let i=0;i<manifest.files.length;i++){
+
+   const expected=manifest.files[i];
+
+   let f=local.get(expected.path);
+
+   if(!f){
+
+    const candidates=selected.filter(
+     x=>x.name===expected.name
+    );
+
+    if(candidates.length===1){
+     f=candidates[0];
+    }
+
+   }
+
+   if(!f){
+
+    missing.push(expected.path);
+
+    files.push({
+     path:expected.path,
+     status:"MISSING"
+    });
+
+    continue;
+
+   }
+
+   const item={
+    path:expected.path,
+    localName:f.name,
+    expectedSize:expected.size,
+    actualSize:f.size,
+    status:"PASS"
+   };
+
+   if(f.size!==expected.size){
+
+    item.status="SIZE_MISMATCH";
+    sizeMismatch.push(expected.path);
+
+   }
+
+   if(expected.path.endsWith(".json")){
+
+    try{
+
+     JSON.parse(await f.text());
+     item.jsonValid=true;
+
+    }catch(e){
+
+     item.jsonValid=false;
+     item.jsonError=e.message;
+     jsonErrors.push(expected.path);
+
+    }
+
+   }
+
+   if(expected.path.endsWith(".safetensors")){
+
+    out("检查权重头: "+expected.path);
+
+    try{
+
+     const h=await inspectSafetensors(f);
+
+     item.safetensors=h;
+
+     safetensors.push({
+      path:expected.path,
+      ...h
+     });
+
+     if(h.invalid||h.overlap||h.unknown){
+      item.status="HEADER_WARNING";
+     }
+
+    }catch(e){
+
+     item.status="HEADER_ERROR";
+     item.error=e.message;
+
+    }
+
+   }
+
+   files.push(item);
+
+   const pct=Math.round(
+    (i+1)/manifest.files.length*100
+   );
+
+   $("bar").style.width=pct+"%";
+
+   $("progressText").textContent=
+    "核验进度 "+(i+1)+"/"+
+    manifest.files.length+" ("+pct+"%)";
+
+  }
+
+  const required=[
+   "model_index.json",
+   "text_encoder/model.safetensors",
+   "unet/diffusion_pytorch_model.safetensors",
+   "vae/diffusion_pytorch_model.safetensors"
+  ];
+
+  const requiredMissing=required.filter(p=>
+   !files.some(f=>
+    f.path===p&&
+    f.status!=="MISSING"&&
+    f.status!=="SIZE_MISMATCH"&&
+    f.status!=="HEADER_ERROR"
+   )
+  );
+
+  const summary={
+   manifestFiles:manifest.file_count,
+   importedFiles:selected.length,
+   matchedFiles:files.filter(
+    f=>f.status!=="MISSING"
+   ).length,
+   missingFiles:missing.length,
+   sizeMismatch:sizeMismatch.length,
+   jsonErrors:jsonErrors.length,
+   safetensors:safetensors.length,
+   invalidTensorOffsets:safetensors.reduce(
+    (n,x)=>n+x.invalid,0
+   ),
+   tensorOverlaps:safetensors.reduce(
+    (n,x)=>n+x.overlap,0
+   ),
+   unknownDtypes:safetensors.reduce(
+    (n,x)=>n+x.unknown,0
+   ),
+   requiredMissing
+  };
+
+  const complete=
+   missing.length===0&&
+   sizeMismatch.length===0&&
+   jsonErrors.length===0&&
+   summary.invalidTensorOffsets===0&&
+   summary.tensorOverlaps===0&&
+   summary.unknownDtypes===0&&
+   requiredMissing.length===0;
+
+  result={
+   version:"DreamLite V7.1",
+   generatedAt:new Date().toISOString(),
+   note:"Local file audit only. No model inference executed.",
+   bucket:manifest.bucket_id,
+   summary,
+   files,
+   safetensors,
+   missing,
+   sizeMismatch,
+   jsonErrors
+  };
+
+  out("");
+  out("========== COMPONENT AUDIT ==========");
+
+  out((missing.length===0?"PASS":"FAIL")+
+   " | Missing files: "+missing.length);
+
+  out((sizeMismatch.length===0?"PASS":"FAIL")+
+   " | File size mismatch: "+sizeMismatch.length);
+
+  out((jsonErrors.length===0?"PASS":"FAIL")+
+   " | JSON errors: "+jsonErrors.length);
+
+  out("");
+  out("========== SAFETENSORS ==========");
+
+  for(const s of safetensors){
+
+   out(
+    s.path+
+    " | tensors="+s.tensorCount+
+    " | valid="+s.valid+
+    " | invalid="+s.invalid+
+    " | overlap="+s.overlap+
+    " | dtype="+s.dtypes.join(",")
+   );
+
+  }
+
+  out("");
+  out("========== SUMMARY ==========");
+
+  out("缺失文件: "+summary.missingFiles);
+  out("大小不匹配: "+summary.sizeMismatch);
+  out("JSON 错误: "+summary.jsonErrors);
+  out("Safetensors: "+summary.safetensors);
+  out("异常 Tensor 偏移: "+summary.invalidTensorOffsets);
+  out("Tensor 重叠: "+summary.tensorOverlaps);
+  out("未知数据类型: "+summary.unknownDtypes);
+
+  if(missing.length){
+
+   out("");
+   out("========== MISSING FILES ==========");
+
+   missing.forEach(p=>out("MISSING | "+p));
+
+  }
+
+  if(sizeMismatch.length){
+
+   out("");
+   out("========== SIZE MISMATCH ==========");
+
+   sizeMismatch.forEach(p=>out("MISMATCH | "+p));
+
+  }
+
+  out("");
+  out("V7.1 FILE AUDIT: "+(
+   complete?"PASS":"INCOMPLETE"
+  ));
+
+  out("");
+  out("重要：文件核验不等于模型推理成功。");
+  out("本次没有执行完整 Text Encoder、UNet、VAE 生图。");
+
+  report=$("log").textContent;
+
+  $("copy").disabled=false;
+  $("save").disabled=false;
+
+ }catch(e){
+
+  out("");
+  out("ERROR: "+(e.stack||e.message||String(e)));
+
+  report=$("log").textContent;
+
+  $("copy").disabled=false;
+
+ }finally{
+
+  $("check").disabled=false;
+
+ }
+
+}
+
+$("loadManifest").addEventListener(
+ "click",loadManifest
+);
+
+$("check").addEventListener(
+ "click",runAudit
+);
+
+$("copy").addEventListener(
+ "click",async()=>{
+
+  try{
+
+   await navigator.clipboard.writeText(
+    $("log").textContent
+   );
+
+   alert("报告已复制");
+
+  }catch(e){
+
+   alert("请长按报告手动复制");
+
+  }
+
+ }
+);
+
+$("save").addEventListener(
+ "click",()=>{
+
+  if(!result)return;
+
+  const blob=new Blob(
+   [JSON.stringify(result,null,2)],
+   {type:"application/json"}
+  );
+
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement("a");
+
+  a.href=url;
+  a.download="dreamlite-v7-1-audit.json";
+  a.click();
+
+  setTimeout(()=>URL.revokeObjectURL(url),2000);
+
+ }
+);
+
+loadManifest();
+</script>
+
+</body>
+</html>
