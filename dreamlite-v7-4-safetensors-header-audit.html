@@ -1,0 +1,908 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V7.4 权重结构审计</title>
+<style>
+:root{
+--bg:#100f18;
+--card:#1b1926;
+--line:#393447;
+--pink:#ff83bd;
+--green:#71e0ad;
+--red:#ff7373;
+--yellow:#ffd479;
+--muted:#aaa5b8
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:16px;background:var(--bg);
+color:#f5f1fa;font:15px -apple-system,sans-serif;
+line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h1,h2{color:var(--pink)}
+.card{
+background:var(--card);
+border:1px solid var(--line);
+border-radius:15px;padding:15px;margin:14px 0
+}
+button,input{
+width:100%;padding:13px;margin:7px 0;
+border-radius:10px;border:1px solid var(--line);
+background:#292536;color:white;font-size:15px
+}
+button{
+background:var(--pink);color:#241321;
+border:0;font-weight:bold
+}
+button:disabled{opacity:.4}
+pre{
+white-space:pre-wrap;word-break:break-word;
+background:#0b0a10;padding:13px;border-radius:10px;
+font-size:12px;max-height:65vh;overflow:auto
+}
+.small{font-size:12px;color:var(--muted)}
+.progress{
+height:9px;background:#393447;
+border-radius:20px;overflow:hidden
+}
+#bar{height:100%;width:0;background:var(--green)}
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>DreamLite V7.4</h1>
+<p>Safetensors 真实权重 Header 结构审计</p>
+
+<div class="card">
+<h2>一、读取模型清单</h2>
+<button id="load">读取 Manifest</button>
+<div id="status" class="small">正在读取</div>
+</div>
+
+<div class="card">
+<h2>二、导入模型 ZIP</h2>
+<input id="zipfile" type="file" accept=".zip,application/zip">
+<button id="check">开始 V7.4 完整结构检查</button>
+<div class="progress"><div id="bar"></div></div>
+<div id="progress" class="small">等待导入</div>
+</div>
+
+<div class="card">
+<h2>三、检查报告</h2>
+<pre id="log">DREAMLITE V7.4 READY</pre>
+</div>
+
+<div class="card">
+<button id="copy" disabled>复制报告</button>
+<button id="save" disabled>保存 JSON 报告</button>
+</div>
+
+<div class="card">
+<p class="small">
+本工具只读取 Safetensors Header，不会完整解压大型权重。
+检查内容包括 Tensor 名称、Shape、dtype、数据偏移、
+数据长度、越界和重叠。
+Header 通过不代表模型已经完成推理。
+</p>
+</div>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.57/dist/zip.min.js"></script>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const MANIFEST="./data/dreamlite-bucket-manifest.json";
+
+let manifest=null;
+let report=null;
+
+const clean=s=>String(s||"")
+.replace(/\\/g,"/")
+.replace(/^\.\//,"")
+.replace(/^\/+/,"");
+
+const fmt=n=>n<1024?n+" B":
+n<1048576?(n/1024).toFixed(2)+" KB":
+n<1073741824?(n/1048576).toFixed(2)+" MB":
+(n/1073741824).toFixed(3)+" GiB";
+
+function say(s){
+$("log").textContent+=s+"\n";
+}
+
+function progress(a,b){
+const p=b?Math.round(a/b*100):0;
+$("bar").style.width=p+"%";
+$("progress").textContent=
+"检查进度 "+a+"/"+b+" ("+p+"%)";
+}
+
+async function loadManifest(){
+
+$("load").disabled=true;
+
+try{
+
+const r=await fetch(
+MANIFEST+"?t="+Date.now(),
+{cache:"no-store"}
+);
+
+if(!r.ok)throw Error("HTTP "+r.status);
+
+const d=await r.json();
+
+if(!Array.isArray(d.files))
+throw Error("Manifest 格式错误");
+
+manifest=d;
+
+$("status").textContent=
+"PASS | "+d.file_count+
+" 个文件 | "+fmt(d.total_bytes);
+
+$("log").textContent=
+"DREAMLITE V7.4 READY\n"+
+"Manifest: PASS\n"+
+"Bucket: "+d.bucket_id+"\n"+
+"文件数量: "+d.file_count+"\n";
+
+}catch(e){
+
+$("status").textContent="读取失败："+e.message;
+say("MANIFEST ERROR: "+e.message);
+
+}finally{
+
+$("load").disabled=false;
+
+}
+
+}
+
+function isJunk(p){
+
+return p.split("/").some(x=>
+x==="__MACOSX"||x.startsWith("._")
+)||p===".DS_Store";
+
+}
+
+function normalizePath(original,expected){
+
+const p=clean(original);
+
+if(isJunk(p))return null;
+
+if(expected.has(p))return p;
+
+const parts=p.split("/");
+
+for(let i=1;i<parts.length;i++){
+
+const tail=parts.slice(i).join("/");
+
+if(expected.has(tail))return tail;
+
+}
+
+const aliases=[
+[/gitattributes$/,".gitattributes"],
+[/README\.md\.md$/,"README.md"],
+[/merges\.txt\.txt$/,"merges.txt"]
+];
+
+for(const [re,repl] of aliases){
+
+const q=p.replace(re,repl);
+const a=q.split("/");
+
+for(let i=0;i<a.length;i++){
+
+const tail=a.slice(i).join("/");
+
+if(expected.has(tail))return tail;
+
+}
+
+}
+
+return null;
+
+}
+
+/*
+ * 只读取 Safetensors 文件开头。
+ * 达到 8 + header_length 后主动终止解压流。
+ * 不会把整个权重写入内存。
+ */
+async function readSafetensorsHeader(entry){
+
+const MAX_HEADER=64*1024*1024;
+
+let first8=new Uint8Array(8);
+let firstCount=0;
+
+let headerLength=null;
+let targetLength=null;
+
+let parts=[];
+let total=0;
+
+const STOP={reason:"HEADER_CAPTURE_COMPLETE"};
+
+let complete=false;
+
+const writable=new WritableStream({
+
+write(chunk){
+
+if(!(chunk instanceof Uint8Array))
+chunk=new Uint8Array(chunk);
+
+let pos=0;
+
+if(firstCount<8){
+
+const take=Math.min(8-firstCount,chunk.length);
+
+first8.set(chunk.subarray(0,take),firstCount);
+
+firstCount+=take;
+pos+=take;
+
+if(firstCount===8){
+
+const dv=new DataView(
+first8.buffer,
+first8.byteOffset,
+8
+);
+
+const lengthBig=dv.getBigUint64(0,true);
+
+if(lengthBig>BigInt(MAX_HEADER))
+throw Error("Header 超过 64MB 安全上限");
+
+headerLength=Number(lengthBig);
+targetLength=8+headerLength;
+
+if(headerLength<2)
+throw Error("Header 长度异常");
+
+}
+
+}
+
+if(targetLength!==null&&pos<chunk.length){
+
+const need=targetLength-total;
+const take=Math.min(need,chunk.length-pos);
+
+if(take>0){
+
+parts.push(chunk.slice(pos,pos+take));
+total+=take;
+
+}
+
+}
+
+if(targetLength!==null&&total>=headerLength){
+
+complete=true;
+throw STOP;
+
+}
+
+},
+
+close(){}
+
+});
+
+try{
+
+await entry.getData(writable);
+
+}catch(e){
+
+if(e!==STOP&&e!==STOP.reason){
+
+if(!complete)throw e;
+
+}
+
+}
+
+if(firstCount!==8)
+throw Error("文件不足 8 bytes，无法读取 Header 长度");
+
+if(!complete)
+throw Error("Header 未完整读取");
+
+const headerBytes=new Uint8Array(headerLength);
+
+let offset=0;
+
+for(const p of parts){
+
+const take=Math.min(p.length,headerLength-offset);
+
+headerBytes.set(p.subarray(0,take),offset);
+
+offset+=take;
+
+if(offset>=headerLength)break;
+
+}
+
+if(offset!==headerLength)
+throw Error("Header 数据长度不完整");
+
+const text=new TextDecoder("utf-8",{fatal:true})
+.decode(headerBytes);
+
+const json=JSON.parse(text);
+
+return {
+header:json,
+headerLength,
+prefixLength:8+headerLength
+};
+
+}
+
+/*
+ * Safetensors dtype 字节数
+ */
+const DTYPE_BYTES={
+
+BOOL:1,
+U8:1,
+I8:1,
+
+F8_E4M3:1,
+F8_E4M3FN:1,
+F8_E4M3FNUZ:1,
+F8_E5M2:1,
+F8_E5M2FNUZ:1,
+
+I16:2,
+U16:2,
+F16:2,
+BF16:2,
+
+I32:4,
+U32:4,
+F32:4,
+
+I64:8,
+U64:8,
+F64:8
+
+};
+
+/*
+ * 检查 Tensor 结构、偏移、数据长度
+ */
+function auditHeader(parsed,fileSize){
+
+const header=parsed.header;
+const dataStart=parsed.prefixLength;
+const dataSize=fileSize-dataStart;
+
+if(dataSize<0)
+throw Error("Header 长度超过文件大小");
+
+const names=Object.keys(header)
+.filter(k=>k!=="__metadata__");
+
+const intervals=[];
+const dtypeCount={};
+const samples=[];
+
+let invalid=0;
+let unknown=0;
+let overlap=0;
+let outOfBounds=0;
+let shapeErrors=0;
+let lengthErrors=0;
+
+let totalTensorBytes=0n;
+
+for(const name of names){
+
+const t=header[name];
+
+if(!t||typeof t!=="object"){
+
+invalid++;
+continue;
+
+}
+
+const dtype=String(t.dtype||"");
+const shape=t.shape;
+const offsets=t.data_offsets;
+
+if(!Array.isArray(shape)||
+!Array.isArray(offsets)||
+offsets.length!==2){
+
+invalid++;
+shapeErrors++;
+continue;
+
+}
+
+if(!Number.isInteger(offsets[0])||
+!Number.isInteger(offsets[1])||
+offsets[0]<0||
+offsets[1]<offsets[0]){
+
+invalid++;
+shapeErrors++;
+continue;
+
+}
+
+let elements=1n;
+
+try{
+
+for(const dim of shape){
+
+if(!Number.isSafeInteger(dim)||dim<0)
+throw Error("Invalid shape");
+
+elements*=BigInt(dim);
+
+}
+
+}catch(e){
+
+invalid++;
+shapeErrors++;
+continue;
+
+}
+
+const bytesPerElement=DTYPE_BYTES[dtype];
+
+if(!bytesPerElement){
+
+unknown++;
+continue;
+
+}
+
+const expectedBytes=
+elements*BigInt(bytesPerElement);
+
+const actualBytes=
+BigInt(offsets[1]-offsets[0]);
+
+if(expectedBytes!==actualBytes){
+
+invalid++;
+lengthErrors++;
+
+}
+
+if(offsets[1]>dataSize){
+
+invalid++;
+outOfBounds++;
+
+}
+
+totalTensorBytes+=actualBytes;
+
+intervals.push({
+
+name,
+start:offsets[0],
+end:offsets[1]
+
+});
+
+dtypeCount[dtype]=(dtypeCount[dtype]||0)+1;
+
+if(samples.length<15){
+
+samples.push({
+
+name,
+dtype,
+shape,
+offsets,
+bytes:actualBytes.toString()
+
+});
+
+}
+
+}
+
+intervals.sort((a,b)=>a.start-b.start);
+
+for(let i=1;i<intervals.length;i++){
+
+if(intervals[i].start<intervals[i-1].end){
+
+overlap++;
+
+}
+
+}
+
+const result={
+
+tensorCount:names.length,
+dtypeCount,
+invalid,
+unknown,
+overlap,
+outOfBounds,
+shapeErrors,
+lengthErrors,
+dataSize,
+totalTensorBytes:totalTensorBytes.toString(),
+samples,
+intervalCount:intervals.length
+
+};
+
+result.pass=
+invalid===0&&
+unknown===0&&
+overlap===0&&
+outOfBounds===0&&
+shapeErrors===0&&
+lengthErrors===0;
+
+return result;
+
+}
+
+async function inspectWeight(path,entry,expectedSize){
+
+say("");
+say("========== "+path+" ==========");
+
+const actualSize=Number(entry.uncompressedSize)||0;
+
+say("ZIP 解压后大小: "+actualSize);
+say("Manifest 大小: "+expectedSize);
+
+if(actualSize!==expectedSize){
+
+say("FAIL | 文件大小不匹配");
+
+return {
+path,
+pass:false,
+error:"文件大小不匹配"
+};
+
+}
+
+try{
+
+const captured=await readSafetensorsHeader(entry);
+
+const audit=auditHeader(
+captured,
+actualSize
+);
+
+say("PASS | Header 成功读取");
+say("Header 长度: "+captured.headerLength+" bytes");
+say("Tensor 数量: "+audit.tensorCount);
+say("数据区大小: "+fmt(audit.dataSize));
+say("Tensor dtype: "+JSON.stringify(audit.dtypeCount));
+say("无效 Tensor: "+audit.invalid);
+say("未知 dtype: "+audit.unknown);
+say("Shape 错误: "+audit.shapeErrors);
+say("数据长度错误: "+audit.lengthErrors);
+say("越界 Tensor: "+audit.outOfBounds);
+say("Tensor 重叠: "+audit.overlap);
+
+say(
+audit.pass?
+"PASS | Safetensors Header 结构检查":
+"FAIL | Safetensors Header 结构异常"
+);
+
+return {
+path,
+pass:audit.pass,
+headerLength:captured.headerLength,
+...audit
+};
+
+}catch(e){
+
+say("FAIL | Header 读取失败: "+e.message);
+
+return {
+path,
+pass:false,
+error:e.message
+};
+
+}
+
+}
+
+async function run(){
+
+$("check").disabled=true;
+$("copy").disabled=true;
+$("save").disabled=true;
+
+$("log").textContent="";
+$("bar").style.width="0%";
+
+let reader=null;
+
+try{
+
+if(!manifest)
+throw Error("请先读取 Manifest");
+
+const zipFile=$("zipfile").files[0];
+
+if(!zipFile)
+throw Error("请选择 ZIP");
+
+if(!window.zip)
+throw Error("ZIP 库未加载，请刷新页面");
+
+reader=new zip.ZipReader(
+new zip.BlobReader(zipFile)
+);
+
+const entries=await reader.getEntries();
+
+const expected=new Map(
+manifest.files.map(f=>[clean(f.path),f])
+);
+
+const expectedSet=new Set(expected.keys());
+
+const found=new Map();
+
+for(const e of entries){
+
+if(e.directory)continue;
+
+const p=normalizePath(e.filename,expectedSet);
+
+if(!p)continue;
+
+if(!found.has(p)){
+
+found.set(p,e);
+
+}
+
+}
+
+say("========== DREAMLITE V7.4 ==========");
+say("ZIP: "+zipFile.name);
+say("Manifest 文件: "+manifest.file_count);
+say("成功匹配: "+found.size);
+
+const missing=[];
+
+for(const p of expected.keys()){
+
+if(!found.has(p))missing.push(p);
+
+}
+
+say("缺失文件: "+missing.length);
+
+const weightPaths=[
+
+"text_encoder/model.safetensors",
+"unet/diffusion_pytorch_model.safetensors",
+"vae/diffusion_pytorch_model.safetensors"
+
+];
+
+const results=[];
+
+for(let i=0;i<weightPaths.length;i++){
+
+const p=weightPaths[i];
+const e=found.get(p);
+const expectedFile=expected.get(p);
+
+progress(i,weightPaths.length);
+
+if(!e){
+
+say("MISSING | "+p);
+
+results.push({
+path:p,
+pass:false,
+error:"ZIP 中缺少文件"
+});
+
+continue;
+
+}
+
+const result=await inspectWeight(
+p,
+e,
+expectedFile.size
+);
+
+results.push(result);
+
+progress(i+1,weightPaths.length);
+
+}
+
+const allWeightsPass=
+results.length===3&&
+results.every(x=>x.pass);
+
+const requiredMissing=[
+...missing
+];
+
+const allFilesPresent=
+requiredMissing.length===0;
+
+report={
+
+version:"DreamLite V7.4",
+
+generatedAt:new Date().toISOString(),
+
+bucket:manifest.bucket_id,
+
+zipName:zipFile.name,
+
+summary:{
+
+manifestFiles:manifest.file_count,
+matchedFiles:found.size,
+missingFiles:missing.length,
+
+weightFiles:results.length,
+
+weightHeaderPass:results.filter(x=>x.pass).length,
+
+weightHeaderFail:results.filter(x=>!x.pass).length,
+
+allFilesPresent,
+allWeightsPass
+
+},
+
+missing,
+
+weights:results,
+
+note:
+"Safetensors header audit only. No complete model inference was performed."
+
+};
+
+say("");
+say("========== FINAL SUMMARY ==========");
+
+say("Manifest 文件: "+manifest.file_count);
+say("匹配文件: "+found.size);
+say("缺失文件: "+missing.length);
+
+say("权重文件检查: "+results.length);
+say("Header 通过: "+results.filter(x=>x.pass).length);
+say("Header 失败: "+results.filter(x=>!x.pass).length);
+
+say("");
+
+say(
+allFilesPresent?
+"PASS | 模型文件清单完整":
+"FAIL | 模型文件不完整"
+);
+
+say(
+allWeightsPass?
+"PASS | 三个 Safetensors Header 检查通过":
+"FAIL | Safetensors Header 检查未全部通过"
+);
+
+say("");
+say("注意：Header 通过不代表完整推理成功。");
+say("Text Encoder、UNet、VAE 完整推理尚未执行。");
+
+$("copy").disabled=false;
+$("save").disabled=false;
+
+}catch(e){
+
+say("ERROR: "+(e.stack||e.message));
+
+$("copy").disabled=false;
+
+}finally{
+
+if(reader){
+
+try{
+await reader.close();
+}catch(e){}
+
+}
+
+$("check").disabled=false;
+
+}
+
+}
+
+$("load").addEventListener("click",loadManifest);
+$("check").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+
+try{
+
+await navigator.clipboard.writeText(
+$("log").textContent
+);
+
+alert("报告已复制");
+
+}catch(e){
+
+alert("请长按报告手动复制");
+
+}
+
+});
+
+$("save").addEventListener("click",()=>{
+
+if(!report)return;
+
+const blob=new Blob(
+[JSON.stringify(report,null,2)],
+{type:"application/json"}
+);
+
+const url=URL.createObjectURL(blob);
+
+const a=document.createElement("a");
+
+a.href=url;
+a.download="dreamlite-v7-4-header-audit.json";
+a.click();
+
+setTimeout(()=>URL.revokeObjectURL(url),3000);
+
+});
+
+loadManifest();
+
+</script>
+</body>
+</html>
