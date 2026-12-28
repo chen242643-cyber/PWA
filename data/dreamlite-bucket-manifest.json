@@ -1,0 +1,183 @@
+{
+  "schema_version": 1,
+  "project": "DreamLite",
+  "bucket_id": "miliwanzi0615/DreamLite-mobile-bucket",
+  "authenticated_listing": true,
+  "generated_at": "2026-12-28T13:51:48.750588+00:00",
+  "file_count": 27,
+  "total_bytes": 5071894905,
+  "total_gib": 4.724,
+  "components": [
+    "processor",
+    "root",
+    "scheduler",
+    "text_encoder",
+    "tokenizer",
+    "unet",
+    "vae"
+  ],
+  "files": [
+    {
+      "path": ".gitattributes",
+      "name": ".gitattributes",
+      "component": "root",
+      "size": 1641
+    },
+    {
+      "path": "README.md",
+      "name": "README.md",
+      "component": "root",
+      "size": 1271
+    },
+    {
+      "path": "model_index.json",
+      "name": "model_index.json",
+      "component": "root",
+      "size": 525
+    },
+    {
+      "path": "processor/added_tokens.json",
+      "name": "added_tokens.json",
+      "component": "processor",
+      "size": 707
+    },
+    {
+      "path": "processor/chat_template.jinja",
+      "name": "chat_template.jinja",
+      "component": "processor",
+      "size": 5292
+    },
+    {
+      "path": "processor/merges.txt",
+      "name": "merges.txt",
+      "component": "processor",
+      "size": 1671853
+    },
+    {
+      "path": "processor/preprocessor_config.json",
+      "name": "preprocessor_config.json",
+      "component": "processor",
+      "size": 782
+    },
+    {
+      "path": "processor/special_tokens_map.json",
+      "name": "special_tokens_map.json",
+      "component": "processor",
+      "size": 613
+    },
+    {
+      "path": "processor/tokenizer.json",
+      "name": "tokenizer.json",
+      "component": "processor",
+      "size": 11422654
+    },
+    {
+      "path": "processor/tokenizer_config.json",
+      "name": "tokenizer_config.json",
+      "component": "processor",
+      "size": 5445
+    },
+    {
+      "path": "processor/video_preprocessor_config.json",
+      "name": "video_preprocessor_config.json",
+      "component": "processor",
+      "size": 817
+    },
+    {
+      "path": "processor/vocab.json",
+      "name": "vocab.json",
+      "component": "processor",
+      "size": 2776833
+    },
+    {
+      "path": "scheduler/scheduler_config.json",
+      "name": "scheduler_config.json",
+      "component": "scheduler",
+      "size": 481
+    },
+    {
+      "path": "text_encoder/config.json",
+      "name": "config.json",
+      "component": "text_encoder",
+      "size": 1546
+    },
+    {
+      "path": "text_encoder/generation_config.json",
+      "name": "generation_config.json",
+      "component": "text_encoder",
+      "size": 213
+    },
+    {
+      "path": "text_encoder/model.safetensors",
+      "name": "model.safetensors",
+      "component": "text_encoder",
+      "size": 4255140312
+    },
+    {
+      "path": "tokenizer/added_tokens.json",
+      "name": "added_tokens.json",
+      "component": "tokenizer",
+      "size": 707
+    },
+    {
+      "path": "tokenizer/chat_template.jinja",
+      "name": "chat_template.jinja",
+      "component": "tokenizer",
+      "size": 5292
+    },
+    {
+      "path": "tokenizer/merges.txt",
+      "name": "merges.txt",
+      "component": "tokenizer",
+      "size": 1671853
+    },
+    {
+      "path": "tokenizer/special_tokens_map.json",
+      "name": "special_tokens_map.json",
+      "component": "tokenizer",
+      "size": 613
+    },
+    {
+      "path": "tokenizer/tokenizer.json",
+      "name": "tokenizer.json",
+      "component": "tokenizer",
+      "size": 11422654
+    },
+    {
+      "path": "tokenizer/tokenizer_config.json",
+      "name": "tokenizer_config.json",
+      "component": "tokenizer",
+      "size": 5404
+    },
+    {
+      "path": "tokenizer/vocab.json",
+      "name": "vocab.json",
+      "component": "tokenizer",
+      "size": 2776833
+    },
+    {
+      "path": "unet/config.json",
+      "name": "config.json",
+      "component": "unet",
+      "size": 1972
+    },
+    {
+      "path": "unet/diffusion_pytorch_model.safetensors",
+      "name": "diffusion_pytorch_model.safetensors",
+      "component": "unet",
+      "size": 780074688
+    },
+    {
+      "path": "vae/config.json",
+      "name": "config.json",
+      "component": "vae",
+      "size": 634
+    },
+    {
+      "path": "vae/diffusion_pytorch_model.safetensors",
+      "name": "diffusion_pytorch_model.safetensors",
+      "component": "vae",
+      "size": 4903270
+    }
+  ]
+}
