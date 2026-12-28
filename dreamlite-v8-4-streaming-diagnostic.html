@@ -1,0 +1,889 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V8.4</title>
+<style>
+:root{
+--bg:#100f18;--panel:#1b1926;
+--pink:#ff83bd;--violet:#a78bfa;
+--green:#62e6a5;--red:#ff7777;
+--yellow:#ffd479;--text:#f4efff;--muted:#aaa2bd
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:16px;background:var(--bg);
+color:var(--text);font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:780px;margin:auto}
+h1{color:var(--pink);font-size:25px}
+.card{
+background:var(--panel);border:1px solid #383246;
+border-radius:14px;padding:15px;margin:13px 0
+}
+.small{font-size:12px;color:var(--muted);line-height:1.7}
+.big{font-size:19px;font-weight:800}
+button,.filebtn{
+display:block;width:100%;padding:15px;border:0;
+border-radius:10px;background:linear-gradient(110deg,var(--pink),var(--violet));
+color:#180f20;font-size:15px;font-weight:700;
+text-align:center;margin-top:10px
+}
+button:disabled{opacity:.4}
+.filebtn input{display:none}
+progress{width:100%;height:12px;accent-color:var(--pink)}
+.item{
+display:flex;justify-content:space-between;gap:10px;
+padding:9px 0;border-bottom:1px solid #383246;
+font-size:12px;overflow-wrap:anywhere
+}
+.item:last-child{border:0}
+.status{font-weight:700;text-align:right;max-width:65%}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.warn{color:var(--yellow)}
+.info{color:var(--violet)}
+#log{
+white-space:pre-wrap;overflow-wrap:anywhere;
+background:#100e17;padding:12px;border-radius:10px;
+font-size:11px;line-height:1.6;min-height:120px
+}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V8.4</h1>
+<div class="small">
+大型 ZIP 分块读取 · Deflate 流式解压 · Safetensors · BF16 · WebGPU<br>
+不上传模型，不使用 API，不解压整个 Text Encoder。
+</div>
+
+<div class="card">
+<div class="big" id="overall">等待检测</div>
+<div class="small" id="summary">选择已有模型 ZIP。</div>
+
+<label class="filebtn">
+选择现有 ZIP
+<input id="zip" type="file" accept=".zip,application/zip">
+</label>
+
+<div class="small" id="filename">尚未选择文件</div>
+<progress id="progress" value="0" max="100"></progress>
+<div class="small" id="progressText">等待开始</div>
+
+<button id="start" disabled>开始 V8.4 完整诊断</button>
+<button id="copy" disabled>复制完整报告</button>
+</div>
+
+<div class="card"><h3>ZIP 文件诊断</h3><div id="zipResults"></div></div>
+<div class="card"><h3>Text Encoder 深度诊断</h3><div id="textResults"></div></div>
+<div class="card"><h3>UNet / VAE 权重</h3><div id="modelResults"></div></div>
+<div class="card"><h3>BF16 / FP16 检测</h3><div id="precisionResults"></div></div>
+<div class="card"><h3>WebGPU 分块测试</h3><div id="gpuResults"></div></div>
+<div class="card"><h3>内存与存储</h3><div id="memoryResults"></div></div>
+<div class="card"><h3>完整检测日志</h3><div id="log">DREAMLITE V8.4 READY</div></div>
+
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const report=[];
+const result={};
+const modelInfo={};
+
+let zipFile=null;
+let zipEntries=[];
+
+const TARGETS={
+text:"text_encoder/model.safetensors",
+unet:"unet/diffusion_pytorch_model.safetensors",
+vae:"vae/diffusion_pytorch_model.safetensors"
+};
+
+function log(s){
+report.push(String(s));
+$("log").textContent=report.join("\n");
+}
+
+function row(target,name,value,state="info"){
+const d=document.createElement("div");
+d.className="item";
+const a=document.createElement("span");
+const b=document.createElement("span");
+a.textContent=name;
+b.textContent=value;
+b.className="status "+state;
+d.append(a,b);
+$(target).appendChild(d);
+}
+
+function progress(n,s){
+$("progress").value=n;
+$("progressText").textContent=s;
+}
+
+function bytes(n){
+if(!Number.isFinite(n))return "未知";
+const u=["B","KB","MB","GB","TB"];
+let i=0;
+while(n>=1024&&i<u.length-1){n/=1024;i++}
+return n.toFixed(2)+" "+u[i];
+}
+
+function u16(v,p){return v.getUint16(p,true)}
+function u32(v,p){return v.getUint32(p,true)}
+
+function u64(v,p){
+const n=v.getBigUint64(p,true);
+if(n>BigInt(Number.MAX_SAFE_INTEGER))
+throw Error("ZIP64 偏移超过安全整数范围");
+return Number(n);
+}
+
+function setResult(k,v){
+result[k]=v;
+log(k+": "+v);
+}
+
+function findEOCD(buf){
+const v=new DataView(buf);
+const min=Math.max(0,buf.byteLength-65557);
+for(let p=buf.byteLength-22;p>=min;p--){
+if(u32(v,p)===0x06054b50){
+const c=u16(v,p+20);
+if(p+22+c===buf.byteLength)return p;
+}
+}
+throw Error("找不到 ZIP EOCD");
+}
+
+async function parseZIP(file){
+const tailSize=Math.min(file.size,1024*1024);
+const tail=await file.slice(file.size-tailSize).arrayBuffer();
+const tv=new DataView(tail);
+const eocd=findEOCD(tail);
+const absoluteEOCD=file.size-tailSize+eocd;
+
+let count=u16(tv,eocd+10);
+let cdSize=u32(tv,eocd+12);
+let cdOffset=u32(tv,eocd+16);
+
+const zip64=count===0xffff||
+cdSize===0xffffffff||cdOffset===0xffffffff;
+
+if(zip64){
+const locator=await file.slice(absoluteEOCD-20,absoluteEOCD).arrayBuffer();
+const lv=new DataView(locator);
+if(u32(lv,0)!==0x07064b50)throw Error("ZIP64 Locator 无效");
+
+const zoff=u64(lv,8);
+const zb=await file.slice(zoff,zoff+56).arrayBuffer();
+const zv=new DataView(zb);
+if(u32(zv,0)!==0x06064b50)throw Error("ZIP64 EOCD 无效");
+
+count=u64(zv,32);
+cdSize=u64(zv,40);
+cdOffset=u64(zv,48);
+}
+
+if(count>100000)throw Error("ZIP 条目数量异常");
+if(cdOffset+cdSize>file.size)throw Error("中央目录超出 ZIP 范围");
+
+const cd=await file.slice(cdOffset,cdOffset+cdSize).arrayBuffer();
+const v=new DataView(cd);
+const decoder=new TextDecoder("utf-8");
+const entries=[];
+let p=0;
+
+for(let i=0;i<count;i++){
+if(p+46>cd.byteLength)throw Error("中央目录不完整");
+if(u32(v,p)!==0x02014b50)throw Error("中央目录签名错误");
+
+const flags=u16(v,p+8);
+const method=u16(v,p+10);
+let compressed=u32(v,p+20);
+let uncompressed=u32(v,p+24);
+const nameLen=u16(v,p+28);
+const extraLen=u16(v,p+30);
+const commentLen=u16(v,p+32);
+let localOffset=u32(v,p+42);
+
+const name=decoder.decode(new Uint8Array(cd,p+46,nameLen));
+const extraStart=p+46+nameLen;
+const extraEnd=extraStart+extraLen;
+
+if(extraEnd+commentLen>cd.byteLength)throw Error("ZIP Extra 越界");
+
+if(compressed===0xffffffff||
+uncompressed===0xffffffff||
+localOffset===0xffffffff){
+
+let q=extraStart,found=false;
+
+while(q+4<=extraEnd){
+const id=u16(v,q),len=u16(v,q+2);
+q+=4;
+if(q+len>extraEnd)throw Error("ZIP Extra 长度异常");
+
+if(id===1){
+let z=q,end=q+len;
+
+if(uncompressed===0xffffffff){
+if(z+8>end)throw Error("ZIP64 uncompressed 缺失");
+uncompressed=u64(v,z);z+=8;
+}
+if(compressed===0xffffffff){
+if(z+8>end)throw Error("ZIP64 compressed 缺失");
+compressed=u64(v,z);z+=8;
+}
+if(localOffset===0xffffffff){
+if(z+8>end)throw Error("ZIP64 offset 缺失");
+localOffset=u64(v,z);z+=8;
+}
+found=true;break;
+}
+q+=len;
+}
+if(!found)throw Error("ZIP64 Extra 不存在");
+}
+
+entries.push({name,flags,method,compressed,uncompressed,localOffset});
+p=extraEnd+commentLen;
+}
+
+return {entries,zip64,cdSize,cdOffset};
+}
+
+function normalizePath(p){
+return p.replace(/\\/g,"/").replace(/^\/+/,"");
+}
+
+function findEntry(path){
+const wanted=normalizePath(path).toLowerCase();
+let e=zipEntries.find(x=>normalizePath(x.name).toLowerCase()===wanted);
+if(e)return e;
+return zipEntries.find(x=>normalizePath(x.name).toLowerCase().endsWith("/"+wanted));
+}
+
+async function localInfo(entry){
+const b=await zipFile.slice(entry.localOffset,entry.localOffset+30).arrayBuffer();
+if(b.byteLength!==30)throw Error("Local Header 不完整");
+
+const v=new DataView(b);
+if(u32(v,0)!==0x04034b50)throw Error("Local Header 签名错误");
+
+const flags=u16(v,6);
+const method=u16(v,8);
+const nameLen=u16(v,26);
+const extraLen=u16(v,28);
+const dataOffset=entry.localOffset+30+nameLen+extraLen;
+
+if(dataOffset+entry.compressed>zipFile.size)
+throw Error("压缩数据超出 ZIP 文件范围");
+
+return {flags,method,nameLen,extraLen,dataOffset};
+}
+
+/*
+ * V8.4 核心修复：
+ * 不再使用 Blob.stream() 直接读取整个大型压缩文件。
+ * 改成 1MB Blob.slice()，逐块读取并送入解压流。
+ */
+function makeChunkStream(blob,chunkSize=1024*1024){
+let offset=0;
+return new ReadableStream({
+async pull(controller){
+try{
+if(offset>=blob.size){
+controller.close();
+return;
+}
+const end=Math.min(offset+chunkSize,blob.size);
+const part=blob.slice(offset,end);
+const buffer=await part.arrayBuffer();
+offset=end;
+controller.enqueue(new Uint8Array(buffer));
+}catch(e){
+controller.error(e);
+}
+}
+});
+}
+
+async function readDeflatePrefix(blob,length){
+if(typeof DecompressionStream==="undefined")
+throw Error("浏览器没有 DecompressionStream");
+
+let ds;
+try{
+ds=new DecompressionStream("deflate-raw");
+}catch(e){
+throw Error("deflate-raw 初始化失败："+e.message);
+}
+
+const input=makeChunkStream(blob,1024*1024);
+const output=input.pipeThrough(ds);
+const reader=output.getReader();
+
+const chunks=[];
+let total=0;
+
+try{
+while(total<length){
+const r=await reader.read();
+if(r.done)break;
+
+const chunk=r.value;
+const take=Math.min(chunk.length,length-total);
+
+if(take>0){
+chunks.push(chunk.slice(0,take));
+total+=take;
+}
+}
+}catch(e){
+throw Error("分块 Deflate 解压失败："+e.message);
+}finally{
+try{await reader.cancel()}catch(e){}
+}
+
+if(total<length)
+throw Error("解压输出不足："+total+"/"+length);
+
+const out=new Uint8Array(length);
+let offset=0;
+for(const c of chunks){
+out.set(c,offset);
+offset+=c.length;
+}
+return out.buffer;
+}
+
+/*
+ * 只读取 Safetensors Header 和必要的少量样本。
+ * 不会完整解压 4.25GB Text Encoder。
+ */
+async function readPrefix(entry,length){
+if(length<0||length>32*1024*1024)
+throw Error("读取长度超过安全限制");
+
+const li=await localInfo(entry);
+if(li.method!==entry.method)
+throw Error("Local Header 与中央目录压缩方法不一致");
+
+if(entry.method===0){
+if(length>entry.uncompressed)throw Error("读取长度超过文件大小");
+return zipFile.slice(li.dataOffset,li.dataOffset+length).arrayBuffer();
+}
+
+if(entry.method!==8)
+throw Error("不支持的 ZIP 压缩方法："+entry.method);
+
+const compressedBlob=zipFile.slice(
+li.dataOffset,li.dataOffset+entry.compressed
+);
+
+return readDeflatePrefix(compressedBlob,length);
+}
+
+async function inspectEntry(entry){
+const li=await localInfo(entry);
+return {
+method:entry.method,
+compressed:entry.compressed,
+uncompressed:entry.uncompressed,
+ratio:entry.compressed?entry.uncompressed/entry.compressed:0,
+flags:entry.flags,
+localMethod:li.method,
+dataOffset:li.dataOffset,
+dataDescriptor:!!(entry.flags&8)
+};
+}
+
+async function readSafetensors(entry){
+const first=await readPrefix(entry,8);
+const headerLength=u64(new DataView(first),0);
+
+if(headerLength<2||headerLength>16*1024*1024)
+throw Error("Safetensors Header 长度异常："+headerLength);
+
+const total=8+headerLength;
+if(total>entry.uncompressed)throw Error("Header 超出文件大小");
+
+const prefix=await readPrefix(entry,total);
+const headerBytes=prefix.slice(8);
+let header;
+
+try{
+header=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(headerBytes));
+}catch(e){
+throw Error("Safetensors JSON Header 解析失败："+e.message);
+}
+
+const tensors=[];
+
+for(const [name,t] of Object.entries(header)){
+if(name==="__metadata__")continue;
+if(!t||!Array.isArray(t.shape)||!Array.isArray(t.data_offsets))continue;
+if(t.data_offsets.length!==2)throw Error("Tensor offsets 格式错误："+name);
+
+const start=t.data_offsets[0],end=t.data_offsets[1];
+
+if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<0||end<start)
+throw Error("Tensor 数据偏移无效："+name);
+
+if(total+end>entry.uncompressed)
+throw Error("Tensor 超出文件范围："+name);
+
+tensors.push({
+name,dtype:t.dtype,shape:t.shape,start,end,bytes:end-start
+});
+}
+
+if(!tensors.length)throw Error("没有找到有效 Tensor");
+
+return {
+headerLength,dataStart:total,tensors,
+metadata:header.__metadata__||{}
+};
+}
+
+function bf16ToFloat(bits){
+const b=new ArrayBuffer(4);
+const v=new DataView(b);
+v.setUint32(0,bits<<16,true);
+return v.getFloat32(0,true);
+}
+
+function floatToHalf(x){
+const f=new Float32Array([x]);
+const u=new Uint32Array(f.buffer);
+const n=u[0];
+const sign=(n>>>16)&0x8000;
+let exp=((n>>>23)&255)-112;
+let mant=n&0x7fffff;
+
+if(exp<=0){
+if(exp<-10)return sign;
+mant=(mant|0x800000)>>(1-exp);
+return sign+((mant+0x1000)>>13);
+}
+if(exp>=31)return sign+0x7c00+(mant?0x0200:0);
+return sign+(exp<<10)+((mant+0x1000)>>13);
+}
+
+function halfToFloat(h){
+const sign=h&0x8000?-1:1;
+const exp=(h>>10)&31;
+const mant=h&1023;
+if(exp===0)return sign*Math.pow(2,-14)*(mant/1024);
+if(exp===31)return mant?NaN:sign*Infinity;
+return sign*Math.pow(2,exp-15)*(1+mant/1024);
+}
+
+async function inspectText(){
+const entry=findEntry(TARGETS.text);
+
+if(!entry){
+row("textResults","Text Encoder 文件","MISSING","fail");
+setResult("textHeader",false);
+return;
+}
+
+log("========== TEXT ENCODER STREAMING DIAGNOSTIC ==========");
+
+try{
+const meta=await inspectEntry(entry);
+
+row("textResults","ZIP 压缩方法",String(meta.method),"info");
+row("textResults","压缩大小",bytes(meta.compressed),"info");
+row("textResults","解压大小",bytes(meta.uncompressed),"info");
+row("textResults","压缩比",meta.ratio.toFixed(3),"info");
+row("textResults","数据偏移",String(meta.dataOffset),"info");
+row("textResults","ZIP Flags",String(meta.flags),"info");
+row("textResults","Local Header 方法",String(meta.localMethod),"info");
+
+log("Text method: "+meta.method);
+log("Text compressed: "+meta.compressed);
+log("Text uncompressed: "+meta.uncompressed);
+log("Text data offset: "+meta.dataOffset);
+log("Text flags: "+meta.flags);
+
+setResult("textMethod",meta.method);
+setResult("textCompressed",meta.compressed);
+setResult("textUncompressed",meta.uncompressed);
+
+progress(25,"分块读取 Text Encoder Header");
+
+const info=await readSafetensors(entry);
+modelInfo.text={entry,info};
+
+const bf=info.tensors.filter(t=>t.dtype==="BF16").length;
+
+row("textResults","Safetensors Header","PASS","pass");
+row("textResults","Header 长度",bytes(info.headerLength),"info");
+row("textResults","Tensor 数量",String(info.tensors.length),"info");
+row("textResults","BF16 Tensor 数量",String(bf),bf?"pass":"warn");
+
+log("Text Header PASS");
+log("Text tensor count: "+info.tensors.length);
+log("Text BF16 count: "+bf);
+
+setResult("textHeader",true);
+setResult("textTensorCount",info.tensors.length);
+
+const t=info.tensors.find(x=>x.dtype==="BF16"&&x.bytes>=32);
+
+if(t){
+const n=Math.min(64,t.bytes);
+const absolute=info.dataStart+t.start;
+
+if(absolute+n<=16*1024*1024){
+const data=await readPrefix(entry,absolute+n);
+const view=new DataView(data);
+const values=[];
+
+for(let i=0;i<Math.min(8,Math.floor(n/2));i++){
+values.push(bf16ToFloat(view.getUint16(absolute+i*2,true)));
+}
+
+const ok=values.every(Number.isFinite);
+row("textResults","真实 BF16 样本",ok?"PASS":"NON-FINITE",ok?"pass":"fail");
+log("Text BF16 sample: "+values.join(","));
+setResult("textSample",ok);
+}else{
+row("textResults","真实 BF16 样本","首个 Tensor 偏移超过安全读取范围","warn");
+setResult("textSample",null);
+}
+}
+
+}catch(e){
+row("textResults","真实错误",e.message,"fail");
+log("TEXT HEADER ERROR: "+e.message);
+setResult("textHeader",false);
+}
+}
+
+async function inspectOtherModels(){
+for(const key of ["unet","vae"]){
+const entry=findEntry(TARGETS[key]);
+
+if(!entry){
+row("modelResults",key,"MISSING","fail");
+setResult(key+"Header",false);
+continue;
+}
+
+try{
+const meta=await inspectEntry(entry);
+const info=await readSafetensors(entry);
+modelInfo[key]={entry,info};
+
+const bf=info.tensors.filter(t=>t.dtype==="BF16").length;
+
+row("modelResults",key+" 压缩方法",String(meta.method),"info");
+row("modelResults",key+" 文件大小",bytes(meta.uncompressed),"info");
+row("modelResults",key+" Tensor 数量",String(info.tensors.length),"info");
+row("modelResults",key+" BF16 Tensor",String(bf),bf?"pass":"warn");
+row("modelResults",key+" Header","PASS","pass");
+
+const t=info.tensors.find(x=>x.dtype==="BF16"&&x.bytes>=32);
+
+if(t){
+const n=Math.min(64,t.bytes);
+const absolute=info.dataStart+t.start;
+
+if(absolute+n<=16*1024*1024){
+const data=await readPrefix(entry,absolute+n);
+const view=new DataView(data);
+const values=[];
+
+for(let i=0;i<Math.min(8,Math.floor(n/2));i++){
+values.push(bf16ToFloat(view.getUint16(absolute+i*2,true)));
+}
+
+const ok=values.every(Number.isFinite);
+row("modelResults",key+" 真实 BF16 样本",ok?"PASS":"FAIL",ok?"pass":"fail");
+log(key+" BF16 sample: "+values.join(","));
+}
+}
+
+setResult(key+"Header",true);
+
+}catch(e){
+row("modelResults",key+" 错误",e.message,"fail");
+log(key+" HEADER ERROR: "+e.message);
+setResult(key+"Header",false);
+}
+}
+}
+
+function precisionTest(){
+const bf=[0,1,-1,0.5,2,-2,3.140625];
+const bits=[0x0000,0x3f80,0xbf80,0x3f00,0x4000,0xc000,0x4049];
+const decoded=bits.map(b=>bf16ToFloat(b));
+const bfOK=decoded.every((v,i)=>v===bf[i]);
+
+row("precisionResults","BF16 解码",bfOK?"PASS":"FAIL",bfOK?"pass":"fail");
+log("BF16 decoded: "+decoded.join(","));
+
+const values=[0,1,-1,0.5,1.25,-2.75,3.1415926,100,-100];
+let maxError=0;
+
+for(const x of values){
+const y=halfToFloat(floatToHalf(x));
+maxError=Math.max(maxError,Math.abs(x-y));
+}
+
+const fpOK=maxError<0.01;
+
+row("precisionResults","FP16 转换",fpOK?"PASS":"FAIL",fpOK?"pass":"fail");
+row("precisionResults","FP16 最大误差",maxError.toExponential(4),"info");
+
+setResult("bf16Conversion",bfOK);
+setResult("fp16Conversion",fpOK);
+setResult("fp16MaxError",maxError);
+}
+
+async function gpuTest(){
+if(!navigator.gpu){
+row("gpuResults","WebGPU","UNAVAILABLE","fail");
+setResult("gpu",false);
+return;
+}
+
+try{
+const adapter=await navigator.gpu.requestAdapter({powerPreference:"high-performance"});
+if(!adapter)throw Error("GPU Adapter unavailable");
+
+const device=await adapter.requestDevice();
+
+row("gpuResults","GPU Device","PASS","pass");
+row("gpuResults","shader-f16",
+adapter.features.has("shader-f16")?"AVAILABLE":"NO",
+adapter.features.has("shader-f16")?"pass":"warn");
+row("gpuResults","最大 Buffer",bytes(device.limits.maxBufferSize),"info");
+row("gpuResults","最大 Storage Buffer",bytes(device.limits.maxStorageBufferBindingSize),"info");
+
+setResult("gpu",true);
+
+const chunkSize=1024*1024;
+const src=device.createBuffer({
+size:chunkSize,
+usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST|GPUBufferUsage.STORAGE
+});
+const dst=device.createBuffer({
+size:chunkSize,
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+});
+
+let all=true;
+
+try{
+for(let part=0;part<4;part++){
+const data=new Uint8Array(chunkSize);
+for(let i=0;i<data.length;i++)data[i]=(i+part)%251;
+
+device.queue.writeBuffer(src,0,data);
+
+const enc=device.createCommandEncoder();
+enc.copyBufferToBuffer(src,0,dst,0,chunkSize);
+device.queue.submit([enc.finish()]);
+
+await dst.mapAsync(GPUMapMode.READ);
+
+const got=new Uint8Array(dst.getMappedRange().slice(0));
+let ok=true;
+
+for(let i=0;i<got.length;i++){
+if(got[i]!==data[i]){ok=false;break;}
+}
+
+dst.unmap();
+log("GPU chunk "+(part+1)+": "+(ok?"PASS":"FAIL"));
+if(!ok)all=false;
+}
+}finally{
+src.destroy();
+dst.destroy();
+device.destroy();
+}
+
+row("gpuResults","1MB × 4 分块传输",all?"PASS":"FAIL",all?"pass":"fail");
+setResult("gpuChunk",all);
+
+}catch(e){
+row("gpuResults","GPU 错误",e.message,"fail");
+log("GPU ERROR: "+e.message);
+setResult("gpu",false);
+}
+}
+
+async function memoryTest(){
+if(navigator.storage?.estimate){
+try{
+const e=await navigator.storage.estimate();
+row("memoryResults","存储配额",bytes(e.quota||0),"info");
+row("memoryResults","存储使用",bytes(e.usage||0),"info");
+setResult("storageQuota",e.quota||0);
+setResult("storageUsage",e.usage||0);
+}catch(e){
+row("memoryResults","存储估算",e.message,"warn");
+}
+}
+
+row("memoryResults","设备内存",
+navigator.deviceMemory?navigator.deviceMemory+" GB":"浏览器未公开","warn");
+row("memoryResults","Safari 实际可用内存","无法通过网页 API 准确获取","warn");
+row("memoryResults","Text Encoder 权重","约 4.26 GB","warn");
+}
+
+function finalReport(){
+const checks=[
+["ZIP_DIRECTORY",result.zipDirectory],
+["TEXT_HEADER",result.textHeader],
+["UNET_HEADER",result.unetHeader],
+["VAE_HEADER",result.vaeHeader],
+["BF16_CONVERSION",result.bf16Conversion],
+["FP16_CONVERSION",result.fp16Conversion],
+["WEBGPU",result.gpu],
+["GPU_CHUNK",result.gpuChunk]
+];
+
+let pass=0,fail=0,blocked=0;
+
+for(const [name,value] of checks){
+const state=value===true?"PASS":value===false?"FAIL":"BLOCKED";
+if(state==="PASS")pass++;
+else if(state==="FAIL")fail++;
+else blocked++;
+log(name+": "+state);
+}
+
+log("--------------------------------");
+log("DREAMLITE V8.4 DIAGNOSTIC COMPLETE");
+log("REAL FULL MODEL INFERENCE: NOT TESTED");
+log("IMAGE GENERATION: NOT TESTED");
+
+$("overall").textContent=fail===0&&blocked===0?
+"V8.4 DIAGNOSTIC PASS":"V8.4 DIAGNOSTIC PARTIAL";
+
+$("overall").style.color=fail===0&&blocked===0?
+"var(--green)":"var(--yellow)";
+
+$("summary").textContent=
+"通过 "+pass+" 项，失败 "+fail+" 项，未完成 "+blocked+" 项。";
+
+setResult("auditPassed",pass);
+setResult("auditFailed",fail);
+setResult("auditBlocked",blocked);
+}
+
+async function run(){
+if(!zipFile)return;
+
+$("start").disabled=true;
+$("copy").disabled=true;
+report.length=0;
+
+for(const id of [
+"zipResults","textResults","modelResults",
+"precisionResults","gpuResults","memoryResults"
+]){
+$(id).innerHTML="";
+}
+
+for(const k of Object.keys(result))delete result[k];
+for(const k of Object.keys(modelInfo))delete modelInfo[k];
+
+try{
+log("========== DREAMLITE V8.4 ==========");
+log("ZIP: "+zipFile.name);
+log("ZIP SIZE: "+bytes(zipFile.size));
+log("READ METHOD: 1MB CHUNKED BLOB SLICES");
+
+progress(5,"读取 ZIP 中央目录");
+
+const parsed=await parseZIP(zipFile);
+zipEntries=parsed.entries;
+
+setResult("zipDirectory",true);
+
+row("zipResults","ZIP 中央目录","PASS","pass");
+row("zipResults","ZIP64",parsed.zip64?"YES":"NO","info");
+row("zipResults","ZIP Entries",String(zipEntries.length),"info");
+row("zipResults","中央目录大小",bytes(parsed.cdSize),"info");
+
+const mac=zipEntries.filter(e=>e.name.includes("__MACOSX")).length;
+row("zipResults","AppleDouble 文件",String(mac),"info");
+
+for(const [key,path] of Object.entries(TARGETS)){
+const e=findEntry(path);
+row("zipResults",key,e?"FOUND":"MISSING",e?"pass":"fail");
+}
+
+progress(20,"分块读取 Text Encoder");
+await inspectText();
+
+progress(50,"检查 UNet 和 VAE");
+await inspectOtherModels();
+
+progress(70,"测试 BF16 和 FP16");
+precisionTest();
+
+progress(80,"测试 WebGPU 分块");
+await gpuTest();
+
+progress(95,"检查存储与内存");
+await memoryTest();
+
+progress(98,"生成最终报告");
+finalReport();
+
+progress(100,"检测完成");
+$("copy").disabled=false;
+
+}catch(e){
+log("FATAL ERROR: "+e.stack);
+$("overall").textContent="DIAGNOSTIC ERROR";
+$("overall").style.color="var(--red)";
+$("summary").textContent=e.message;
+}finally{
+$("start").disabled=false;
+}
+}
+
+$("zip").addEventListener("change",e=>{
+zipFile=e.target.files[0]||null;
+$("filename").textContent=zipFile?
+zipFile.name+" · "+bytes(zipFile.size):
+"尚未选择文件";
+$("start").disabled=!zipFile;
+});
+
+$("start").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+const value=report.join("\n");
+
+try{
+await navigator.clipboard.writeText(value);
+$("copy").textContent="复制成功";
+}catch(e){
+const t=document.createElement("textarea");
+t.value=value;
+document.body.appendChild(t);
+t.select();
+document.execCommand("copy");
+t.remove();
+$("copy").textContent="已复制";
+}
+});
+</script>
+</body>
+</html>
