@@ -1,0 +1,1186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V7.4.2 ZIP Header Audit</title>
+<style>
+:root{
+  --bg:#100f18;
+  --panel:#1b1927;
+  --line:#343044;
+  --pink:#ff83bd;
+  --green:#55df9b;
+  --red:#ff687c;
+  --yellow:#ffd36b;
+  --text:#f4efff;
+  --muted:#aaa3bb;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:18px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+}
+main{max-width:850px;margin:auto}
+h1{font-size:23px;color:var(--pink);margin:5px 0}
+.sub{color:var(--muted);font-size:13px;line-height:1.6}
+.card{
+  background:var(--panel);
+  border:1px solid var(--line);
+  border-radius:14px;
+  padding:15px;
+  margin:14px 0;
+}
+button,.filebtn{
+  display:inline-block;
+  border:0;
+  border-radius:10px;
+  padding:13px 16px;
+  background:var(--pink);
+  color:#211321;
+  font-size:14px;
+  font-weight:700;
+  cursor:pointer;
+}
+button:disabled{opacity:.45}
+input[type=file]{display:none}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.progress{
+  height:9px;
+  background:#302c3d;
+  border-radius:20px;
+  overflow:hidden;
+  margin:12px 0;
+}
+.bar{
+  width:0;
+  height:100%;
+  background:var(--pink);
+  transition:width .2s;
+}
+.log{
+  background:#0b0a10;
+  border:1px solid #302c3d;
+  border-radius:10px;
+  padding:13px;
+  min-height:150px;
+  max-height:520px;
+  overflow:auto;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  font-family:ui-monospace,monospace;
+  font-size:12px;
+  line-height:1.65;
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.warn{color:var(--yellow)}
+.muted{color:var(--muted)}
+.small{font-size:12px;color:var(--muted);line-height:1.6}
+h3{font-size:15px;margin:0 0 10px}
+.status{font-weight:700}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V7.4.2</h1>
+<div class="sub">
+ZIP 独立读取 · ZIP64 · STORE / DEFLATE · Safetensors Header 审计<br>
+只读取 Header，不会将数 GB 权重完整载入内存。
+</div>
+
+<div class="card">
+  <h3>第一步：选择模型 ZIP</h3>
+  <div class="row">
+    <label class="filebtn" for="zipFile">选择 ZIP 文件</label>
+    <input id="zipFile" type="file" accept=".zip,application/zip">
+    <span id="zipName" class="small">尚未选择</span>
+  </div>
+  <div class="small" id="zipInfo"></div>
+</div>
+
+<div class="card">
+  <h3>第二步：Manifest</h3>
+  <div class="row">
+    <button id="loadManifest">读取 GitHub Manifest</button>
+    <label class="filebtn" for="manifestFile">手动选择 Manifest</label>
+    <input id="manifestFile" type="file" accept=".json,application/json">
+  </div>
+  <div id="manifestStatus" class="small">等待读取 Manifest</div>
+</div>
+
+<div class="card">
+  <h3>第三步：开始审计</h3>
+  <button id="runAudit" disabled>开始 V7.4.2 完整审计</button>
+  <div class="progress"><div class="bar" id="bar"></div></div>
+  <div id="progressText" class="small">等待开始</div>
+</div>
+
+<div class="card">
+  <h3>审计报告</h3>
+  <div id="summary" class="small">尚未运行</div>
+  <div style="height:10px"></div>
+  <div class="log" id="log">DreamLite V7.4.2 READY</div>
+</div>
+
+<div class="card">
+  <h3>本次检查范围</h3>
+  <div class="small">
+    1. ZIP 中央目录解析。<br>
+    2. ZIP64 大文件尺寸及偏移解析。<br>
+    3. STORE / DEFLATE 压缩方式识别。<br>
+    4. 只读取 Safetensors 前 8 字节及 Header。<br>
+    5. Tensor 数量、dtype、shape、offset、长度检查。<br>
+    6. 越界、重叠、数据区大小检查。<br><br>
+    注意：Header 通过不代表完整 Tensor 数据已经逐字节验证，也不代表完整模型推理成功。
+  </div>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const MANIFEST_URL =
+  "./data/dreamlite-bucket-manifest.json";
+
+const REQUIRED_WEIGHTS = [
+  "text_encoder/model.safetensors",
+  "unet/diffusion_pytorch_model.safetensors",
+  "vae/diffusion_pytorch_model.safetensors"
+];
+
+let zipBlob = null;
+let manifestData = null;
+let zipEntries = [];
+let running = false;
+
+const $ = id => document.getElementById(id);
+
+function log(message,type=""){
+  const el=$("log");
+  const line=document.createElement("div");
+  if(type) line.className=type;
+  line.textContent=message;
+  el.appendChild(line);
+  el.scrollTop=el.scrollHeight;
+}
+
+function clearLog(){
+  $("log").textContent="";
+}
+
+function setProgress(value,text){
+  $("bar").style.width=Math.max(0,Math.min(100,value))+"%";
+  $("progressText").textContent=text;
+}
+
+function formatBytes(n){
+  if(!Number.isFinite(n))return String(n);
+  const units=["B","KB","MB","GB","TB"];
+  let i=0;
+  while(n>=1024&&i<units.length-1){
+    n/=1024;i++;
+  }
+  return n.toFixed(i===0?0:2)+" "+units[i];
+}
+
+function safeNumber(big){
+  if(big>BigInt(Number.MAX_SAFE_INTEGER)){
+    throw new Error("文件偏移超过 JavaScript 安全整数范围");
+  }
+  return Number(big);
+}
+
+function readU16(v,o){
+  return v.getUint16(o,true);
+}
+
+function readU32(v,o){
+  return v.getUint32(o,true);
+}
+
+function readU64(v,o){
+  return v.getBigUint64(o,true);
+}
+
+function normalizePath(path){
+  let p=String(path||"").replace(/\\/g,"/");
+  p=p.replace(/^\/+/,"");
+  p=p.replace(/^(\.\/)+/,"");
+  p=p.replace(/^Upload file\//i,"");
+  p=p.replace(/^.*?\/(?=(text_encoder|unet|vae|processor|scheduler|tokenizer)\/)/i,"");
+  return p;
+}
+
+function normalizeLoose(path){
+  let p=normalizePath(path).toLowerCase();
+  p=p.replace(/\.txt\.txt$/,".txt");
+  p=p.replace(/\.md\.md$/,".md");
+  p=p.replace(/^\.gitattributes$/,"gitattributes");
+  return p;
+}
+
+function getManifestFiles(data){
+  const found=[];
+
+  function visit(value,pathHint=""){
+    if(!value)return;
+
+    if(Array.isArray(value)){
+      for(const item of value)visit(item,pathHint);
+      return;
+    }
+
+    if(typeof value!=="object")return;
+
+    const pathKeys=[
+      "path","filename","file","name","rfilename","key"
+    ];
+
+    let filePath=null;
+
+    for(const k of pathKeys){
+      if(typeof value[k]==="string" &&
+         /\.(safetensors|json|txt|model|bin|md)$/i.test(value[k])){
+        filePath=value[k];
+        break;
+      }
+    }
+
+    if(filePath){
+      let size=null;
+      for(const k of [
+        "size","size_bytes","bytes","file_size","filesize"
+      ]){
+        if(value[k]!==undefined){
+          const n=Number(value[k]);
+          if(Number.isFinite(n))size=n;
+          break;
+        }
+      }
+
+      found.push({
+        path:normalizePath(filePath),
+        size
+      });
+    }
+
+    for(const [k,v] of Object.entries(value)){
+      if(k==="files"||k==="siblings"||k==="items"){
+        visit(v,k);
+      }else if(v&&typeof v==="object"){
+        visit(v,k);
+      }
+    }
+  }
+
+  visit(data);
+
+  const unique=new Map();
+  for(const f of found){
+    if(f.path && !unique.has(f.path)){
+      unique.set(f.path,f);
+    }
+  }
+
+  return [...unique.values()];
+}
+
+/* ZIP 中央目录解析，支持 ZIP64 */
+
+async function parseZipDirectory(blob){
+  const tailSize=Math.min(blob.size,65557+1024);
+  const tailStart=blob.size-tailSize;
+  const tail=new Uint8Array(
+    await blob.slice(tailStart).arrayBuffer()
+  );
+  const tv=new DataView(tail.buffer);
+
+  let eocd=-1;
+
+  for(let i=tail.length-22;i>=0;i--){
+    if(readU32(tv,i)===0x06054b50){
+      const commentLength=readU16(tv,i+20);
+      if(i+22+commentLength<=tail.length){
+        eocd=i;
+        break;
+      }
+    }
+  }
+
+  if(eocd<0){
+    throw new Error("找不到 ZIP End Of Central Directory");
+  }
+
+  let count=BigInt(readU16(tv,eocd+10));
+  let cdSize=BigInt(readU32(tv,eocd+12));
+  let cdOffset=BigInt(readU32(tv,eocd+16));
+
+  const zip64Sentinel =
+    count===65535n ||
+    cdSize===0xffffffffn ||
+    cdOffset===0xffffffffn;
+
+  if(zip64Sentinel){
+    const locator=eocd-20;
+
+    if(locator<0 ||
+       readU32(tv,locator)!==0x07064b50){
+      throw new Error("检测到 ZIP64 标记，但找不到 ZIP64 Locator");
+    }
+
+    const zip64Offset=readU64(tv,locator+8);
+    const zoff=safeNumber(zip64Offset);
+
+    const zrec=new DataView(
+      await blob.slice(zoff,zoff+56).arrayBuffer()
+    );
+
+    if(readU32(zrec,0)!==0x06064b50){
+      throw new Error("ZIP64 EOCD 签名错误");
+    }
+
+    count=readU64(zrec,32);
+    cdSize=readU64(zrec,40);
+    cdOffset=readU64(zrec,48);
+  }
+
+  const directoryOffset=safeNumber(cdOffset);
+  const directorySize=safeNumber(cdSize);
+
+  if(directoryOffset+directorySize>blob.size){
+    throw new Error("中央目录超出 ZIP 文件范围");
+  }
+
+  if(directorySize>256*1024*1024){
+    throw new Error("中央目录异常过大，停止解析");
+  }
+
+  const cdBytes=new Uint8Array(
+    await blob.slice(
+      directoryOffset,
+      directoryOffset+directorySize
+    ).arrayBuffer()
+  );
+
+  const view=new DataView(
+    cdBytes.buffer,
+    cdBytes.byteOffset,
+    cdBytes.byteLength
+  );
+
+  const decoder=new TextDecoder("utf-8");
+  const entries=[];
+  let p=0;
+
+  while(p+46<=cdBytes.length){
+    if(readU32(view,p)!==0x02014b50)break;
+
+    const flags=readU16(view,p+8);
+    const method=readU16(view,p+10);
+
+    let compressed=BigInt(readU32(view,p+20));
+    let uncompressed=BigInt(readU32(view,p+24));
+
+    const nameLen=readU16(view,p+28);
+    const extraLen=readU16(view,p+30);
+    const commentLen=readU16(view,p+32);
+
+    let localOffset=BigInt(readU32(view,p+42));
+
+    const nameStart=p+46;
+    const extraStart=nameStart+nameLen;
+    const next=extraStart+extraLen+commentLen;
+
+    if(next>cdBytes.length){
+      throw new Error("中央目录记录长度异常");
+    }
+
+    const nameBytes=cdBytes.slice(
+      nameStart,nameStart+nameLen
+    );
+
+    const filename=decoder.decode(nameBytes);
+
+    const extra=view.buffer.slice(
+      view.byteOffset+extraStart,
+      view.byteOffset+extraStart+extraLen
+    );
+
+    const ev=new DataView(extra);
+
+    let ep=0;
+
+    while(ep+4<=ev.byteLength){
+      const id=readU16(ev,ep);
+      const len=readU16(ev,ep+2);
+      const start=ep+4;
+
+      if(start+len>ev.byteLength)break;
+
+      if(id===0x0001){
+        let q=start;
+
+        if(uncompressed===0xffffffffn){
+          uncompressed=readU64(ev,q);q+=8;
+        }
+
+        if(compressed===0xffffffffn){
+          compressed=readU64(ev,q);q+=8;
+        }
+
+        if(localOffset===0xffffffffn){
+          localOffset=readU64(ev,q);q+=8;
+        }
+      }
+
+      ep=start+len;
+    }
+
+    entries.push({
+      filename,
+      flags,
+      method,
+      compressedSize:safeNumber(compressed),
+      uncompressedSize:safeNumber(uncompressed),
+      localOffset:safeNumber(localOffset)
+    });
+
+    p=next;
+  }
+
+  return entries;
+}
+
+/* 通过 Local Header 定位真正数据区 */
+
+async function getEntryDataRange(blob,entry){
+  const offset=entry.localOffset;
+
+  const head=new DataView(
+    await blob.slice(offset,offset+30).arrayBuffer()
+  );
+
+  if(readU32(head,0)!==0x04034b50){
+    throw new Error("Local File Header 签名错误");
+  }
+
+  const flags=readU16(head,6);
+  const method=readU16(head,8);
+  const nameLen=readU16(head,26);
+  const extraLen=readU16(head,28);
+
+  if(flags&1){
+    throw new Error("ZIP entry 使用加密，当前不支持");
+  }
+
+  if(method!==entry.method){
+    throw new Error(
+      "Local Header 与中央目录压缩方式不一致"
+    );
+  }
+
+  const dataOffset=offset+30+nameLen+extraLen;
+  const dataEnd=dataOffset+entry.compressedSize;
+
+  if(dataEnd>blob.size){
+    throw new Error("压缩数据超出 ZIP 文件范围");
+  }
+
+  return {
+    dataOffset,
+    dataEnd,
+    method,
+    flags
+  };
+}
+
+/* STORE：直接读取开头 Header */
+
+async function readStoreHeader(blob,range,entry){
+  const first=await blob.slice(
+    range.dataOffset,
+    range.dataOffset+8
+  ).arrayBuffer();
+
+  if(first.byteLength!==8){
+    throw new Error("STORE 文件不足 8 字节");
+  }
+
+  const v=new DataView(first);
+  const headerLength=safeNumber(readU64(v,0));
+
+  if(headerLength<=1||headerLength>100*1024*1024){
+    throw new Error("Header 长度异常："+headerLength);
+  }
+
+  const total=8+headerLength;
+
+  if(total>entry.uncompressedSize){
+    throw new Error("Header 超出文件大小");
+  }
+
+  const headerBytes=new Uint8Array(
+    await blob.slice(
+      range.dataOffset+8,
+      range.dataOffset+total
+    ).arrayBuffer()
+  );
+
+  if(headerBytes.length!==headerLength){
+    throw new Error("Header 读取长度不完整");
+  }
+
+  return {
+    headerLength,
+    headerBytes,
+    method:"STORE"
+  };
+}
+
+/* DEFLATE：只解压到 Header 结束 */
+
+async function readDeflateHeader(blob,range,entry){
+  if(typeof DecompressionStream==="undefined"){
+    throw new Error("浏览器不支持 DecompressionStream");
+  }
+
+  let ds;
+
+  try{
+    ds=new DecompressionStream("deflate-raw");
+  }catch(e){
+    throw new Error(
+      "UNSUPPORTED_DEFLATE_RAW: "+e.message
+    );
+  }
+
+  const compressedStream=blob.slice(
+    range.dataOffset,
+    range.dataEnd
+  ).stream();
+
+  const output=compressedStream.pipeThrough(ds);
+  const reader=output.getReader();
+
+  let first8=new Uint8Array(8);
+  let firstCount=0;
+  let headerLength=null;
+  let collected=0;
+  let headerBytes=null;
+  let done=false;
+
+  try{
+    while(true){
+      const result=await reader.read();
+
+      if(result.done){
+        done=true;
+        break;
+      }
+
+      const chunk=result.value;
+
+      if(!(chunk instanceof Uint8Array)){
+        throw new Error("DEFLATE 输出不是 Uint8Array");
+      }
+
+      let pos=0;
+
+      if(firstCount<8){
+        const take=Math.min(8-firstCount,chunk.length);
+
+        first8.set(
+          chunk.subarray(0,take),
+          firstCount
+        );
+
+        firstCount+=take;
+        pos+=take;
+
+        if(firstCount===8){
+          const dv=new DataView(first8.buffer);
+          headerLength=safeNumber(readU64(dv,0));
+
+          if(headerLength<=1||headerLength>100*1024*1024){
+            throw new Error(
+              "DEFLATE Header 长度异常："+headerLength
+            );
+          }
+
+          if(8+headerLength>entry.uncompressedSize){
+            throw new Error("Header 超出原始文件大小");
+          }
+
+          headerBytes=new Uint8Array(headerLength);
+        }
+      }
+
+      if(headerLength!==null && pos<chunk.length){
+        const remaining=headerLength-collected;
+        const take=Math.min(remaining,chunk.length-pos);
+
+        if(take>0){
+          headerBytes.set(
+            chunk.subarray(pos,pos+take),
+            collected
+          );
+          collected+=take;
+        }
+      }
+
+      if(headerLength!==null && collected===headerLength){
+        try{
+          await reader.cancel("HEADER_COMPLETE");
+        }catch(e){}
+        break;
+      }
+    }
+  }finally{
+    try{reader.releaseLock()}catch(e){}
+  }
+
+  if(firstCount!==8){
+    throw new Error("DEFLATE 解压输出不足 8 字节");
+  }
+
+  if(headerLength===null || collected!==headerLength){
+    throw new Error(
+      "DEFLATE Header 不完整，已读取 "+
+      collected+"/"+(headerLength||"?")
+    );
+  }
+
+  return {
+    headerLength,
+    headerBytes,
+    method:"DEFLATE"
+  };
+}
+
+/* Safetensors Header 结构检查 */
+
+function inspectSafetensors(headerBytes,fileSize){
+  const decoder=new TextDecoder("utf-8",{fatal:true});
+  const jsonText=decoder.decode(headerBytes);
+  const header=JSON.parse(jsonText);
+
+  const dataStart=8+headerBytes.length;
+  const dataSize=fileSize-dataStart;
+
+  if(dataSize<0){
+    throw new Error("数据区大小为负数");
+  }
+
+  const dtypeBytes={
+    "BOOL":1,
+    "U8":1,
+    "I8":1,
+    "F8_E4M3":1,
+    "F8_E5M2":1,
+    "I16":2,
+    "U16":2,
+    "F16":2,
+    "BF16":2,
+    "I32":4,
+    "U32":4,
+    "F32":4,
+    "I64":8,
+    "U64":8,
+    "F64":8
+  };
+
+  let tensorCount=0;
+  let invalid=0;
+  let unknown=0;
+  let shapeErrors=0;
+  let lengthErrors=0;
+  let outOfBounds=0;
+  let overlaps=0;
+  let tensorBytes=0;
+
+  const ranges=[];
+  const dtypeCount={};
+  const errors=[];
+
+  for(const [name,t] of Object.entries(header)){
+    if(name==="__metadata__")continue;
+
+    tensorCount++;
+
+    if(!t || typeof t!=="object"){
+      invalid++;
+      errors.push(name+": Tensor 不是对象");
+      continue;
+    }
+
+    const dtype=String(t.dtype||"");
+    const shape=t.shape;
+    const offsets=t.data_offsets;
+
+    dtypeCount[dtype]=(dtypeCount[dtype]||0)+1;
+
+    if(!Object.prototype.hasOwnProperty.call(dtypeBytes,dtype)){
+      unknown++;
+      errors.push(name+": 未识别 dtype "+dtype);
+    }
+
+    if(!Array.isArray(shape) ||
+       shape.some(x=>!Number.isSafeInteger(x)||x<0)){
+      shapeErrors++;
+      errors.push(name+": Shape 非法");
+      continue;
+    }
+
+    if(!Array.isArray(offsets)||offsets.length!==2){
+      invalid++;
+      errors.push(name+": data_offsets 格式错误");
+      continue;
+    }
+
+    const start=Number(offsets[0]);
+    const end=Number(offsets[1]);
+
+    if(!Number.isSafeInteger(start)||
+       !Number.isSafeInteger(end)||
+       start<0||end<start){
+      invalid++;
+      errors.push(name+": Offset 非法");
+      continue;
+    }
+
+    if(end>dataSize){
+      outOfBounds++;
+      errors.push(name+": 超出数据区");
+    }
+
+    let elements=1n;
+
+    for(const dim of shape){
+      elements*=BigInt(dim);
+    }
+
+    if(dtypeBytes[dtype]){
+      const expected=elements*BigInt(dtypeBytes[dtype]);
+      const actual=BigInt(end-start);
+
+      if(expected!==actual){
+        lengthErrors++;
+        errors.push(
+          name+": 长度不匹配，期望 "+
+          expected+"，实际 "+actual
+        );
+      }
+    }
+
+    tensorBytes+=end-start;
+    ranges.push({name,start,end});
+  }
+
+  ranges.sort((a,b)=>a.start-b.start);
+
+  for(let i=1;i<ranges.length;i++){
+    if(ranges[i].start<ranges[i-1].end){
+      overlaps++;
+      errors.push(
+        ranges[i].name+" 与 "+
+        ranges[i-1].name+" 数据区重叠"
+      );
+    }
+  }
+
+  const structurePass =
+    tensorCount>0 &&
+    invalid===0 &&
+    unknown===0 &&
+    shapeErrors===0 &&
+    lengthErrors===0 &&
+    outOfBounds===0 &&
+    overlaps===0;
+
+  return {
+    tensorCount,
+    dtypeCount,
+    invalid,
+    unknown,
+    shapeErrors,
+    lengthErrors,
+    outOfBounds,
+    overlaps,
+    tensorBytes,
+    dataSize,
+    structurePass,
+    errors
+  };
+}
+
+/* Manifest 匹配 */
+
+function findManifestFile(files,target){
+  const exact=files.find(
+    f=>normalizePath(f.path)===target
+  );
+
+  if(exact)return exact;
+
+  const loose=normalizeLoose(target);
+
+  return files.find(
+    f=>normalizeLoose(f.path)===loose
+  )||null;
+}
+
+function findZipEntry(entries,target){
+  const exact=entries.find(
+    e=>normalizePath(e.filename)===target
+  );
+
+  if(exact)return exact;
+
+  const loose=normalizeLoose(target);
+
+  return entries.find(
+    e=>normalizeLoose(e.filename)===loose
+  )||null;
+}
+
+async function loadManifest(){
+  $("manifestStatus").textContent="正在读取 Manifest……";
+
+  try{
+    const response=await fetch(
+      MANIFEST_URL+"?t="+Date.now(),
+      {cache:"no-store"}
+    );
+
+    if(!response.ok){
+      throw new Error("HTTP "+response.status);
+    }
+
+    manifestData=await response.json();
+
+    const files=getManifestFiles(manifestData);
+
+    if(!files.length){
+      throw new Error("Manifest 中没有识别到文件列表");
+    }
+
+    $("manifestStatus").textContent=
+      "Manifest 读取成功："+files.length+" 个文件";
+
+    log("PASS | GitHub Manifest 读取成功","pass");
+    log("Manifest 文件数："+files.length);
+
+    updateReady();
+  }catch(e){
+    $("manifestStatus").textContent=
+      "自动读取失败："+e.message+
+      "；请使用手动选择 Manifest";
+
+    log("WARN | Manifest 自动读取失败："+e.message,"warn");
+  }
+}
+
+function updateReady(){
+  $("runAudit").disabled=!(zipBlob&&manifestData);
+}
+
+$("zipFile").addEventListener("change",e=>{
+  const file=e.target.files[0];
+  if(!file)return;
+
+  zipBlob=file;
+
+  $("zipName").textContent=file.name;
+  $("zipInfo").textContent=
+    "大小："+formatBytes(file.size);
+
+  log("ZIP 已选择："+file.name);
+  log("ZIP 大小："+formatBytes(file.size));
+
+  updateReady();
+});
+
+$("manifestFile").addEventListener("change",async e=>{
+  const file=e.target.files[0];
+  if(!file)return;
+
+  try{
+    manifestData=JSON.parse(
+      await file.text()
+    );
+
+    const files=getManifestFiles(manifestData);
+
+    if(!files.length){
+      throw new Error("没有识别到文件列表");
+    }
+
+    $("manifestStatus").textContent=
+      "手动 Manifest 读取成功："+files.length+" 个文件";
+
+    log("PASS | 手动 Manifest 读取成功","pass");
+    log("Manifest 文件数："+files.length);
+
+    updateReady();
+  }catch(err){
+    manifestData=null;
+    $("manifestStatus").textContent=
+      "Manifest 解析失败："+err.message;
+    updateReady();
+  }
+});
+
+$("loadManifest").addEventListener("click",loadManifest);
+
+/* 主审计 */
+
+async function runAudit(){
+  if(running)return;
+  if(!zipBlob||!manifestData)return;
+
+  running=true;
+  $("runAudit").disabled=true;
+
+  clearLog();
+
+  let passed=0;
+  let failed=0;
+  let checked=0;
+
+  try{
+    log("========== DREAMLITE V7.4.2 ==========");
+    log("ZIP："+$("zipName").textContent);
+    log("ZIP 大小："+formatBytes(zipBlob.size));
+
+    const manifestFiles=getManifestFiles(manifestData);
+
+    log("");
+    log("========== ZIP DIRECTORY ==========");
+
+    setProgress(5,"正在解析 ZIP 中央目录……");
+
+    zipEntries=await parseZipDirectory(zipBlob);
+
+    log("ZIP Entries："+zipEntries.length,"pass");
+    log("ZIP64 / 大文件目录解析完成","pass");
+
+    log("");
+    log("========== FILE MANIFEST ==========");
+
+    let matched=0;
+    let missing=0;
+    let sizeMismatch=0;
+
+    for(const f of manifestFiles){
+      const entry=findZipEntry(zipEntries,f.path);
+
+      if(!entry){
+        missing++;
+        continue;
+      }
+
+      matched++;
+
+      if(f.size!==null &&
+         f.size!==entry.uncompressedSize){
+        sizeMismatch++;
+        log(
+          "SIZE MISMATCH | "+f.path+
+          " | Manifest="+f.size+
+          " | ZIP="+entry.uncompressedSize,
+          "fail"
+        );
+      }
+    }
+
+    log("Manifest 文件："+manifestFiles.length);
+    log("ZIP 匹配："+matched,matched?"pass":"fail");
+    log("缺失文件："+missing,missing?"fail":"pass");
+    log("大小不匹配："+sizeMismatch,
+      sizeMismatch?"fail":"pass");
+
+    log("");
+    log("========== SAFETENSORS HEADER ==========");
+
+    for(let i=0;i<REQUIRED_WEIGHTS.length;i++){
+      const target=REQUIRED_WEIGHTS[i];
+
+      setProgress(
+        10+i/REQUIRED_WEIGHTS.length*80,
+        "正在检查："+target
+      );
+
+      log("");
+      log("========== "+target+" ==========");
+
+      const entry=findZipEntry(zipEntries,target);
+
+      if(!entry){
+        failed++;
+        log("FAIL | ZIP 中找不到权重文件","fail");
+        continue;
+      }
+
+      const manifestFile=findManifestFile(
+        manifestFiles,target
+      );
+
+      log("ZIP 文件："+entry.filename);
+      log("压缩方式："+(
+        entry.method===0?"STORE":
+        entry.method===8?"DEFLATE":
+        "UNKNOWN ("+entry.method+")"
+      ));
+
+      log("压缩大小："+formatBytes(entry.compressedSize));
+      log("原始大小："+formatBytes(entry.uncompressedSize));
+
+      if(manifestFile && manifestFile.size!==null){
+        log("Manifest 大小："+manifestFile.size);
+
+        if(manifestFile.size!==entry.uncompressedSize){
+          log("FAIL | Manifest / ZIP 大小不一致","fail");
+          failed++;
+          continue;
+        }
+      }
+
+      try{
+        const range=await getEntryDataRange(zipBlob,entry);
+
+        log("Local Header：PASS","pass");
+        log("Data Offset："+range.dataOffset);
+        log("数据范围："+range.dataOffset+" - "+range.dataEnd);
+
+        let result;
+
+        if(entry.method===0){
+          log("读取方式：STORE 直接读取 Header");
+          result=await readStoreHeader(
+            zipBlob,range,entry
+          );
+        }else if(entry.method===8){
+          log("读取方式：DEFLATE 流式解压 Header");
+          result=await readDeflateHeader(
+            zipBlob,range,entry
+          );
+        }else{
+          throw new Error(
+            "不支持的 ZIP 压缩方式："+entry.method
+          );
+        }
+
+        log("Header 读取：PASS","pass");
+        log("Header 长度："+result.headerLength);
+        log("Header 实际字节："+result.headerBytes.length);
+
+        const report=inspectSafetensors(
+          result.headerBytes,
+          entry.uncompressedSize
+        );
+
+        log("Tensor 数量："+report.tensorCount);
+        log("数据区大小："+formatBytes(report.dataSize));
+        log("Tensor 数据总字节："+report.tensorBytes);
+        log("dtype："+JSON.stringify(report.dtypeCount));
+
+        log("无效 Tensor："+report.invalid);
+        log("未知 dtype："+report.unknown);
+        log("Shape 错误："+report.shapeErrors);
+        log("数据长度错误："+report.lengthErrors);
+        log("越界 Tensor："+report.outOfBounds);
+        log("Tensor 重叠："+report.overlaps);
+
+        if(report.errors.length){
+          log("结构错误详情：","warn");
+
+          for(const err of report.errors.slice(0,30)){
+            log("  - "+err,"fail");
+          }
+
+          if(report.errors.length>30){
+            log("其余错误省略："+(report.errors.length-30));
+          }
+        }
+
+        if(report.structurePass){
+          passed++;
+          log("PASS | Safetensors Header 结构检查","pass");
+        }else{
+          failed++;
+          log("FAIL | Safetensors Header 结构检查","fail");
+        }
+
+      }catch(err){
+        failed++;
+        log("FAIL | "+err.message,"fail");
+        log("错误类型："+(err.name||"Error"),"warn");
+      }
+
+      checked++;
+    }
+
+    log("");
+    log("========== FINAL SUMMARY ==========");
+    log("Manifest 文件："+manifestFiles.length);
+    log("ZIP 文件匹配："+matched);
+    log("缺失文件："+missing);
+    log("大小不匹配："+sizeMismatch);
+    log("权重文件检查："+checked);
+    log("Header 通过："+passed);
+    log("Header 失败："+failed);
+
+    const allPass =
+      missing===0 &&
+      sizeMismatch===0 &&
+      checked===3 &&
+      passed===3 &&
+      failed===0;
+
+    if(allPass){
+      log("");
+      log("PASS | V7.4.2 HEADER AUDIT","pass");
+      $("summary").innerHTML=
+        '<span class="pass status">3/3 权重 Header 结构检查通过</span>';
+    }else{
+      log("");
+      log("FAIL | V7.4.2 HEADER AUDIT 未全部通过","fail");
+
+      $("summary").innerHTML=
+        '<span class="fail status">Header 通过 '+passed+
+        '/3；失败 '+failed+
+        '。请查看具体错误。</span>';
+    }
+
+    log("");
+    log("注意：本次仅检查 Safetensors Header。");
+    log("没有完整读取全部 Tensor 数据。");
+    log("尚未执行完整 Text Encoder / UNet / VAE 推理。");
+
+    setProgress(100,"审计完成");
+
+  }catch(err){
+    log("FATAL | "+err.message,"fail");
+    $("summary").innerHTML=
+      '<span class="fail">审计中断：'+
+      String(err.message).replace(/</g,"&lt;")+
+      '</span>';
+    setProgress(100,"审计中断");
+  }finally{
+    running=false;
+    updateReady();
+  }
+}
+
+$("runAudit").addEventListener("click",runAudit);
+
+loadManifest();
+</script>
+</body>
+</html>
