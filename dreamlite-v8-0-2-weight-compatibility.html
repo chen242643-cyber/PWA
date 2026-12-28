@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V8.0.2</title>
+<style>
+:root{--bg:#100f18;--panel:#1b1927;--line:#393247;--pink:#ff83bd;--green:#72e0a1;--yellow:#ffd477;--red:#ff7777;--text:#f4efff}
+*{box-sizing:border-box}
+body{margin:0;padding:18px 13px 45px;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+main{max-width:900px;margin:auto}
+h1{color:var(--pink);font-size:25px}
+h2{font-size:17px}
+p{font-size:13px;line-height:1.7;color:#aaa2ba}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:15px;margin:13px 0}
+button,.label{display:inline-block;border:0;border-radius:9px;background:var(--pink);color:#211323;padding:13px 17px;font-weight:bold;margin:5px 4px 5px 0}
+.secondary{background:#393247;color:white}
+input{display:none}
+#status{white-space:pre-wrap;background:#292438;padding:12px;border-radius:9px;font-size:13px;line-height:1.6;overflow-wrap:anywhere}
+.progress{height:7px;background:#393247;border-radius:9px;overflow:hidden;margin:12px 0}
+#bar{height:100%;width:0;background:var(--pink)}
+.row{padding:10px 0;border-bottom:1px solid var(--line);font-size:12px;overflow-wrap:anywhere}
+.badge{float:right;padding:3px 7px;border-radius:5px;font-size:10px}
+.pass{background:#173c2a;color:var(--green)}
+.warn{background:#46391e;color:var(--yellow)}
+.fail{background:#482626;color:var(--red)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#11101a;padding:12px;border-radius:9px;font-size:11px;line-height:1.6;max-height:550px;overflow:auto}
+.small{font-size:11px;color:#aaa2ba}
+</style>
+</head>
+<body>
+<main>
+<h1>DreamLite V8.0.2</h1>
+<p>WEIGHT STRUCTURE & CONFIG COMPATIBILITY AUDIT<br>读取现有 ZIP · ZIP64 · Safetensors Header · 不解压完整权重</p>
+
+<div class="card">
+<h2>① 选择现有模型 ZIP</h2>
+<label class="label" for="zip">选择 ZIP 文件</label>
+<input id="zip" type="file" accept=".zip,application/zip">
+<div id="info" class="small">尚未选择文件</div>
+<div class="progress"><div id="bar"></div></div>
+<button id="run" disabled>开始 V8.0.2 审计</button>
+<button id="clear" class="secondary">清除</button>
+</div>
+
+<div class="card">
+<h2>② 审计进度</h2>
+<div id="status">等待选择 ZIP。</div>
+</div>
+
+<div class="card">
+<h2>③ 配置维度检查</h2>
+<div id="config">等待审计。</div>
+</div>
+
+<div class="card">
+<h2>④ Safetensors 权重结构</h2>
+<div id="weights">等待审计。</div>
+</div>
+
+<div class="card">
+<h2>⑤ 最终报告</h2>
+<button id="copy" class="secondary" disabled>复制完整报告</button>
+<pre id="report">等待审计。</pre>
+</div>
+
+<div class="card">
+<h2>说明</h2>
+<p>本版本只解压三个 Safetensors 文件的 Header，不读取全部权重数据。不会修改 ZIP，不会重新下载模型。</p>
+<p>Header 通过不等于权重数值正确，也不等于 CoreML 转换成功。最终还需将实际 Tensor 名称和 Shape 与官方导出脚本逐项比对。</p>
+</div>
+</main>
+
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+let file=null,entries=[],reportText="";
+const configs={};
+const headers={};
+const errors=[];
+const notes=[];
+const checks=[];
+
+const configPaths=[
+"model_index.json",
+"text_encoder/config.json",
+"unet/config.json",
+"vae/config.json",
+"scheduler/scheduler_config.json",
+"processor/preprocessor_config.json",
+"processor/tokenizer_config.json",
+"tokenizer/tokenizer_config.json"
+];
+
+const weightPaths=[
+"text_encoder/model.safetensors",
+"unet/diffusion_pytorch_model.safetensors",
+"vae/diffusion_pytorch_model.safetensors"
+];
+
+function status(s){$("status").textContent=s}
+function progress(n){$("bar").style.width=n+"%"}
+function clean(s){
+return s.replace(/\\/g,"/").replace(/^\/+/,"")
+.replace(/^(?:Upload file|Upload|upload|model|models)\//i,"");
+}
+function find(path){
+return entries.find(x=>clean(x.name).toLowerCase()===clean(path).toLowerCase());
+}
+function num64(v,p){
+let n;
+if(v.getBigUint64)n=v.getBigUint64(p,true);
+else n=BigInt(v.getUint32(p,true))+(BigInt(v.getUint32(p+4,true))<<32n);
+if(n>BigInt(Number.MAX_SAFE_INTEGER))throw Error("ZIP偏移超出安全范围");
+return Number(n);
+}
+function eocd(v){
+let min=Math.max(0,v.byteLength-22-65535);
+for(let p=v.byteLength-22;p>=min;p--){
+if(v.getUint32(p,true)===0x06054b50){
+if(p+22+v.getUint16(p+20,true)<=v.byteLength)return p;
+}
+}
+throw Error("找不到 ZIP EOCD");
+}
+async function directory(blob){
+let size=Math.min(blob.size,1024*1024);
+let a=await blob.slice(blob.size-size).arrayBuffer();
+let v=new DataView(a),p=eocd(v);
+let count=v.getUint16(p+10,true);
+let cdSize=v.getUint32(p+12,true);
+let cdOffset=v.getUint32(p+16,true);
+let absolute=blob.size-size+p;
+
+if(count===65535||cdSize===4294967295||cdOffset===4294967295){
+let loc=await blob.slice(absolute-20,absolute).arrayBuffer();
+let lv=new DataView(loc);
+if(lv.getUint32(0,true)!==0x07064b50)throw Error("ZIP64 Locator缺失");
+let off=num64(lv,8);
+let z=await blob.slice(off,off+56).arrayBuffer();
+let zv=new DataView(z);
+if(zv.getUint32(0,true)!==0x06064b50)throw Error("ZIP64 EOCD错误");
+count=num64(zv,32);
+cdSize=num64(zv,40);
+cdOffset=num64(zv,48);
+}
+if(count>200000)throw Error("ZIP条目过多");
+let data=await blob.slice(cdOffset,cdOffset+cdSize).arrayBuffer();
+let d=new DataView(data),out=[],i=0;
+let decoder=new TextDecoder();
+
+for(let n=0;n<count;n++){
+if(i+46>d.byteLength||d.getUint32(i,true)!==0x02014b50)throw Error("中央目录损坏");
+let flags=d.getUint16(i+8,true);
+let method=d.getUint16(i+10,true);
+let crc=d.getUint32(i+16,true);
+let cs=BigInt(d.getUint32(i+20,true));
+let us=BigInt(d.getUint32(i+24,true));
+let nl=d.getUint16(i+28,true);
+let el=d.getUint16(i+30,true);
+let cl=d.getUint16(i+32,true);
+let lo=BigInt(d.getUint32(i+42,true));
+let end=i+46+nl+el+cl;
+if(end>d.byteLength)throw Error("目录长度错误");
+let name=decoder.decode(new Uint8Array(data,i+46,nl));
+let q=i+46+nl,qe=q+el;
+while(q+4<=qe){
+let id=d.getUint16(q,true),len=d.getUint16(q+2,true),s=q+4;
+if(s+len>qe)break;
+if(id===1){
+let r=s;
+if(us===4294967295n)us=num64(d,r),r+=8;
+if(cs===4294967295n)cs=num64(d,r),r+=8;
+if(lo===4294967295n)lo=num64(d,r),r+=8;
+}
+q=s+len;
+}
+function safe(x){if(x>BigInt(Number.MAX_SAFE_INTEGER))throw Error("ZIP64文件过大");return Number(x)}
+out.push({name,flags,method,crc,cs:safe(cs),us:safe(us),lo:safe(lo)});
+i=end;
+}
+return out;
+}
+async function localData(blob,e){
+let a=await blob.slice(e.lo,e.lo+30).arrayBuffer();
+let v=new DataView(a);
+if(v.getUint32(0,true)!==0x04034b50)throw Error("Local Header错误："+e.name);
+let nl=v.getUint16(26,true),el=v.getUint16(28,true);
+let start=e.lo+30+nl+el;
+return blob.slice(start,start+e.cs);
+}
+async function readSmall(blob,e){
+if(e.flags&1)throw Error("ZIP加密文件");
+if(e.us>20*1024*1024)throw Error("配置超过20MB");
+let data=await localData(blob,e),out;
+if(e.method===0)out=data;
+else if(e.method===8){
+out=await new Response(data.stream().pipeThrough(new DecompressionStream("deflate-raw"))).blob();
+}else throw Error("不支持压缩方法："+e.method);
+if(out.size!==e.us)throw Error("解压大小不匹配");
+return await out.text();
+}
+async function readPrefix(blob,e,max){
+if(e.flags&1)throw Error("ZIP加密文件");
+let data=await localData(blob,e);
+if(e.method===0)return await data.slice(0,max).arrayBuffer();
+if(e.method!==8)throw Error("不支持压缩方法："+e.method);
+if(typeof DecompressionStream==="undefined")throw Error("浏览器不支持DEFLATE流");
+let reader=data.stream().pipeThrough(new DecompressionStream("deflate-raw")).getReader();
+let parts=[],total=0;
+try{
+while(total<max){
+let r=await reader.read();
+if(r.done)break;
+parts.push(r.value);
+total+=r.value.length;
+}
+}catch(e){throw Error("Header流读取失败："+e.message)}
+finally{try{await reader.cancel()}catch{}}
+let out=new Uint8Array(Math.min(total,max)),offset=0;
+for(let p of parts){
+let take=Math.min(p.length,out.length-offset);
+out.set(p.subarray(0,take),offset);offset+=take;
+if(offset>=out.length)break;
+}
+return out.buffer;
+}
+function parseConfig(raw,path){
+let x=JSON.parse(raw);
+if(!x||typeof x!=="object"||Array.isArray(x))throw Error("JSON顶层不是对象");
+configs[path]=x;
+return x;
+}
+function tensorHeader(buffer,path){
+let v=new DataView(buffer);
+if(v.byteLength<8)throw Error("Safetensors Header不足8字节");
+let len=num64(v,0);
+if(len<2||len>20*1024*1024)throw Error("Header长度异常："+len);
+let need=8+len;
+if(v.byteLength<need)throw Error("Header未读取完整");
+let bytes=new Uint8Array(buffer,8,len);
+let obj=JSON.parse(new TextDecoder().decode(bytes));
+let names=Object.keys(obj).filter(k=>k!=="__metadata__");
+let dtypes={},bad=0,examples=[];
+for(let name of names){
+let t=obj[name];
+if(!t||!Array.isArray(t.shape)||!Array.isArray(t.data_offsets)){bad++;continue}
+let dtype=t.dtype||"UNKNOWN";
+dtypes[dtype]=(dtypes[dtype]||0)+1;
+if(examples.length<12)examples.push({
+name,dtype,shape:t.shape.join("×"),
+offsets:t.data_offsets.join("..")
+});
+}
+return {path,headerLength:len,tensors:names.length,dtypes,bad,examples,metadata:obj.__metadata__||{}};
+}
+function nested(obj,path){
+return path.split(".").reduce((v,k)=>v&&v[k]!==undefined?v[k]:undefined,obj);
+}
+function fmt(x){
+if(x===undefined||x===null)return "未提供";
+if(Array.isArray(x))return x.join(", ");
+if(typeof x==="object")return JSON.stringify(x);
+return String(x);
+}
+function check(name,ok,detail){
+checks.push({name,ok,detail});
+}
+function configAudit(){
+let te=configs["text_encoder/config.json"]||{};
+let un=configs["unet/config.json"]||{};
+let vae=configs["vae/config.json"]||{};
+let mi=configs["model_index.json"]||{};
+let sch=configs["scheduler/scheduler_config.json"]||{};
+let hidden=nested(te,"text_config.hidden_size");
+if(hidden===undefined)hidden=te.hidden_size;
+let cross=un.cross_attention_dim;
+let rows=[
+["Pipeline",mi._class_name],
+["Text Encoder architectures",te.architectures],
+["Text Encoder model_type",te.model_type],
+["Text Encoder text_config.hidden_size",hidden],
+["Text Encoder top-level hidden_size",te.hidden_size],
+["Text Encoder text_config",te.text_config],
+["UNet class",un._class_name],
+["UNet cross_attention_dim",cross],
+["UNet block_out_channels",un.block_out_channels],
+["UNet attention_head_dim",un.attention_head_dim],
+["UNet in_channels",un.in_channels],
+["UNet out_channels",un.out_channels],
+["VAE latent_channels",vae.latent_channels],
+["VAE scaling_factor",vae.scaling_factor],
+["Scheduler",sch._class_name]
+];
+$("config").innerHTML=rows.map(r=>'<div class="row">'+r[0]+': '+fmt(r[1])+'</div>').join("");
+
+if(hidden!==undefined&&cross!==undefined){
+let ok=Array.isArray(cross)?cross.includes(hidden):Number(cross)===Number(hidden);
+check("Text Encoder / UNet维度匹配",ok,"hidden_size="+hidden+"；cross_attention_dim="+fmt(cross));
+}else{
+check("Text Encoder / UNet维度匹配",false,"关键维度缺失，无法比较");
+}
+check("Pipeline名称",String(mi._class_name||"").toLowerCase().includes("dreamlite"),fmt(mi._class_name));
+check("UNet通道配置",Array.isArray(un.block_out_channels)&&un.block_out_channels.length>0,fmt(un.block_out_channels));
+check("VAE latent_channels",Number(vae.latent_channels)>0,fmt(vae.latent_channels));
+check("Scheduler类型",!!sch._class_name,fmt(sch._class_name));
+return {hidden,cross};
+}
+function weightAudit(){
+let html="";
+for(let path of weightPaths){
+let h=headers[path];
+if(!h){html+='<div class="row">'+path+' <span class="badge warn">未读取</span></div>';continue}
+html+='<div class="row"><b>'+path+'</b><br>'+
+'Tensors: '+h.tensors+'<br>'+
+'Header: '+h.headerLength+' bytes<br>'+
+'Invalid entries: '+h.bad+'<br>'+
+'DTYPE: '+fmt(h.dtypes)+'<br>'+
+'示例 Tensor:<br>'+
+h.examples.map(t=>t.name+' | '+t.dtype+' | ['+t.shape+']').join("<br>")+
+'</div>';
+}
+$("weights").innerHTML=html;
+}
+function makeReport(){
+let lines=[];
+lines.push("========== DREAMLITE V8.0.2 ==========");
+lines.push("ZIP: "+file.name);
+lines.push("ZIP size: "+file.size);
+lines.push("ZIP entries: "+entries.length);
+lines.push("");
+lines.push("========== CONFIGURATION ==========");
+for(let p of configPaths)lines.push((configs[p]?"PASS":"WARN")+" | "+p);
+let te=configs["text_encoder/config.json"]||{};
+let un=configs["unet/config.json"]||{};
+let mi=configs["model_index.json"]||{};
+let hidden=nested(te,"text_config.hidden_size");
+if(hidden===undefined)hidden=te.hidden_size;
+lines.push("Pipeline: "+fmt(mi._class_name));
+lines.push("Text Encoder hidden_size: "+fmt(hidden));
+lines.push("UNet cross_attention_dim: "+fmt(un.cross_attention_dim));
+lines.push("UNet block_out_channels: "+fmt(un.block_out_channels));
+lines.push("");
+lines.push("========== INTERNAL CHECKS ==========");
+for(let c of checks)lines.push((c.ok?"PASS":"WARN")+" | "+c.name+" | "+c.detail);
+lines.push("");
+lines.push("========== SAFETENSORS HEADERS ==========");
+for(let p of weightPaths){
+let h=headers[p];
+if(!h){lines.push("FAIL | "+p);continue}
+lines.push("PASS | "+p);
+lines.push("Header length: "+h.headerLength);
+lines.push("Tensor count: "+h.tensors);
+lines.push("Invalid tensor entries: "+h.bad);
+lines.push("Dtypes: "+JSON.stringify(h.dtypes));
+for(let t of h.examples)lines.push("TENSOR | "+t.name+" | "+t.dtype+" | "+t.shape);
+}
+lines.push("");
+lines.push("========== FINAL ==========");
+lines.push("Config JSON: "+configPaths.filter(p=>configs[p]).length+"/"+configPaths.length);
+lines.push("Safetensors headers: "+Object.keys(headers).length+"/"+weightPaths.length);
+lines.push("Internal checks passed: "+checks.filter(c=>c.ok).length);
+lines.push("Internal checks warnings: "+checks.filter(c=>!c.ok).length);
+lines.push("Full weight data CRC: NOT RUN");
+lines.push("Tensor semantic compatibility: NOT VERIFIED");
+lines.push("Official CoreML export compatibility: BLOCKED / NOT VERIFIED");
+lines.push("CoreML conversion: NOT RUN");
+lines.push("Text Encoder inference: NOT RUN");
+lines.push("UNet inference: NOT RUN");
+lines.push("VAE inference: NOT RUN");
+lines.push("Image generation: NOT RUN");
+lines.push("");
+lines.push("NOTE: Header inspection does not prove full weight integrity or inference capability.");
+lines.push("========== END ==========");
+reportText=lines.join("\n");
+$("report").textContent=reportText;
+$("copy").disabled=false;
+}
+async function run(){
+$("run").disabled=true;$("copy").disabled=true;
+for(let k of Object.keys(configs))delete configs[k];
+for(let k of Object.keys(headers))delete headers[k];
+errors.length=0;notes.length=0;checks.length=0;
+$("config").textContent="读取中……";
+$("weights").textContent="读取中……";
+try{
+status("正在读取 ZIP 中央目录……");
+entries=await directory(file);
+progress(8);
+for(let i=0;i<configPaths.length;i++){
+let p=configPaths[i],e=find(p);
+if(e){
+try{parseConfig(await readSmall(file,e),p)}
+catch(err){errors.push(p+": "+err.message)}
+}
+progress(8+(i+1)/configPaths.length*22);
+status("配置读取："+(i+1)+"/"+configPaths.length+"\n"+p);
+}
+let dims=configAudit();
+progress(35);
+for(let i=0;i<weightPaths.length;i++){
+let p=weightPaths[i],e=find(p);
+if(!e){errors.push("缺少权重："+p);continue}
+try{
+status("正在读取 Safetensors Header："+p+"\n不会解压完整权重。");
+let prefix=await readPrefix(file,e,20*1024*1024);
+headers[p]=tensorHeader(prefix,p);
+}catch(err){errors.push(p+": "+err.message)}
+progress(35+(i+1)/weightPaths.length*55);
+}
+weightAudit();
+makeReport();
+progress(100);
+status("V8.0.2 审计完成。\n配置文件："+configPaths.filter(p=>configs[p]).length+"/8"+
+"\nSafetensors Header："+Object.keys(headers).length+"/3"+
+"\n内部检查："+checks.filter(c=>c.ok).length+" PASS"+
+"\n注意：官方导出兼容性仍需核对。");
+}catch(e){
+status("审计失败："+e.message);
+$("report").textContent="ERROR\n"+e.stack;
+}finally{$("run").disabled=false}
+}
+$("zip").addEventListener("change",e=>{
+file=e.target.files[0]||null;
+$("info").textContent=file?file.name+" · "+(file.size/1e9).toFixed(2)+" GB":"未选择";
+$("run").disabled=!file;
+status(file?"ZIP已选择，等待审计。":"等待选择 ZIP。");
+});
+$("run").addEventListener("click",run);
+$("clear").addEventListener("click",()=>{
+file=null;entries=[];reportText="";
+$("zip").value="";$("info").textContent="尚未选择文件";
+$("run").disabled=true;$("copy").disabled=true;
+$("config").textContent="等待审计。";
+$("weights").textContent="等待审计。";
+$("report").textContent="等待审计。";
+progress(0);status("等待选择 ZIP。");
+});
+$("copy").addEventListener("click",async()=>{
+try{await navigator.clipboard.writeText(reportText);status("完整报告已复制。")}
+catch(e){let t=document.createElement("textarea");t.value=reportText;document.body.appendChild(t);t.select();document.execCommand("copy");t.remove();status("报告已复制。")}
+});
+</script>
+</body>
+</html>
