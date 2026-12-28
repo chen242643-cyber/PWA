@@ -1,0 +1,826 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V7.2 一次性导入与核验</title>
+<style>
+:root{
+--bg:#100f18;--card:#1b1926;--line:#393447;
+--pink:#ff83bd;--green:#71e0ad;
+--red:#ff7373;--yellow:#ffd479;--muted:#aaa5b8
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:16px;background:var(--bg);
+color:#f5f1fa;font:15px -apple-system,sans-serif;
+line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h1,h2{color:var(--pink)}
+.card{
+background:var(--card);border:1px solid var(--line);
+border-radius:15px;padding:15px;margin:14px 0
+}
+button,input{
+width:100%;padding:13px;margin:7px 0;
+border-radius:10px;border:1px solid var(--line);
+background:#292536;color:white;font-size:15px
+}
+button{
+background:var(--pink);color:#241321;
+border:0;font-weight:bold
+}
+button:disabled{opacity:.4}
+pre{
+white-space:pre-wrap;word-break:break-word;
+background:#0b0a10;padding:13px;border-radius:10px;
+font-size:12px;max-height:60vh;overflow:auto
+}
+.small{font-size:12px;color:var(--muted)}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+.warn{color:var(--yellow)}
+.progress{
+height:9px;background:#393447;
+border-radius:20px;overflow:hidden
+}
+#bar{height:100%;width:0;background:var(--green)}
+.note{border-left:3px solid var(--yellow);padding-left:10px}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V7.2 一次性导入与核验</h1>
+
+<div class="card">
+<h2>一、远程模型清单</h2>
+<button id="load">重新读取 Manifest</button>
+<div id="status" class="small">正在读取……</div>
+</div>
+
+<div class="card">
+<h2>二、一次性导入</h2>
+
+<p>
+优先选择完整 DreamLite 文件夹。
+如果 iPhone 文件选择器无法选文件夹，
+请把完整模型目录压缩成一个 ZIP，再选择 ZIP。
+ZIP 内必须保留原来的目录结构。
+</p>
+
+<label>方式 A：选择完整模型文件夹</label>
+<input id="folder" type="file"
+webkitdirectory directory multiple>
+
+<label>方式 B：选择一个完整 ZIP 压缩包</label>
+<input id="zipfile" type="file"
+accept=".zip,application/zip">
+
+<label>方式 C：选择多个模型文件（备用）</label>
+<input id="files" type="file" multiple>
+
+<button id="check">开始导入并核验</button>
+
+<div class="progress">
+<div id="bar"></div>
+</div>
+
+<p id="progress" class="small">等待选择</p>
+
+<p class="small note">
+ZIP 模式只读取压缩包目录和小型配置文件，
+不会把 4GB 级权重解压到内存。
+ZIP 内 Safetensors 权重头会标记为未读取，
+不会虚报通过。
+</p>
+</div>
+
+<div class="card">
+<h2>三、核验报告</h2>
+<pre id="log">DREAMLITE V7.2 READY</pre>
+</div>
+
+<div class="card">
+<button id="copy" disabled>复制报告</button>
+<button id="save" disabled>保存 JSON 报告</button>
+</div>
+
+<div class="card">
+<p class="small">
+本工具在浏览器本地检查文件路径、大小、JSON
+和可直接读取的 Safetensors Header。
+不会上传本地模型，不执行完整模型推理或生图。
+</p>
+</div>
+
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.57/dist/zip.min.js"></script>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const MANIFEST="./data/dreamlite-bucket-manifest.json";
+
+let manifest=null;
+let report=null;
+
+const clean=p=>String(p||"")
+.replace(/\\/g,"/")
+.replace(/^\.\//,"")
+.replace(/^\/+/,"");
+
+function bytes(n){
+if(n<1024)return n+" B";
+if(n<1048576)return (n/1024).toFixed(2)+" KB";
+if(n<1073741824)return (n/1048576).toFixed(2)+" MB";
+return (n/1073741824).toFixed(3)+" GiB";
+}
+
+function say(s){
+$("log").textContent+=s+"\n";
+}
+
+function setProgress(done,total,label){
+const pct=total?Math.round(done/total*100):0;
+$("bar").style.width=pct+"%";
+$("progress").textContent=
+label+" "+done+"/"+total+" ("+pct+"%)";
+}
+
+async function loadManifest(){
+
+$("load").disabled=true;
+
+try{
+
+const r=await fetch(
+MANIFEST+"?t="+Date.now(),
+{cache:"no-store"}
+);
+
+if(!r.ok)throw Error("HTTP "+r.status);
+
+const d=await r.json();
+
+if(!Array.isArray(d.files))
+throw Error("Manifest 缺少 files 列表");
+
+manifest=d;
+
+$("status").innerHTML=
+'<span class="good">PASS</span> '+
+d.file_count+" 个远程文件 | "+
+bytes(d.total_bytes)+" | "+d.bucket_id;
+
+$("log").textContent=
+"DREAMLITE V7.2 READY\n"+
+"Manifest 读取成功\n"+
+"Bucket: "+d.bucket_id+"\n"+
+"远程文件数: "+d.file_count+"\n"+
+"远程总大小: "+bytes(d.total_bytes)+"\n";
+
+}catch(e){
+
+$("status").textContent="Manifest 读取失败："+e.message;
+say("MANIFEST ERROR: "+e.message);
+
+}finally{
+
+$("load").disabled=false;
+
+}
+
+}
+
+const DTYPE={
+BOOL:1,U8:1,I8:1,
+F8_E4M3:1,F8_E5M2:1,
+I16:2,U16:2,F16:2,BF16:2,
+I32:4,U32:4,F32:4,
+I64:8,U64:8,F64:8
+};
+
+async function inspectSafe(file){
+
+if(file.size<8)
+throw Error("文件不足 8 字节");
+
+const first=await file.slice(0,8).arrayBuffer();
+
+const len=Number(
+new DataView(first).getBigUint64(0,true)
+);
+
+if(
+!Number.isSafeInteger(len)||
+len<2||
+len>file.size-8||
+len>64*1024*1024
+){
+throw Error("Safetensors Header 长度异常");
+}
+
+const h=JSON.parse(
+await file.slice(8,8+len).text()
+);
+
+const dataLen=file.size-8-len;
+const ranges=[];
+
+let valid=0;
+let invalid=0;
+let unknown=0;
+let params=0;
+
+const dtypes=new Set();
+
+for(const [name,t] of Object.entries(h)){
+
+if(name==="__metadata__")continue;
+
+if(
+!t||
+!Array.isArray(t.shape)||
+!Array.isArray(t.data_offsets)||
+t.data_offsets.length!==2||
+t.shape.some(x=>!Number.isSafeInteger(x)||x<0)
+){
+invalid++;
+continue;
+}
+
+const unit=DTYPE[t.dtype];
+
+if(!unit){
+unknown++;
+continue;
+}
+
+const count=t.shape.reduce((a,b)=>a*b,1);
+const [a,b]=t.data_offsets;
+const expected=count*unit;
+
+if(
+!Number.isSafeInteger(count)||
+!Number.isSafeInteger(expected)||
+!Number.isSafeInteger(a)||
+!Number.isSafeInteger(b)||
+a<0||b<a||b>dataLen||
+b-a!==expected
+){
+invalid++;
+continue;
+}
+
+valid++;
+params+=count;
+dtypes.add(t.dtype);
+ranges.push([a,b]);
+
+}
+
+ranges.sort((a,b)=>a[0]-b[0]);
+
+let overlap=0;
+
+for(let i=1;i<ranges.length;i++){
+if(ranges[i][0]<ranges[i-1][1])overlap++;
+}
+
+return{
+tensorCount:Object.keys(h).filter(k=>k!=="__metadata__").length,
+valid,invalid,overlap,unknown,params,
+dtypes:[...dtypes]
+};
+
+}
+
+function normalizeRoot(path,expectedPaths){
+
+path=clean(path);
+
+if(expectedPaths.has(path))
+return path;
+
+const matches=[...expectedPaths].filter(
+p=>path.endsWith("/"+p)
+);
+
+return matches.length===1?matches[0]:null;
+
+}
+
+async function collectLocal(){
+
+const all=[
+...$("folder").files,
+...$("files").files
+];
+
+const seen=new Set();
+const out=[];
+
+for(const f of all){
+
+const p=clean(f.webkitRelativePath||f.name);
+const key=p+"|"+f.size+"|"+f.lastModified;
+
+if(!seen.has(key)){
+
+seen.add(key);
+
+out.push({
+path:p,
+size:f.size,
+file:f,
+source:"local"
+});
+
+}
+
+}
+
+return out;
+
+}
+
+async function collectZip(zipFile){
+
+if(!window.zip||!zip.ZipReader){
+throw Error(
+"ZIP 读取库未加载。请保持网络连接后刷新页面。"
+);
+}
+
+const reader=new zip.ZipReader(
+new zip.BlobReader(zipFile)
+);
+
+try{
+
+const entries=await reader.getEntries();
+const out=[];
+
+for(const e of entries){
+
+if(e.directory)continue;
+
+out.push({
+path:clean(e.filename),
+size:e.uncompressedSize,
+entry:e,
+source:"zip"
+});
+
+}
+
+return {items:out,reader};
+
+}catch(e){
+
+await reader.close();
+throw e;
+
+}
+
+}
+
+async function readZipText(entry){
+
+return await entry.getData(new zip.TextWriter());
+
+}
+
+async function run(){
+
+$("check").disabled=true;
+$("copy").disabled=true;
+$("save").disabled=true;
+
+$("log").textContent="";
+$("bar").style.width="0%";
+
+let zipReader=null;
+
+try{
+
+if(!manifest)
+throw Error("请先成功读取 Manifest");
+
+const zipFile=$("zipfile").files[0];
+
+let items=[];
+let mode="本地文件";
+
+if(zipFile){
+
+mode="ZIP 压缩包";
+
+const z=await collectZip(zipFile);
+
+items=z.items;
+zipReader=z.reader;
+
+}else{
+
+items=await collectLocal();
+
+}
+
+if(!items.length)
+throw Error("没有选中文件");
+
+const paths=new Set(
+manifest.files.map(x=>clean(x.path))
+);
+
+const matched=new Map();
+const ambiguous=[];
+const unmatched=[];
+const inventory=[];
+
+for(const x of items){
+
+const p=normalizeRoot(x.path,paths);
+
+inventory.push({
+path:x.path,
+size:x.size,
+source:x.source
+});
+
+if(!p){
+
+unmatched.push(x.path);
+continue;
+
+}
+
+if(matched.has(p)){
+
+ambiguous.push({
+local:x.path,
+target:p,
+reason:"同一远程路径重复导入"
+});
+
+continue;
+
+}
+
+matched.set(p,x);
+
+}
+
+const missing=[];
+const mismatch=[];
+const jsonErrors=[];
+const safeResults=[];
+const fileResults=[];
+
+say("========== DREAMLITE V7.2 ==========");
+say("导入方式: "+mode);
+say("Manifest 文件数: "+manifest.file_count);
+say("本地/压缩包文件数: "+items.length);
+say("成功匹配路径数: "+matched.size);
+
+say("导入总大小: "+bytes(
+items.reduce((n,x)=>n+x.size,0)
+));
+
+say("");
+say("========== LOCAL FILE INVENTORY ==========");
+
+inventory.forEach(x=>
+say("LOCAL | "+x.path+" | "+x.size+" bytes")
+);
+
+for(let i=0;i<manifest.files.length;i++){
+
+const ex=manifest.files[i];
+const p=clean(ex.path);
+const x=matched.get(p);
+
+const row={
+path:p,
+expectedSize:ex.size,
+status:"MISSING"
+};
+
+if(!x){
+
+missing.push(p);
+fileResults.push(row);
+
+setProgress(i+1,manifest.files.length,"核验");
+continue;
+
+}
+
+row.actualSize=x.size;
+
+row.status=
+x.size===ex.size?"PASS":"SIZE_MISMATCH";
+
+if(x.size!==ex.size)
+mismatch.push(p);
+
+if(p.endsWith(".json")){
+
+try{
+
+if(x.source==="local"){
+
+JSON.parse(await x.file.text());
+
+}else if(x.size<=25*1024*1024){
+
+JSON.parse(await readZipText(x.entry));
+
+}else{
+
+throw Error("配置文件超过 25MB，跳过安全读取");
+
+}
+
+row.jsonValid=true;
+
+}catch(e){
+
+row.jsonValid=false;
+row.jsonError=e.message;
+jsonErrors.push(p);
+
+}
+
+}
+
+if(p.endsWith(".safetensors")){
+
+if(x.source==="local"){
+
+try{
+
+row.safetensors=await inspectSafe(x.file);
+
+safeResults.push({
+path:p,
+...row.safetensors
+});
+
+say("Safetensors Header 检查完成: "+p);
+
+}catch(e){
+
+row.status="HEADER_ERROR";
+row.error=e.message;
+
+say("Safetensors Header ERROR: "+p+" | "+e.message);
+
+}
+
+}else{
+
+row.headerCheck="NOT_READ_FROM_ZIP";
+
+say("Safetensors Header 未读取（ZIP 模式保护内存）: "+p);
+
+}
+
+}
+
+fileResults.push(row);
+
+setProgress(i+1,manifest.files.length,"核验");
+
+}
+
+const invalid=safeResults.reduce((n,x)=>n+x.invalid,0);
+const overlap=safeResults.reduce((n,x)=>n+x.overlap,0);
+const unknown=safeResults.reduce((n,x)=>n+x.unknown,0);
+
+const required=[
+"model_index.json",
+"text_encoder/model.safetensors",
+"unet/diffusion_pytorch_model.safetensors",
+"vae/diffusion_pytorch_model.safetensors"
+];
+
+const requiredMissing=required.filter(p=>{
+
+const x=fileResults.find(y=>y.path===p);
+
+return !x||
+["MISSING","SIZE_MISMATCH","HEADER_ERROR"].includes(x.status);
+
+});
+
+const complete=
+missing.length===0&&
+mismatch.length===0&&
+jsonErrors.length===0&&
+ambiguous.length===0&&
+unmatched.length===0&&
+invalid===0&&
+overlap===0&&
+unknown===0&&
+fileResults.every(x=>x.status!=="HEADER_ERROR");
+
+report={
+
+version:"DreamLite V7.2",
+generatedAt:new Date().toISOString(),
+mode,
+bucket:manifest.bucket_id,
+
+summary:{
+manifestFiles:manifest.file_count,
+importedFiles:items.length,
+matchedFiles:matched.size,
+missingFiles:missing.length,
+sizeMismatch:mismatch.length,
+jsonErrors:jsonErrors.length,
+safetensorsHeadersRead:safeResults.length,
+invalidTensorOffsets:invalid,
+tensorOverlaps:overlap,
+unknownDtypes:unknown,
+ambiguousFiles:ambiguous.length,
+unmatchedFiles:unmatched.length,
+requiredMissing
+},
+
+files:fileResults,
+inventory,
+missing,
+sizeMismatch:mismatch,
+jsonErrors,
+ambiguous,
+unmatched,
+safetensors:safeResults,
+
+note:
+"File audit only. No full model inference executed. ZIP mode does not extract large Safetensors weights into memory; their headers are not inspected."
+
+};
+
+say("");
+say("========== COMPONENT AUDIT ==========");
+
+say((missing.length?"FAIL":"PASS")+
+" | Missing files: "+missing.length);
+
+say((mismatch.length?"FAIL":"PASS")+
+" | File size mismatch: "+mismatch.length);
+
+say((jsonErrors.length?"FAIL":"PASS")+
+" | JSON errors: "+jsonErrors.length);
+
+say((ambiguous.length?"FAIL":"PASS")+
+" | Ambiguous: "+ambiguous.length);
+
+say((unmatched.length?"WARN":"PASS")+
+" | Unmatched: "+unmatched.length);
+
+say("");
+say("========== SAFETENSORS ==========");
+
+safeResults.forEach(s=>{
+
+say(
+s.path+
+" | tensors="+s.tensorCount+
+" | valid="+s.valid+
+" | invalid="+s.invalid+
+" | overlap="+s.overlap+
+" | dtype="+s.dtypes.join(",")
+);
+
+});
+
+if(mode==="ZIP 压缩包"){
+say("ZIP 内 Safetensors Header 未读取；只按 ZIP 目录记录的解压后大小核对。");
+}
+
+say("");
+say("========== SUMMARY ==========");
+say("缺失文件: "+missing.length);
+say("大小不匹配: "+mismatch.length);
+say("JSON 错误: "+jsonErrors.length);
+say("已读取 Safetensors Header: "+safeResults.length);
+say("异常 Tensor: "+invalid);
+say("Tensor 重叠: "+overlap);
+say("未知数据类型: "+unknown);
+say("歧义文件: "+ambiguous.length);
+say("未匹配文件: "+unmatched.length);
+
+if(missing.length){
+
+say("");
+say("========== MISSING FILES ==========");
+missing.forEach(p=>say("MISSING | "+p));
+
+}
+
+if(mismatch.length){
+
+say("");
+say("========== SIZE MISMATCH ==========");
+mismatch.forEach(p=>say("MISMATCH | "+p));
+
+}
+
+if(ambiguous.length){
+
+say("");
+say("========== AMBIGUOUS FILES ==========");
+ambiguous.forEach(x=>
+say("AMBIGUOUS | "+x.local+" | "+x.target)
+);
+
+}
+
+if(unmatched.length){
+
+say("");
+say("========== UNMATCHED LOCAL FILES ==========");
+unmatched.forEach(p=>say("UNMATCHED | "+p));
+
+}
+
+say("");
+say("V7.2 FILE AUDIT: "+(complete?"PASS":"INCOMPLETE"));
+
+say("注意：ZIP 模式不读取大权重的 Safetensors Header。");
+say("文件核验不等于模型推理成功。");
+say("本次没有执行完整 Text Encoder、UNet、VAE 生图。");
+
+$("copy").disabled=false;
+$("save").disabled=false;
+
+}catch(e){
+
+say("ERROR: "+(e.stack||e.message));
+$("copy").disabled=false;
+
+}finally{
+
+if(zipReader){
+try{await zipReader.close()}catch(e){}
+}
+
+$("check").disabled=false;
+
+}
+
+}
+
+$("load").addEventListener("click",loadManifest);
+$("check").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+
+try{
+
+await navigator.clipboard.writeText(
+$("log").textContent
+);
+
+alert("报告已复制");
+
+}catch(e){
+
+alert("请长按报告手动复制");
+
+}
+
+});
+
+$("save").addEventListener("click",()=>{
+
+if(!report)return;
+
+const b=new Blob(
+[JSON.stringify(report,null,2)],
+{type:"application/json"}
+);
+
+const u=URL.createObjectURL(b);
+const a=document.createElement("a");
+
+a.href=u;
+a.download="dreamlite-v7-2-audit.json";
+a.click();
+
+setTimeout(()=>URL.revokeObjectURL(u),3000);
+
+});
+
+loadManifest();
+</script>
+</body>
+</html>
