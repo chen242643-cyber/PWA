@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V6.134 VAE审计</title>
+<style>
+:root{
+--bg:#100f18;
+--card:#1b1926;
+--line:#393447;
+--pink:#ff83bd;
+--green:#71e0ad;
+--red:#ff7d91
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;background:var(--bg);
+color:#f5f1fa;
+font:15px -apple-system,BlinkMacSystemFont,sans-serif;
+line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h1{font-size:23px}
+h2{font-size:17px;color:var(--pink)}
+.card{
+background:var(--card);
+border:1px solid var(--line);
+border-radius:15px;padding:16px;margin:14px 0
+}
+button,input{
+display:block;width:100%;padding:13px;
+margin:10px 0;border-radius:10px;
+border:1px solid var(--line);
+background:#292536;color:white;font-size:15px
+}
+button{
+background:var(--pink);
+color:#241321;font-weight:700;border:0
+}
+button:disabled{opacity:.45}
+pre{
+white-space:pre-wrap;word-break:break-word;
+background:#0b0a10;padding:13px;
+border-radius:10px;font-size:12px;
+max-height:70vh;overflow:auto
+}
+.small{font-size:12px;color:#aaa5b8}
+</style>
+</head>
+<body>
+<main>
+
+<h1>DreamLite V6.134</h1>
+<p>VAE真实 Safetensors 权重结构审计</p>
+
+<div class="card">
+<h2>选择 VAE 权重文件</h2>
+
+<p>目标文件：</p>
+<p><b>vae/diffusion_pytorch_model.safetensors</b></p>
+
+<input id="weights" type="file">
+
+<p class="small">
+在 iPhone 文件 App 中选择已经保存的 VAE 权重。
+只读取文件开头的 Header，不读取完整权重，
+不上传文件，不需要重新下载模型。
+</p>
+
+<button id="run">读取并审计 VAE 权重</button>
+<button id="copy" disabled>复制完整审计报告</button>
+<button id="save" disabled>保存审计报告 TXT</button>
+</div>
+
+<div class="card">
+<h2>审计结果</h2>
+<pre id="report">等待选择 VAE 权重文件。</pre>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+const DTYPE={
+BOOL:1,U8:1,I8:1,
+F8_E4M3:1,F8_E5M2:1,
+I16:2,U16:2,F16:2,BF16:2,
+I32:4,U32:4,F32:4,
+I64:8,U64:8,F64:8
+};
+
+let finalReport="";
+
+function fmt(n){
+return n.toLocaleString("en-US");
+}
+
+function shape(s){
+return "["+s.join(", ")+"]";
+}
+
+function classify(n){
+const x=n.toLowerCase();
+
+if(/encoder|\.enc\./.test(x))return "编码器";
+if(/decoder|\.dec\./.test(x))return "解码器";
+if(/quant|post_quant|pre_quant/.test(x))return "量化/潜空间映射";
+if(/norm/.test(x))return "归一化";
+if(/\.bias$/.test(x))return "偏置";
+
+return "其他";
+}
+
+async function audit(){
+
+const f=$("weights").files[0];
+
+if(!f){
+$("report").textContent=
+"请先选择 VAE/diffusion_pytorch_model.safetensors";
+return;
+}
+
+$("run").disabled=true;
+$("copy").disabled=true;
+$("save").disabled=true;
+
+const out=[];
+const add=s=>out.push(s);
+
+try{
+
+add("========== DREAMLITE V6.134 VAE AUDIT ==========");
+add("文件："+f.name);
+add("文件大小："+f.size+" bytes");
+add("文件大小："+(f.size/1024/1024).toFixed(2)+" MiB");
+
+if(f.name!=="diffusion_pytorch_model.safetensors"){
+add("提示：文件名与预期名称不同，仍继续检查。");
+}
+
+if(f.size<8){
+throw Error("文件小于8 bytes，不是有效 Safetensors 文件。");
+}
+
+// 只读取前8字节
+const first=await f.slice(0,8).arrayBuffer();
+
+const headerLen=
+new DataView(first).getBigUint64(0,true);
+
+if(headerLen>32n*1024n*1024n){
+throw Error("Header 超过32 MiB，停止读取。");
+}
+
+if(headerLen>BigInt(f.size-8)){
+throw Error("Header 长度超出文件大小。");
+}
+
+const n=Number(headerLen);
+
+// 只读取 Header，不读取权重数据
+const raw=await f.slice(8,8+n).text();
+
+const h=JSON.parse(raw);
+
+const entries=Object.entries(h)
+.filter(([k])=>k!=="__metadata__");
+
+const dataBytes=f.size-8-n;
+
+add("Header 长度："+fmt(n)+" bytes");
+add("数据区长度："+fmt(dataBytes)+" bytes");
+add("Tensor 数量："+fmt(entries.length));
+
+if(h.__metadata__){
+add("Metadata："+JSON.stringify(h.__metadata__));
+}
+
+let valid=0;
+let invalid=0;
+let overlap=0;
+
+const ranges=[];
+const dtypes={};
+const groups={};
+
+let totalParams=0n;
+
+for(const [name,t] of entries){
+
+const dtype=t.dtype;
+const item=DTYPE[dtype];
+const dims=t.shape;
+
+const start=Number(t.data_offsets?.[0]);
+const end=Number(t.data_offsets?.[1]);
+
+const params=Array.isArray(dims)
+?dims.reduce((a,b)=>a*BigInt(b),1n)
+:0n;
+
+const expected=item
+?params*BigInt(item)
+:-1n;
+
+const actual=BigInt(end-start);
+
+const ok=
+!!item &&
+Array.isArray(dims) &&
+dims.every(x=>Number.isSafeInteger(x)&&x>=0) &&
+Number.isSafeInteger(start) &&
+Number.isSafeInteger(end) &&
+start>=0 &&
+end>=start &&
+end<=dataBytes &&
+expected===actual;
+
+if(ok){
+valid++;
+totalParams+=params;
+}else{
+invalid++;
+}
+
+if(dtype){
+dtypes[dtype]=(dtypes[dtype]||0)+1;
+}
+
+const group=classify(name);
+groups[group]=(groups[group]||0)+1;
+
+if(
+Number.isSafeInteger(start)&&
+Number.isSafeInteger(end)&&
+end>=start
+){
+ranges.push({name,start,end});
+}
+
+}
+
+ranges.sort((a,b)=>a.start-b.start);
+
+for(let i=1;i<ranges.length;i++){
+
+if(ranges[i].start<ranges[i-1].end){
+overlap++;
+}
+
+}
+
+add("");
+add("========== STRUCTURE CHECK ==========");
+
+add("Tensor 有效："+fmt(valid));
+add("Tensor 异常："+fmt(invalid));
+add("权重区间重叠："+fmt(overlap));
+
+add("参数总量："+fmt(totalParams));
+
+add("数据类型：");
+add(JSON.stringify(dtypes,null,2));
+
+add("Tensor 分类：");
+add(JSON.stringify(groups,null,2));
+
+add("");
+add("========== REAL TENSOR DETAILS ==========");
+
+for(const [name,t] of entries){
+
+const start=t.data_offsets?.[0];
+const end=t.data_offsets?.[1];
+
+add(name);
+
+add(
+"  分类："+classify(name)+
+" | dtype："+t.dtype+
+" | shape："+shape(t.shape||[])
+);
+
+add(
+"  offsets：["+start+", "+end+")"+
+" | bytes："+(Number(end)-Number(start))
+);
+
+}
+
+add("");
+add("========== 审计结论 ==========");
+
+add("已读取真实 VAE Safetensors Header。");
+
+add("已检查 Tensor Shape、dtype、offset 和字节长度。");
+
+add("没有读取整个 VAE 权重文件。");
+
+add("没有执行 VAE Encoder GPU 推理。");
+
+add("没有执行 VAE Decoder GPU 推理。");
+
+add("本报告不代表 VAE Decode 已经通过。");
+
+if(invalid===0&&overlap===0){
+add("Header 结构检查：PASS");
+}else{
+add("Header 结构检查：FAIL，需要检查异常 Tensor。");
+}
+
+}catch(e){
+
+add("审计失败："+(e?.message||String(e)));
+
+}
+
+finalReport=out.join("\n");
+
+$("report").textContent=finalReport;
+
+$("copy").disabled=!finalReport;
+$("save").disabled=!finalReport;
+
+$("run").disabled=false;
+
+}
+
+$("run").addEventListener("click",audit);
+
+$("copy").addEventListener("click",async()=>{
+
+try{
+
+await navigator.clipboard.writeText(finalReport);
+
+$("copy").textContent="已复制报告";
+
+}catch(e){
+
+$("report").textContent+=
+"\n\n复制失败，请长按报告文字手动复制。";
+
+}
+
+});
+
+$("save").addEventListener("click",()=>{
+
+const blob=new Blob(
+[finalReport],
+{type:"text/plain;charset=utf-8"}
+);
+
+const a=document.createElement("a");
+
+a.href=URL.createObjectURL(blob);
+a.download="dreamlite-v6-134-vae-audit.txt";
+a.click();
+
+setTimeout(()=>URL.revokeObjectURL(a.href),1500);
+
+});
+
+</script>
+</body>
+</html>
