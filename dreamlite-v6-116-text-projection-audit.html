@@ -81,17 +81,17 @@ document.getElementById("start").onclick=async()=>{
 
     write("Header长度："+fmt(length));
 
-    if(
-      !Number.isSafeInteger(length)||
-      length<=0||
-      length>100*1024*1024||
-      length>file.size-8
-    ){
+    if(!Number.isSafeInteger(length)||
+       length<=0||
+       length>100*1024*1024||
+       length>file.size-8){
       throw new Error("Header长度异常");
     }
 
     const buffer=await file.slice(8,8+length).arrayBuffer();
-    const header=JSON.parse(new TextDecoder().decode(buffer));
+    const header=JSON.parse(
+      new TextDecoder().decode(buffer)
+    );
 
     const tensors=Object.entries(header).filter(([name,t])=>
       t&&typeof t==="object"&&
@@ -101,8 +101,7 @@ document.getElementById("start").onclick=async()=>{
 
     write("Header解析成功");
     write("Tensor总数："+tensors.length);
-
-    write("");
+        write("");
     write("========== 配置目标 ==========");
     write("输入维度：2048");
     write("输出维度：2304");
@@ -163,9 +162,7 @@ document.getElementById("start").onclick=async()=>{
 
     for(const [name,t] of projections){
       write(
-        name+
-        " | "+t.dtype+
-        " | "+JSON.stringify(t.shape)
+        name+" | "+t.dtype+" | "+JSON.stringify(t.shape)
       );
     }
 
@@ -178,6 +175,5 @@ document.getElementById("start").onclick=async()=>{
   }
 };
 </script>
-
 </body>
 </html>
