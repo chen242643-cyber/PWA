@@ -1,0 +1,131 @@
+name: DreamLite Bucket Manifest
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/dreamlite-bucket-manifest.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dreamlite-bucket-manifest
+  cancel-in-progress: false
+
+jobs:
+  build-manifest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Hugging Face Hub
+        run: pip install --upgrade huggingface_hub
+
+      - name: Read private Bucket
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN || secrets.HUGGINGFACE_TOKEN || secrets.HF_READ_TOKEN }}
+          HF_BUCKET_ID: miliwanzi0615/DreamLite-mobile-bucket
+
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::找不到 Hugging Face Token Secret"
+            exit 1
+          fi
+
+          python - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from huggingface_hub import bucket_info, list_bucket_tree
+
+          token = os.environ["HF_TOKEN"]
+          bucket_id = os.environ["HF_BUCKET_ID"]
+
+          info = bucket_info(bucket_id, token=token)
+
+          entries = list_bucket_tree(
+              bucket_id,
+              recursive=True,
+              token=token
+          )
+
+          files = []
+
+          for item in entries:
+              if getattr(item, "type", None) != "file":
+                  continue
+
+              path = str(item.path)
+
+              files.append({
+                  "path": path,
+                  "name": path.rsplit("/", 1)[-1],
+                  "size": int(getattr(item, "size", 0) or 0),
+                  "component": (
+                      path.split("/", 1)[0]
+                      if "/" in path else "root"
+                  )
+              })
+
+          files.sort(key=lambda x: x["path"])
+
+          result = {
+              "schema": "dreamlite.bucket-manifest.v1",
+              "generated_at": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "bucket_id": bucket_id,
+              "private": bool(
+                  getattr(info, "private", True)
+              ),
+              "total_files": len(files),
+              "total_bytes": sum(
+                  x["size"] for x in files
+              ),
+              "files": files,
+              "security_note": (
+                  "Metadata only. No token or model contents."
+              )
+          }
+
+          os.makedirs("data", exist_ok=True)
+
+          with open(
+              "data/dreamlite-bucket-manifest.json",
+              "w",
+              encoding="utf-8"
+          ) as f:
+              json.dump(
+                  result,
+                  f,
+                  ensure_ascii=False,
+                  indent=2
+              )
+
+          print("Bucket:", bucket_id)
+          print("Files:", len(files))
+          print("Total bytes:", result["total_bytes"])
+          print("Private:", result["private"])
+          PY
+
+      - name: Commit manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add data/dreamlite-bucket-manifest.json
+
+          if git diff --cached --quiet; then
+            echo "Manifest unchanged."
+          else
+            git commit -m "Update DreamLite bucket manifest"
+            git push
+          fi
