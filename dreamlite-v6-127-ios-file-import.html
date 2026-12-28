@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.127</title>
+<style>
+:root{
+--bg:#100f18;
+--panel:#1c1a29;
+--pink:#ff83bd;
+--violet:#a78bfa;
+--green:#54e6a5;
+--red:#ff667e;
+--text:#f5f1fa;
+--muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;
+background:var(--bg);
+color:var(--text);
+font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+}
+h1{color:var(--pink);font-size:24px}
+h2{color:var(--violet);font-size:17px}
+.panel{
+background:var(--panel);
+border:1px solid #393348;
+border-radius:14px;
+padding:16px;
+margin:14px 0;
+}
+input[type=file]{
+display:block;
+width:100%;
+padding:14px;
+margin:12px 0;
+background:#292536;
+color:white;
+border:1px solid #514765;
+border-radius:10px;
+font-size:14px;
+}
+.hint{
+font-size:13px;
+color:var(--muted);
+line-height:1.8;
+}
+.status{
+padding:12px;
+border-radius:9px;
+background:#090811;
+overflow-wrap:anywhere;
+font-size:13px;
+line-height:1.7;
+}
+#log{
+white-space:pre-wrap;
+overflow-wrap:anywhere;
+font-family:monospace;
+font-size:12px;
+line-height:1.7;
+background:#090811;
+padding:13px;
+border-radius:10px;
+min-height:160px;
+}
+.green{color:var(--green)}
+.red{color:var(--red)}
+</style>
+</head>
+
+<body>
+
+<h1>DreamLite V6.127</h1>
+<div class="hint">iPhone 原生文件导入兼容版</div>
+
+<div class="panel">
+<h2>第一步：选择 Safetensors 权重</h2>
+
+<div class="hint">
+请直接点击下面的系统文件选择框。<br>
+不要使用网页模拟点击按钮。
+</div>
+
+<input
+id="weightFile"
+type="file"
+>
+
+<div id="weightStatus" class="status">
+尚未选择权重文件
+</div>
+</div>
+
+<div class="panel">
+<h2>第二步：选择 JSON 配置</h2>
+
+<input
+id="jsonFiles"
+type="file"
+multiple
+>
+
+<div id="jsonStatus" class="status">
+尚未选择 JSON 文件
+</div>
+</div>
+
+<div class="panel">
+<h2>第三步：开始检查</h2>
+
+<div class="hint">
+只读取 Safetensors 文件头和 JSON 配置。
+不会把整个 4.25GB 文件加载进内存。
+</div>
+
+<div id="log">等待导入文件……</div>
+</div>
+
+<div class="panel">
+<h2>审计结果</h2>
+<div id="result">等待检查</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+
+let weight=null;
+let jsonList=[];
+let config=null;
+let tensors=[];
+
+function log(s){
+$("log").textContent+=s+"\n";
+}
+
+function setStatus(id,s){
+$(id).textContent=s;
+}
+
+function u64(view){
+const n=view.getBigUint64(0,true);
+if(n>BigInt(Number.MAX_SAFE_INTEGER)){
+throw new Error("文件头长度超出安全范围");
+}
+return Number(n);
+}
+
+$("weightFile").addEventListener("change",async e=>{
+
+const files=e.target.files;
+
+if(!files||!files.length){
+setStatus("weightStatus","没有选择文件");
+return;
+}
+
+weight=files[0];
+
+setStatus(
+"weightStatus",
+"已选择："+weight.name+
+"\n文件大小："+weight.size+" bytes"+
+"\n正在准备检查……"
+);
+
+log("========== 权重文件导入 ==========");
+log("文件名："+weight.name);
+log("文件大小："+weight.size+" bytes");
+
+if(weight.size<8){
+setStatus("weightStatus","文件太小，无法读取");
+return;
+}
+
+try{
+
+const buffer=await weight.slice(0,8).arrayBuffer();
+
+if(buffer.byteLength!==8){
+throw new Error("无法读取文件头");
+}
+
+const headerLength=u64(new DataView(buffer));
+
+log("Safetensors Header 长度："+headerLength);
+
+if(headerLength<=0||headerLength>100*1024*1024){
+throw new Error("Header 长度异常");
+}
+
+if(8+headerLength>weight.size){
+throw new Error("Header 超出文件范围");
+}
+
+const headerBuffer=await weight.slice(
+8,8+headerLength
+).arrayBuffer();
+
+const headerText=new TextDecoder(
+"utf-8",{fatal:true}
+).decode(headerBuffer);
+
+const header=JSON.parse(headerText);
+
+const entries=Object.entries(header).filter(
+([name,value])=>
+name!=="__metadata__"&&
+value&&
+Array.isArray(value.shape)
+);
+
+if(!entries.length){
+throw new Error("没有发现 Tensor");
+}
+
+let bad=0;
+
+tensors=[];
+
+for(const [name,t] of entries){
+
+const offsets=t.data_offsets;
+
+if(
+!Array.isArray(offsets)||
+offsets.length!==2||
+offsets[0]<0||
+offsets[1]<offsets[0]||
+8+headerLength+offsets[1]>weight.size
+){
+bad++;
+continue;
+}
+
+tensors.push({
+name,
+dtype:t.dtype,
+shape:t.shape,
+offsets
+});
+}
+
+log("Tensor 数量："+entries.length);
+log("有效 Tensor："+tensors.length);
+log("异常 Offset："+bad);
+
+setStatus(
+"weightStatus",
+"权重文件已成功读取！"+
+"\n文件："+weight.name+
+"\n大小："+weight.size+" bytes"+
+"\nTensor："+tensors.length+
+"\nHeader："+headerLength+" bytes"
+);
+
+log("PASS | Safetensors 文件头读取");
+log("PASS | Tensor 元数据解析");
+
+if(bad===0){
+log("PASS | Tensor Offset 检查");
+}else{
+log("CHECK | 异常 Offset："+bad);
+}
+
+}catch(err){
+
+setStatus(
+"weightStatus",
+"读取失败："+err.message
+);
+
+log("ERROR | "+err.message);
+
+}
+
+showResult();
+
+});
+
+$("jsonFiles").addEventListener("change",async e=>{
+
+jsonList=[...e.target.files];
+
+setStatus(
+"jsonStatus",
+"已选择 "+jsonList.length+" 个 JSON 文件"
+);
+
+log("\n========== JSON 文件 ==========");
+
+for(const file of jsonList){
+
+try{
+
+const obj=JSON.parse(await file.text());
+
+log("PASS | "+file.name);
+
+if(file.name==="config.json"||
+file.name==="text_config.json"){
+
+config=obj.text_config||obj;
+
+log("模型类型："+config.model_type);
+log("隐藏维度："+config.hidden_size);
+log("Transformer 层数："+config.num_hidden_layers);
+log("注意力头数："+config.num_attention_heads);
+log("KV 头数："+config.num_key_value_heads);
+log("MLP 中间维度："+config.intermediate_size);
+
+}
+
+}catch(err){
+
+log("CHECK | "+file.name+" | "+err.message);
+
+}
+
+}
+
+showResult();
+
+});
+
+function showResult(){
+
+const out=[];
+
+out.push("文件导入状态");
+
+out.push(
+"Safetensors："+(weight?"已选择":"未选择")
+);
+
+out.push(
+"JSON 文件："+jsonList.length+" 个"
+);
+
+out.push(
+"Tensor："+tensors.length
+);
+
+if(config){
+
+out.push("\n模型配置");
+
+out.push("隐藏维度："+config.hidden_size);
+out.push("Transformer 层数："+config.num_hidden_layers);
+out.push("注意力头数："+config.num_attention_heads);
+
+}
+
+if(weight&&tensors.length){
+
+out.push("\nSafetensors 文件头读取成功");
+
+const emb=tensors.find(
+t=>/embed_tokens\.weight$/.test(t.name)
+);
+
+if(emb){
+
+out.push(
+"Embedding Shape："+JSON.stringify(emb.shape)
+);
+
+if(config&&config.hidden_size){
+
+out.push(
+"Embedding 维度匹配："+(
+emb.shape[1]===config.hidden_size?"PASS":"CHECK"
+)
+);
+
+}
+
+}
+
+}
+
+out.push("\n注意：尚未执行真实 Transformer 前向推理。");
+
+$("result").textContent=out.join("\n");
+
+}
+
+</script>
+
+</body>
+</html>
