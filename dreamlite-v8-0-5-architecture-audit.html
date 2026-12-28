@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V8.0.5</title>
+<style>
+:root{color-scheme:dark;--bg:#100f18;--panel:#1b1926;--line:#393448;--pink:#ff83bd;--green:#72e0a0;--red:#ff747d;--yellow:#ffd479;--text:#eeeaf5;--muted:#aaa3b8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:16px}
+main{max-width:900px;margin:auto}
+h1{font-size:23px;color:var(--pink)}
+h2{font-size:16px;margin:20px 0 10px}
+p{line-height:1.6;color:var(--muted)}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:15px;margin:13px 0}
+button,.filelabel{display:inline-block;background:var(--pink);color:#211421;border:0;border-radius:10px;padding:12px 16px;font-weight:700;font-size:14px}
+button:disabled{opacity:.45}
+input[type=file]{display:none}
+.filelabel{cursor:pointer}
+.status{padding:10px;border-radius:8px;background:#262333;margin-top:12px;word-break:break-word}
+.good{color:var(--green)}.bad{color:var(--red)}.warn{color:var(--yellow)}
+.progress{height:8px;background:#383345;border-radius:10px;overflow:hidden;margin:12px 0}
+.progress span{display:block;height:100%;width:0;background:var(--pink)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0b0a10;border:1px solid var(--line);padding:13px;border-radius:10px;line-height:1.55;font-size:12px;max-height:65vh;overflow:auto}
+.small{font-size:12px;color:var(--muted)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+</style>
+</head>
+<body>
+<main>
+<h1>DreamLite V8.0.5</h1>
+<p>ZIP 根目录自动识别 · 多层文件夹路径修复 · 27 文件匹配 · Safetensors Header · UNet K/V 维度审计</p>
+
+<div class="panel">
+<h2>1. 选择现有 ZIP</h2>
+<p>直接选择之前已经准备好的模型 ZIP，不需要重新下载。</p>
+<div class="row">
+<label class="filelabel" for="zipFile">选择 ZIP 文件</label>
+<input id="zipFile" type="file" accept=".zip,application/zip">
+<button id="runBtn" disabled>开始 V8.0.5 审计</button>
+</div>
+<div id="fileInfo" class="status muted">尚未选择文件</div>
+<div class="progress"><span id="progressBar"></span></div>
+<div id="status" class="status">等待导入 ZIP</div>
+</div>
+
+<div class="panel">
+<h2>2. 完整审计报告</h2>
+<div class="row">
+<button id="copyBtn" disabled>复制完整报告</button>
+<button id="clearBtn">清空报告</button>
+</div>
+<pre id="output">DREAMLITE V8.0.5
+等待 ZIP 文件。</pre>
+</div>
+
+<div class="panel">
+<h2>3. 检查说明</h2>
+<p class="small">自动识别 ZIP 内部顶级目录，例如 DreamLite-mobile-bucket/、model/、checkpoint/ 等，并通过路径后缀匹配模型文件。</p>
+<p class="small">本次不重新计算 CRC32，不读取全部权重数据，不执行实际模型推理。</p>
+<p class="small">Header 通过不等于实际推理成功。PWA Safari 不能直接调用 iOS 原生 CoreML 或 MLX 接口。</p>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const output=$("output");
+const statusBox=$("status");
+const progressBar=$("progressBar");
+
+let selectedFile=null;
+let report=[];
+let zipEntries=new Map();
+let canonicalEntries=new Map();
+let zip64=false;
+let detectedPrefix="";
+
+const CONFIG_PATHS=[
+ "model_index.json",
+ "text_encoder/config.json",
+ "unet/config.json",
+ "vae/config.json",
+ "scheduler/scheduler_config.json",
+ "tokenizer/tokenizer_config.json",
+ "tokenizer/special_tokens_map.json",
+ "processor/preprocessor_config.json"
+];
+
+const WEIGHT_PATHS=[
+ "text_encoder/model.safetensors",
+ "unet/diffusion_pytorch_model.safetensors",
+ "vae/diffusion_pytorch_model.safetensors"
+];
+
+function log(s=""){
+ report.push(String(s));
+ output.textContent=report.join("\n");
+ output.scrollTop=output.scrollHeight;
+}
+
+function setStatus(s,type=""){
+ statusBox.className="status "+type;
+ statusBox.textContent=s;
+}
+
+function setProgress(n){
+ progressBar.style.width=Math.max(0,Math.min(100,n))+"%";
+}
+
+function resetReport(){
+ report=[];
+ output.textContent="";
+ setProgress(0);
+}
+
+function u16(v,p){return v.getUint16(p,true)}
+function u32(v,p){return v.getUint32(p,true)}
+function u64(v,p){
+ const n=v.getBigUint64(p,true);
+ if(n>BigInt(Number.MAX_SAFE_INTEGER))throw Error("ZIP64 数值超过安全整数范围");
+ return Number(n);
+}
+
+async function readBlob(blob){
+ return await blob.arrayBuffer();
+}
+
+function findEOCD(bytes){
+ const v=new DataView(bytes);
+ const min=Math.max(0,bytes.byteLength-65557);
+ for(let i=bytes.byteLength-22;i>=min;i--){
+  if(u32(v,i)===0x06054b50){
+   const c=u16(v,i+20);
+   if(i+22+c<=bytes.byteLength)return i;
+  }
+ }
+ throw Error("找不到 ZIP EOCD");
+}
+
+async function parseZipDirectory(file){
+ const tailSize=Math.min(file.size,1024*1024);
+ const tail=await readBlob(file.slice(file.size-tailSize));
+ const tv=new DataView(tail);
+ const eocd=findEOCD(tail);
+
+ const absoluteEOCD=file.size-tailSize+eocd;
+ let count=u16(tv,eocd+10);
+ let directorySize=u32(tv,eocd+12);
+ let directoryOffset=u32(tv,eocd+16);
+
+ const needs64=count===0xffff||
+  directorySize===0xffffffff||
+  directoryOffset===0xffffffff;
+
+ if(needs64){
+  zip64=true;
+  const locatorStart=absoluteEOCD-20;
+  const locator=await readBlob(file.slice(locatorStart,locatorStart+20));
+  const lv=new DataView(locator);
+
+  if(u32(lv,0)!==0x07064b50)throw Error("ZIP64 Locator 错误");
+
+  const recordOffset=u64(lv,8);
+  const record=await readBlob(file.slice(recordOffset,recordOffset+56));
+  const rv=new DataView(record);
+
+  if(u32(rv,0)!==0x06064b50)throw Error("ZIP64 EOCD 错误");
+
+  count=u64(rv,32);
+  directorySize=u64(rv,40);
+  directoryOffset=u64(rv,48);
+ }
+
+ if(count>200000)throw Error("ZIP 条目数量异常："+count);
+ if(directorySize>100*1024*1024)throw Error("ZIP 中央目录过大");
+
+ const directory=await readBlob(file.slice(directoryOffset,directoryOffset+directorySize));
+ const dv=new DataView(directory);
+ const entries=new Map();
+ let p=0;
+
+ for(let i=0;i<count;i++){
+  if(p+46>directory.byteLength)throw Error("中央目录不完整："+i);
+  if(u32(dv,p)!==0x02014b50)throw Error("中央目录签名错误："+i);
+
+  const flags=u16(dv,p+8);
+  const method=u16(dv,p+10);
+  const crc=u32(dv,p+16);
+  let compressedSize=u32(dv,p+20);
+  let uncompressedSize=u32(dv,p+24);
+  const nameLength=u16(dv,p+28);
+  const extraLength=u16(dv,p+30);
+  const commentLength=u16(dv,p+32);
+  let localOffset=u32(dv,p+42);
+
+  const nameBytes=new Uint8Array(directory,p+46,nameLength);
+  let name=new TextDecoder("utf-8").decode(nameBytes);
+  name=name.replace(/\\/g,"/").replace(/^\/+/,"");
+
+  const extraStart=p+46+nameLength;
+  const extraEnd=extraStart+extraLength;
+
+  if(extraEnd>directory.byteLength)throw Error("Extra Field 越界："+name);
+
+  if(compressedSize===0xffffffff||
+     uncompressedSize===0xffffffff||
+     localOffset===0xffffffff){
+
+   let q=extraStart;
+   let found=false;
+
+   while(q+4<=extraEnd){
+    const id=u16(dv,q);
+    const size=u16(dv,q+2);
+    const start=q+4;
+    const end=start+size;
+    if(end>extraEnd)throw Error("ZIP64 Extra Field 错误："+name);
+
+    if(id===1){
+     let r=start;
+     if(uncompressedSize===0xffffffff){
+      uncompressedSize=u64(dv,r);r+=8;
+     }
+     if(compressedSize===0xffffffff){
+      compressedSize=u64(dv,r);r+=8;
+     }
+     if(localOffset===0xffffffff){
+      localOffset=u64(dv,r);r+=8;
+     }
+     found=true;
+     break;
+    }
+    q=end;
+   }
+
+   if(!found)throw Error("缺少 ZIP64 Extra Field："+name);
+  }
+
+  entries.set(name,{
+   name,flags,method,crc,compressedSize,uncompressedSize,localOffset
+  });
+
+  p=extraEnd+commentLength;
+ }
+
+ zipEntries=entries;
+ buildCanonicalIndex();
+
+ return {
+  count:entries.size,
+  zip64,
+  directorySize,
+  directoryOffset
+ };
+}
+
+function normalizePath(path){
+ return String(path||"")
+  .replace(/\\/g,"/")
+  .replace(/^\/+/,"")
+  .replace(/\/+/g,"/")
+  .replace(/^\.\//,"");
+}
+
+function buildCanonicalIndex(){
+ canonicalEntries.clear();
+
+ for(const [original,entry] of zipEntries){
+  const normalized=normalizePath(original);
+  const parts=normalized.split("/").filter(Boolean);
+
+  for(let i=0;i<parts.length;i++){
+   const suffix=parts.slice(i).join("/");
+   if(!canonicalEntries.has(suffix)){
+    canonicalEntries.set(suffix,[]);
+   }
+   canonicalEntries.get(suffix).push(entry);
+  }
+ }
+}
+
+function findEntry(path){
+ const target=normalizePath(path);
+
+ const exact=zipEntries.get(target);
+ if(exact)return {entry:exact,match:"EXACT"};
+
+ const matches=canonicalEntries.get(target)||[];
+
+ if(matches.length===1){
+  return {entry:matches[0],match:"SUFFIX"};
+ }
+
+ if(matches.length>1){
+  return {entry:null,match:"AMBIGUOUS",matches};
+ }
+
+ return {entry:null,match:"MISSING"};
+}
+
+function detectPrefix(){
+ const candidates=[
+  "model_index.json",
+  "text_encoder/config.json",
+  "unet/config.json"
+ ];
+
+ for(const path of candidates){
+  const found=findEntry(path);
+  if(found.entry){
+   const actual=found.entry.name;
+   const normalized=normalizePath(actual);
+   if(normalized.endsWith(path)){
+    detectedPrefix=normalized.slice(0,normalized.length-path.length);
+    return detectedPrefix;
+   }
+  }
+ }
+
+ const all=[...zipEntries.keys()].map(normalizePath);
+ const first=all.find(x=>x.includes("/"));
+ if(first){
+  detectedPrefix=first.slice(0,first.indexOf("/")+1);
+ }
+ return detectedPrefix;
+}
+
+async function getCompressedBlob(file,entry){
+ if(entry.flags&1)throw Error("ZIP 文件加密："+entry.name);
+
+ const head=await readBlob(file.slice(entry.localOffset,entry.localOffset+30));
+ const hv=new DataView(head);
+
+ if(u32(hv,0)!==0x04034b50)throw Error("Local Header 错误："+entry.name);
+
+ const nameLength=u16(hv,26);
+ const extraLength=u16(hv,28);
+ const start=entry.localOffset+30+nameLength+extraLength;
+ const end=start+entry.compressedSize;
+
+ if(end>file.size)throw Error("压缩数据超出文件范围："+entry.name);
+
+ return file.slice(start,end);
+}
+
+function createChunkStream(blob,chunkSize=1024*1024){
+ let offset=0;
+
+ return new ReadableStream({
+  async pull(controller){
+   try{
+    if(offset>=blob.size){
+     controller.close();
+     return;
+    }
+
+    const end=Math.min(offset+chunkSize,blob.size);
+    const buffer=await blob.slice(offset,end).arrayBuffer();
+    offset=end;
+    controller.enqueue(new Uint8Array(buffer));
+
+    if(offset>=blob.size)controller.close();
+   }catch(error){
+    controller.error(error);
+   }
+  }
+ });
+}
+
+async function readPrefix(blob,method,maxBytes){
+ if(maxBytes<=0)return new Uint8Array(0);
+
+ if(method===0){
+  return new Uint8Array(await blob.slice(0,maxBytes).arrayBuffer());
+ }
+
+ if(method!==8)throw Error("不支持的压缩方式："+method);
+ if(typeof DecompressionStream==="undefined")throw Error("Safari 不支持 DecompressionStream");
+
+ let reader=null;
+ const chunks=[];
+ let total=0;
+ let reached=false;
+
+ try{
+  const stream=createChunkStream(blob,1024*1024)
+   .pipeThrough(new DecompressionStream("deflate-raw"));
+
+  reader=stream.getReader();
+
+  while(total<maxBytes){
+   const result=await reader.read();
+   if(result.done)break;
+
+   const chunk=result.value;
+   const need=Math.min(chunk.length,maxBytes-total);
+
+   if(need>0){
+    chunks.push(chunk.slice(0,need));
+    total+=need;
+   }
+
+   if(total>=maxBytes){
+    reached=true;
+    break;
+   }
+  }
+ }catch(error){
+  if(!reached)throw Error("DEFLATE 分块解压失败："+(error.message||error));
+ }finally{
+  if(reader){
+   try{await reader.cancel()}catch(e){}
+   try{reader.releaseLock()}catch(e){}
+  }
+ }
+
+ if(total<maxBytes){
+  throw Error("解压数据不足，需要 "+maxBytes+"，实际 "+total);
+ }
+
+ const result=new Uint8Array(total);
+ let offset=0;
+ for(const chunk of chunks){
+  result.set(chunk,offset);
+  offset+=chunk.length;
+ }
+ return result;
+}
+
+async function readEntryPrefix(file,entry,maxBytes){
+ const blob=await getCompressedBlob(file,entry);
+ return await readPrefix(blob,entry.method,maxBytes);
+}
+
+function parseSafetensorsHeader(bytes){
+ if(bytes.length<8)throw Error("文件不足 8 bytes");
+
+ const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ const headerLength=u64(view,0);
+
+ if(headerLength<2||headerLength>100*1024*1024){
+  throw Error("Header 长度异常："+headerLength);
+ }
+
+ if(bytes.length<8+headerLength)throw Error("Header 不完整");
+
+ const text=new TextDecoder("utf-8").decode(bytes.subarray(8,8+headerLength));
+ const json=JSON.parse(text);
+ const tensors=[];
+
+ for(const [name,value] of Object.entries(json)){
+  if(name==="__metadata__")continue;
+  if(!value||typeof value!=="object")continue;
+
+  const shape=Array.isArray(value.shape)?value.shape:[];
+  const offsets=Array.isArray(value.data_offsets)?value.data_offsets:[];
+
+  if(offsets.length!==2||
+     shape.some(x=>!Number.isSafeInteger(x)||x<0)){
+   throw Error("Tensor 结构错误："+name);
+  }
+
+  if(!Number.isSafeInteger(offsets[0])||
+     !Number.isSafeInteger(offsets[1])||
+     offsets[0]<0||offsets[1]<offsets[0]){
+   throw Error("Tensor offsets 错误："+name);
+  }
+
+  tensors.push({
+   name,
+   dtype:value.dtype||"UNKNOWN",
+   shape,
+   start:offsets[0],
+   end:offsets[1]
+  });
+ }
+
+ return {headerLength,tensors};
+}
+
+async function auditSafetensors(file,path){
+ const found=findEntry(path);
+
+ if(!found.entry){
+  log("FAIL | "+path+" | "+found.match);
+  if(found.matches){
+   for(const e of found.matches)log("重复匹配："+e.name);
+  }
+  return {ok:false,tensors:[]};
+ }
+
+ const entry=found.entry;
+
+ log("");
+ log("========== "+path+" ==========");
+ log("实际 ZIP 路径："+entry.name);
+ log("路径匹配："+found.match);
+ log("压缩大小："+entry.compressedSize);
+ log("解压大小："+entry.uncompressedSize);
+ log("压缩方式："+entry.method);
+
+ try{
+  const first=await readEntryPrefix(file,entry,8);
+  const headerLength=u64(new DataView(first.buffer,first.byteOffset,8),0);
+  const required=8+headerLength;
+
+  log("Header 长度："+headerLength);
+
+  const bytes=await readEntryPrefix(file,entry,required);
+  const parsed=parseSafetensorsHeader(bytes);
+
+  const dtypes={};
+  for(const t of parsed.tensors){
+   dtypes[t.dtype]=(dtypes[t.dtype]||0)+1;
+  }
+
+  log("PASS | Safetensors Header");
+  log("Tensor 数量："+parsed.tensors.length);
+  log("数据类型："+JSON.stringify(dtypes));
+
+  return {
+   ok:true,
+   tensors:parsed.tensors,
+   headerLength:parsed.headerLength
+  };
+ }catch(error){
+  log("FAIL | "+(error.message||error));
+  return {ok:false,tensors:[]};
+ }
+}
+
+async function auditConfig(file,path){
+ const found=findEntry(path);
+
+ if(!found.entry){
+  log("MISSING | "+path+" | "+found.match);
+  return null;
+ }
+
+ const entry=found.entry;
+
+ try{
+  if(entry.uncompressedSize>5*1024*1024)throw Error("配置文件过大");
+
+  const bytes=await readEntryPrefix(file,entry,entry.uncompressedSize);
+  const json=JSON.parse(new TextDecoder().decode(bytes));
+
+  log("PASS | "+path+" | "+entry.name+" | "+found.match);
+  return json;
+ }catch(error){
+  log("FAIL | "+path+" | "+error.message);
+  return null;
+ }
+}
+
+function auditKV(result){
+ log("");
+ log("========== UNET K/V DIMENSION AUDIT ==========");
+
+ if(!result.ok){
+  log("BLOCKED | UNet Header 未通过");
+  return;
+ }
+
+ const kvTensors=result.tensors.filter(t=>{
+  const n=t.name.toLowerCase();
+  return /(^|[._])to_[kv]([._]|$)/.test(n)&&n.endsWith(".weight");
+ });
+
+ const dims=new Set();
+
+ log("K/V Tensor 数量："+kvTensors.length);
+
+ for(const t of kvTensors){
+  const dim=t.shape.length===2?t.shape[1]:null;
+  if(dim!==null)dims.add(dim);
+
+  log(
+   (t.name.toLowerCase().includes("to_k")?"K":"V")+
+   " | "+t.name+
+   " | shape="+JSON.stringify(t.shape)+
+   " | input_dim="+(dim===null?"N/A":dim)
+  );
+ }
+
+ log("K/V 输入维度集合："+JSON.stringify([...dims].sort((a,b)=>a-b)));
+
+ log("");
+ log("========== 2048 TO 2304 PROJECTION CANDIDATES ==========");
+
+ const candidates=result.tensors.filter(t=>
+  t.shape.length===2&&
+  ((t.shape[0]===2304&&t.shape[1]===2048)||
+   (t.shape[0]===2048&&t.shape[1]===2304))
+ );
+
+ if(!candidates.length){
+  log("没有发现 [2304,2048] 或 [2048,2304] 矩阵");
+ }else{
+  for(const t of candidates){
+   log("CANDIDATE | "+t.name);
+   log("Shape："+JSON.stringify(t.shape));
+   log(t.shape[0]===2304?
+    "可能方向：2048 → 2304":
+    "可能方向：2304 → 2048");
+  }
+ }
+
+ log("");
+ log("========== ATTENTION TENSORS ==========");
+
+ const attention=result.tensors.filter(t=>
+  /attention|attn|cross_attn|transformer_blocks/i.test(t.name)
+ );
+
+ log("匹配数量："+attention.length);
+ for(const t of attention.slice(0,120)){
+  log(t.name+" | "+JSON.stringify(t.shape));
+ }
+
+ if(attention.length>120){
+  log("剩余 "+(attention.length-120)+" 项未逐项显示");
+ }
+
+ log("");
+ log("========== NAMED PROJECTION TENSORS ==========");
+
+ const named=result.tensors.filter(t=>
+  /proj|projection|context|encoder|text/i.test(t.name)
+ );
+
+ log("匹配数量："+named.length);
+
+ for(const t of named.slice(0,150)){
+  log(t.name+" | "+JSON.stringify(t.shape));
+ }
+
+ log("注意：矩阵形状匹配不等于已经证明实际计算路径连接。");
+}
+
+function auditManifestFiles(){
+ log("");
+ log("========== MODEL FILE PATH MATCH ==========");
+
+ const paths=[
+  ...CONFIG_PATHS,
+  ...WEIGHT_PATHS,
+  "tokenizer/tokenizer.json",
+  "tokenizer/vocab.json",
+  "tokenizer/merges.txt",
+  "processor/preprocessor_config.json",
+  "scheduler/scheduler_config.json"
+ ];
+
+ const unique=[...new Set(paths)];
+
+ let pass=0;
+ let missing=0;
+
+ for(const path of unique){
+  const found=findEntry(path);
+
+  if(found.entry){
+   pass++;
+   log("PASS | "+path+" -> "+found.entry.name);
+  }else{
+   missing++;
+   log((found.match==="AMBIGUOUS"?"AMBIGUOUS":"MISSING")+" | "+path);
+  }
+ }
+
+ log("路径匹配统计："+pass+" PASS / "+missing+" MISSING");
+}
+
+function listRelevantEntries(){
+ log("");
+ log("========== ZIP ROOT / DIRECTORY PREVIEW ==========");
+
+ const names=[...zipEntries.keys()];
+ log("ZIP 原始路径条目："+names.length);
+
+ for(const name of names.slice(0,100)){
+  log(name);
+ }
+
+ if(names.length>100)log("其余条目："+(names.length-100));
+
+ log("");
+ log("检测到的顶级目录前缀："+(detectedPrefix||"未识别"));
+}
+
+async function runAudit(){
+ if(!selectedFile)return;
+
+ $("runBtn").disabled=true;
+ $("copyBtn").disabled=true;
+ resetReport();
+
+ try{
+  log("========== DREAMLITE V8.0.5 ==========");
+  log("ZIP："+selectedFile.name);
+  log("ZIP 大小："+selectedFile.size+" bytes");
+
+  setStatus("正在解析 ZIP 中央目录……");
+  const directory=await parseZipDirectory(selectedFile);
+
+  log("ZIP Entries："+directory.count);
+  log("ZIP64："+(directory.zip64?"YES":"NO"));
+  log("中央目录大小："+directory.directorySize);
+
+  detectedPrefix=detectPrefix();
+  listRelevantEntries();
+
+  setProgress(12);
+
+  log("");
+  log("========== AUTOMATIC ROOT DIRECTORY MATCH ==========");
+
+  for(const path of [
+   "model_index.json",
+   "text_encoder/config.json",
+   "text_encoder/model.safetensors",
+   "unet/config.json",
+   "unet/diffusion_pytorch_model.safetensors",
+   "vae/config.json",
+   "vae/diffusion_pytorch_model.safetensors"
+  ]){
+   const found=findEntry(path);
+   log(
+    (found.entry?"PASS":found.match)+
+    " | "+path+
+    (found.entry?" -> "+found.entry.name:"")
+   );
+  }
+
+  auditManifestFiles();
+  setProgress(25);
+
+  log("");
+  log("========== CONFIG JSON AUDIT ==========");
+
+  let configPass=0;
+
+  for(let i=0;i<CONFIG_PATHS.length;i++){
+   const path=CONFIG_PATHS[i];
+   setStatus("读取配置："+path);
+   const result=await auditConfig(selectedFile,path);
+   if(result!==null)configPass++;
+   setProgress(25+(i+1)/CONFIG_PATHS.length*18);
+  }
+
+  log("配置读取成功："+configPass+"/8");
+
+  setProgress(45);
+  setStatus("正在读取 Text Encoder Header……");
+
+  const textResult=await auditSafetensors(
+   selectedFile,
+   "text_encoder/model.safetensors"
+  );
+
+  setProgress(63);
+  setStatus("正在读取 UNet Header……");
+
+  const unetResult=await auditSafetensors(
+   selectedFile,
+   "unet/diffusion_pytorch_model.safetensors"
+  );
+
+  setProgress(80);
+  setStatus("正在读取 VAE Header……");
+
+  const vaeResult=await auditSafetensors(
+   selectedFile,
+   "vae/diffusion_pytorch_model.safetensors"
+  );
+
+  setProgress(92);
+  auditKV(unetResult);
+
+  log("");
+  log("========== FINAL RESULT ==========");
+  log("Text Encoder Header："+(textResult.ok?"PASS":"FAIL"));
+  log("UNet Header："+(unetResult.ok?"PASS":"FAIL"));
+  log("VAE Header："+(vaeResult.ok?"PASS":"FAIL"));
+
+  const all=textResult.ok&&unetResult.ok&&vaeResult.ok;
+
+  log("");
+  log("========== LIMITATIONS ==========");
+  log("本次没有重新计算 CRC32。");
+  log("本次没有读取全部权重数据区。");
+  log("本次没有执行实际模型推理。");
+  log("本次没有验证官方 CoreML 导出兼容性。");
+  log("本次没有证明投影层在实际推理路径中的连接关系。");
+  log("Safari PWA 不能直接调用 iOS 原生 CoreML / MLX 接口。");
+
+  log("");
+  log("V8.0.5 HEADER AUDIT："+(all?"PASS":"INCOMPLETE"));
+  log("V8.0.5 REAL INFERENCE：NOT TESTED");
+
+  setProgress(100);
+  setStatus(
+   all?"V8.0.5 完成：三个模型 Header 全部通过。":
+   "V8.0.5 完成：仍有项目未通过，请查看报告。",
+   all?"good":"warn"
+  );
+
+  $("copyBtn").disabled=false;
+
+ }catch(error){
+  log("");
+  log("========== FATAL ERROR ==========");
+  log(error.stack||error.message||String(error));
+  setStatus("审计失败："+(error.message||error),"bad");
+  $("copyBtn").disabled=false;
+ }finally{
+  $("runBtn").disabled=false;
+ }
+}
+
+$("zipFile").addEventListener("change",e=>{
+ const file=e.target.files&&e.target.files[0];
+ if(!file)return;
+
+ selectedFile=file;
+ $("runBtn").disabled=false;
+
+ $("fileInfo").textContent=
+  "文件："+file.name+
+  " | "+file.size.toLocaleString()+" bytes"+
+  " | "+(file.size/1024/1024/1024).toFixed(3)+" GiB";
+
+ setStatus("ZIP 已选择，可以开始 V8.0.5 审计。","good");
+});
+
+$("runBtn").addEventListener("click",runAudit);
+
+$("copyBtn").addEventListener("click",async()=>{
+ const textValue=report.join("\n");
+
+ try{
+  await navigator.clipboard.writeText(textValue);
+  setStatus("完整报告已复制。","good");
+ }catch(error){
+  const area=document.createElement("textarea");
+  area.value=textValue;
+  document.body.appendChild(area);
+  area.select();
+  const ok=document.execCommand("copy");
+  area.remove();
+  setStatus(ok?"报告已复制。":"复制失败，请长按报告复制。",ok?"good":"bad");
+ }
+});
+
+$("clearBtn").addEventListener("click",()=>{
+ resetReport();
+ $("copyBtn").disabled=true;
+ setStatus("报告已清空。");
+});
+</script>
+</body>
+</html>
