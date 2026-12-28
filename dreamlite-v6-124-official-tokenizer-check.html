@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.124 官方分词对照测试</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#100f18;
+  --panel:#1b1926;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#55e6a5;
+  --red:#ff7777;
+  --muted:#aaa3bc;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:18px;
+  background:var(--bg);
+  color:#f3efff;
+  font-family:-apple-system,BlinkMacSystemFont,
+  "PingFang SC","Microsoft YaHei",sans-serif;
+}
+.container{max-width:850px;margin:auto}
+h1{color:var(--pink);font-size:22px}
+h2{color:var(--violet);font-size:17px}
+.card{
+  background:var(--panel);
+  border:1px solid #383246;
+  border-radius:14px;
+  padding:15px;
+  margin:13px 0;
+}
+label{
+  display:block;
+  color:var(--muted);
+  font-size:13px;
+  margin:12px 0 7px;
+}
+input,textarea,button{
+  width:100%;
+  padding:12px;
+  border-radius:9px;
+  border:1px solid #51485f;
+  background:#100f18;
+  color:white;
+  font-size:14px;
+}
+button{
+  background:linear-gradient(120deg,#a78bfa,#ff83bd);
+  color:#17111f;
+  font-weight:700;
+  border:0;
+  margin-top:12px;
+}
+button:disabled{opacity:.5}
+pre{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  background:#100f18;
+  border-radius:9px;
+  padding:12px;
+  font-size:12px;
+  line-height:1.7;
+  max-height:520px;
+  overflow:auto;
+}
+.status{
+  padding:10px;
+  background:#100f18;
+  border-radius:8px;
+  color:var(--muted);
+  font-size:13px;
+  line-height:1.7;
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.small{
+  font-size:12px;
+  color:var(--muted);
+  line-height:1.8;
+}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>DreamLite V6.124 官方分词对照测试</h1>
+
+<div class="small">
+使用官方 Tokenizers 分词库<br>
+读取真实 tokenizer.json<br>
+独立生成词条编号并与 V6.123 结果比较
+</div>
+
+<div class="card">
+<h2>一、导入模型分词文件</h2>
+
+<label>选择 tokenizer.json</label>
+<input id="file" type="file" accept=".json,application/json">
+
+<button id="load">加载模型分词文件</button>
+
+<div id="loadStatus" class="status">
+等待导入文件。
+</div>
+
+<pre id="modelReport">尚未加载。</pre>
+</div>
+
+<div class="card">
+<h2>二、中文提示词</h2>
+
+<label>请输入中文内容</label>
+
+<textarea id="prompt" rows="5">一只可爱的猫咪，坐在阳光照射的窗台上，真实摄影风格，高清细节。</textarea>
+
+<button id="compare" disabled>开始官方分词对照</button>
+
+<div id="compareStatus" class="status">
+等待执行。
+</div>
+</div>
+
+<div class="card">
+<h2>三、官方分词结果</h2>
+<pre id="officialResult">等待测试。</pre>
+</div>
+
+<div class="card">
+<h2>四、V6.123 编号对照</h2>
+<pre id="comparison">等待比较。</pre>
+</div>
+
+<div class="card">
+<h2>五、最终检查报告</h2>
+<pre id="finalReport">等待检查。</pre>
+</div>
+
+</div>
+
+<script type="module">
+
+const $ = id => document.getElementById(id);
+
+const CDN =
+"https://cdn.jsdelivr.net/npm/@huggingface/tokenizers";
+
+let TokenizerClass = null;
+let officialTokenizer = null;
+let tokenizerJson = null;
+
+const V6123_IDS = [
+102292,
+108541,
+116076,
+3837,
+104427,
+104166,
+113788,
+9370,
+100237,
+108141,
+3837,
+100267,
+101385,
+104040,
+3837,
+107245,
+104449,
+1773
+];
+
+const TEST_PROMPT =
+"一只可爱的猫咪，坐在阳光照射的窗台上，真实摄影风格，高清细节。";
+
+function showStatus(id,text,type=""){
+  $(id).className="status "+type;
+  $(id).textContent=text;
+}
+
+function sameArray(a,b){
+  if(a.length!==b.length)return false;
+
+  for(let i=0;i<a.length;i++){
+    if(a[i]!==b[i])return false;
+  }
+
+  return true;
+}
+
+function getIds(encoded){
+
+  if(encoded && encoded.ids){
+    return Array.from(encoded.ids);
+  }
+
+  if(encoded && encoded.input_ids){
+    return Array.from(encoded.input_ids);
+  }
+
+  throw new Error(
+    "官方分词库没有返回可识别的词条编号。"
+  );
+}
+
+function getTokens(encoded){
+
+  if(encoded && encoded.tokens){
+    return Array.from(encoded.tokens);
+  }
+
+  return [];
+}
+
+async function loadOfficialLibrary(){
+
+  if(TokenizerClass)return;
+
+  showStatus(
+    "loadStatus",
+    "正在加载官方分词程序，请保持网络连接。"
+  );
+
+  const module = await import(CDN);
+
+  TokenizerClass = module.Tokenizer;
+
+  if(!TokenizerClass){
+    throw new Error(
+      "没有找到官方 Tokenizer 模块。"
+    );
+  }
+}
+
+$("load").onclick=async()=>{
+
+  const button=$("load");
+  button.disabled=true;
+
+  try{
+
+    const file=$("file").files[0];
+
+    if(!file){
+      throw new Error("请先选择 tokenizer.json。");
+    }
+
+    showStatus(
+      "loadStatus",
+      "正在读取模型分词文件。"
+    );
+
+    const text=await file.text();
+
+    tokenizerJson=JSON.parse(text);
+
+    if(!tokenizerJson.model ||
+       tokenizerJson.model.type!=="BPE"){
+      throw new Error("模型类型不是 BPE。");
+    }
+
+    if(!tokenizerJson.model.vocab ||
+       !Array.isArray(tokenizerJson.model.merges)){
+      throw new Error("词表或合并规则缺失。");
+    }
+
+    await loadOfficialLibrary();
+
+    showStatus(
+      "loadStatus",
+      "正在使用官方程序加载真实模型配置。"
+    );
+
+    officialTokenizer =
+      new TokenizerClass(tokenizerJson,{});
+
+    const vocabCount =
+      Object.keys(tokenizerJson.model.vocab).length;
+
+    const report=[];
+
+    report.push("========== V6.124 文件检查 ==========");
+    report.push("文件名称："+file.name);
+    report.push("文件大小："+file.size+" 字节");
+    report.push("模型类型："+tokenizerJson.model.type);
+    report.push("词表数量："+vocabCount);
+    report.push(
+      "合并规则数量："+tokenizerJson.model.merges.length
+    );
+    report.push(
+      "附加词条数量："+
+      (tokenizerJson.added_tokens || []).length
+    );
+    report.push("");
+    report.push("官方分词程序：加载成功");
+    report.push("真实 tokenizer.json：加载成功");
+    report.push("独立分词引擎：已就绪");
+    report.push("");
+    report.push("注意：");
+    report.push("官方程序与 V6.123 使用同一份模型文件。");
+    report.push("本页面会独立执行分词并比较编号。");
+
+    $("modelReport").textContent=report.join("\n");
+
+    $("compare").disabled=false;
+
+    showStatus(
+      "loadStatus",
+      "模型文件和官方分词程序加载成功。",
+      "pass"
+    );
+
+  }catch(error){
+
+    officialTokenizer=null;
+
+    $("compare").disabled=true;
+
+    showStatus(
+      "loadStatus",
+      "加载失败："+error.message,
+      "fail"
+    );
+
+    $("modelReport").textContent=
+      error.stack || error.message;
+
+  }finally{
+    button.disabled=false;
+  }
+};
+
+$("compare").onclick=()=>{
+
+  const button=$("compare");
+  button.disabled=true;
+
+  try{
+
+    if(!officialTokenizer){
+      throw new Error("请先加载模型文件。");
+    }
+
+    const prompt=$("prompt").value;
+
+    if(!prompt.trim()){
+      throw new Error("请输入中文提示词。");
+    }
+
+    showStatus(
+      "compareStatus",
+      "官方分词程序正在计算。"
+    );
+
+    const encoded=officialTokenizer.encode(
+      prompt,
+      {addSpecialTokens:false}
+    );
+
+    const officialIds=getIds(encoded);
+    const officialTokens=getTokens(encoded);
+
+    const lines=[];
+
+    lines.push("========== 官方分词结果 ==========");
+    lines.push("输入内容：");
+    lines.push(prompt);
+    lines.push("");
+    lines.push("官方词条总数："+officialIds.length);
+    lines.push("");
+    lines.push("========== 逐个词条 ==========");
+
+    for(let i=0;i<officialIds.length;i++){
+
+      const token=officialTokens[i] ?? "未提供";
+
+      lines.push(
+        "第"+(i+1)+"个"+
+        " | 编号："+officialIds[i]+
+        " | 内容："+JSON.stringify(token)
+      );
+    }
+
+    lines.push("");
+    lines.push("========== 官方编号 ==========");
+    lines.push(JSON.stringify(officialIds));
+
+    $("officialResult").textContent=
+      lines.join("\n");
+
+    const isFixedPrompt=prompt===TEST_PROMPT;
+
+    const report=[];
+
+    report.push("========== V6.123 官方对照 ==========");
+    report.push("");
+
+    report.push(
+      "官方词条数量："+officialIds.length
+    );
+
+    report.push(
+      "V6.123 词条数量："+V6123_IDS.length
+    );
+
+    if(!isFixedPrompt){
+
+      report.push("");
+      report.push(
+        "当前输入不是 V6.123 原测试提示词。"
+      );
+
+      report.push(
+        "因此不能直接与原来的 18 个编号比较。"
+      );
+
+      report.push(
+        "请使用原测试提示词进行正式对照。"
+      );
+
+      $("comparison").textContent=
+        report.join("\n");
+
+      $("finalReport").textContent=
+        "本次已取得官方分词结果。\n"+
+        "尚未执行固定测试样本的编号比较。";
+
+      showStatus(
+        "compareStatus",
+        "官方分词完成，请使用原测试句进行编号对照。",
+        "pass"
+      );
+
+      return;
+    }
+
+    report.push("");
+    report.push("========== 逐项编号比较 ==========");
+
+    const maxLength=Math.max(
+      officialIds.length,
+      V6123_IDS.length
+    );
+
+    let mismatch=0;
+
+    for(let i=0;i<maxLength;i++){
+
+      const official=officialIds[i];
+      const old=V6123_IDS[i];
+
+      const match=official===old;
+
+      if(!match)mismatch++;
+
+      report.push(
+        "第"+(i+1)+"项"+
+        " | 官方："+(official??"无")+
+        " | V6.123："+(old??"无")+
+        " | "+(match?"一致":"不一致")
+      );
+    }
+
+    const passed=
+      sameArray(officialIds,V6123_IDS);
+
+    report.push("");
+    report.push("编号不一致数量："+mismatch);
+    report.push("");
+
+    if(passed){
+
+      report.push("最终结果：完全一致");
+      report.push(
+        "V6.123 与官方分词编号逐项一致。"
+      );
+
+    }else{
+
+      report.push("最终结果：未通过");
+      report.push(
+        "V6.123 与官方分词编号存在差异。"
+      );
+
+    }
+
+    $("comparison").textContent=
+      report.join("\n");
+
+    const final=[];
+
+    final.push("========== DREAMLITE V6.124 ==========");
+    final.push("官方分词对照测试");
+    final.push("");
+    final.push("测试提示词："+prompt);
+    final.push("");
+    final.push(
+      "官方词条数量："+officialIds.length
+    );
+    final.push(
+      "V6.123 词条数量："+V6123_IDS.length
+    );
+    final.push(
+      "编号不一致数量："+mismatch
+    );
+    final.push("");
+
+    final.push(
+      "官方分词程序：执行成功"
+    );
+
+    final.push(
+      "真实模型 tokenizer.json：已加载"
+    );
+
+    final.push(
+      "编号逐项对照："+(passed?"通过":"失败")
+    );
+
+    final.push("");
+
+    if(passed){
+
+      final.push("检查结果：PASS");
+      final.push(
+        "当前测试提示词的分词编号完全一致。"
+      );
+
+    }else{
+
+      final.push("检查结果：FAIL");
+      final.push(
+        "需要根据官方编号修正 V6.123 分词实现。"
+      );
+
+    }
+
+    final.push("");
+    final.push("注意：");
+    final.push("本次只检查分词，不执行文本编码器推理。");
+    final.push("本次不代表完整图片生成已经完成。");
+
+    $("finalReport").textContent=
+      final.join("\n");
+
+    showStatus(
+      "compareStatus",
+      passed
+        ? "官方对照通过：编号完全一致。"
+        : "官方对照未通过：发现编号差异。",
+      passed?"pass":"fail"
+    );
+
+  }catch(error){
+
+    showStatus(
+      "compareStatus",
+      "测试失败："+error.message,
+      "fail"
+    );
+
+    $("finalReport").textContent=
+      error.stack || error.message;
+
+  }finally{
+    button.disabled=false;
+  }
+};
+
+</script>
+</body>
+</html>
