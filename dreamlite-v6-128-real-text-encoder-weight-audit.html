@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.128</title>
+<style>
+:root{
+--bg:#100f18;
+--panel:#1c1a29;
+--pink:#ff83bd;
+--violet:#a78bfa;
+--green:#54e6a5;
+--red:#ff667e;
+--text:#f5f1fa;
+--muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;
+background:var(--bg);
+color:var(--text);
+font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:17px}
+.panel{
+background:var(--panel);
+border:1px solid #393348;
+border-radius:14px;
+padding:15px;
+margin:14px 0;
+}
+input[type=file]{
+display:block;
+width:100%;
+padding:13px;
+margin:12px 0;
+background:#292536;
+color:white;
+border:1px solid #514765;
+border-radius:10px;
+}
+button{
+width:100%;
+padding:14px;
+border:0;
+border-radius:10px;
+background:var(--violet);
+font-weight:bold;
+font-size:15px;
+margin:8px 0;
+}
+.hint{
+font-size:13px;
+color:var(--muted);
+line-height:1.8;
+}
+#log{
+white-space:pre-wrap;
+overflow-wrap:anywhere;
+font-family:monospace;
+font-size:12px;
+line-height:1.65;
+background:#090811;
+padding:13px;
+border-radius:10px;
+min-height:180px;
+}
+.status{
+background:#090811;
+padding:12px;
+border-radius:9px;
+font-size:13px;
+line-height:1.7;
+overflow-wrap:anywhere;
+}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V6.128</h1>
+<div class="hint">真实 Text Encoder 权重架构审计</div>
+
+<div class="panel">
+<h2>第一步：选择真实模型权重</h2>
+
+<input id="weight" type="file">
+
+<div id="weightStatus" class="status">
+等待选择 model.safetensors
+</div>
+</div>
+
+<div class="panel">
+<h2>第二步：选择模型配置</h2>
+
+<input id="config" type="file" multiple>
+
+<div id="configStatus" class="status">
+等待选择 config.json
+</div>
+</div>
+
+<div class="panel">
+<h2>第三步：开始审计</h2>
+
+<div class="hint">
+读取真实 Safetensors Header。
+不加载整个 4.25GB 权重。
+检查 Transformer、Attention、MLP、Norm 和 Embedding。
+</div>
+
+<button id="start">开始真实权重审计</button>
+</div>
+
+<div class="panel">
+<h2>审计日志</h2>
+<div id="log">等待文件导入……</div>
+</div>
+
+<div class="panel">
+<h2>最终结果</h2>
+<div id="result">尚未开始</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+
+let weightFile=null;
+let configFile=null;
+let configData=null;
+let tensorList=[];
+let auditResults=[];
+
+function log(s){
+$("log").textContent+=s+"\n";
+}
+
+function check(name,ok,detail=""){
+auditResults.push({name,ok});
+log((ok?"PASS":"CHECK")+" | "+name+
+(detail?" | "+detail:""));
+}
+
+function readHeader(file){
+return new Promise(async(resolve,reject)=>{
+try{
+
+if(file.size<8){
+throw new Error("文件小于8字节");
+}
+
+const first=await file.slice(0,8).arrayBuffer();
+const view=new DataView(first);
+const n=view.getBigUint64(0,true);
+
+if(n>100000000n){
+throw new Error("Header 超过100MB");
+}
+
+const length=Number(n);
+
+if(8+length>file.size){
+throw new Error("Header 超出文件范围");
+}
+
+const buffer=await file.slice(
+8,8+length
+).arrayBuffer();
+
+const text=new TextDecoder(
+"utf-8",{fatal:true}
+).decode(buffer);
+
+resolve(JSON.parse(text));
+
+}catch(e){
+reject(e);
+}
+});
+}
+
+function getConfig(c){
+return c.text_config||c;
+}
+
+$("weight").addEventListener("change",e=>{
+weightFile=e.target.files[0]||null;
+
+if(weightFile){
+$("weightStatus").textContent=
+"已选择："+weightFile.name+
+"\n大小："+weightFile.size+" bytes";
+}
+});
+
+$("config").addEventListener("change",e=>{
+const files=[...e.target.files];
+
+configFile=files.find(f=>
+f.name==="config.json"||
+f.name==="text_config.json"
+)||null;
+
+if(configFile){
+$("configStatus").textContent=
+"已选择："+configFile.name;
+}else{
+$("configStatus").textContent=
+"没有找到 config.json，请重新选择";
+}
+});
+
+function classify(name){
+
+const s=name.toLowerCase();
+
+if(/embed_tokens\.weight$/.test(s))
+return "Embedding";
+
+if(/lm_head\.weight$/.test(s))
+return "LM Head";
+
+if(/q_proj/.test(s))
+return "Q Projection";
+
+if(/k_proj/.test(s))
+return "K Projection";
+
+if(/v_proj/.test(s))
+return "V Projection";
+
+if(/o_proj/.test(s))
+return "O Projection";
+
+if(/gate_proj/.test(s))
+return "MLP Gate";
+
+if(/up_proj/.test(s))
+return "MLP Up";
+
+if(/down_proj/.test(s))
+return "MLP Down";
+
+if(/input_layernorm|attention_norm/.test(s))
+return "Input Norm";
+
+if(/post_attention_layernorm|ffn_norm/.test(s))
+return "Post Attention Norm";
+
+if(/\.norm\.weight$/.test(s))
+return "Final Norm";
+
+if(/rotary_emb/.test(s))
+return "Rotary Embedding";
+
+return "Other";
+}
+
+function layerNumber(name){
+const m=name.match(/(?:^|\.)layers\.(\d+)\./);
+return m?Number(m[1]):null;
+}
+
+function expectedBytes(dtype,shape){
+
+const sizes={
+BOOL:1,
+U8:1,
+I8:1,
+F8_E4M3:1,
+F8_E5M2:1,
+I16:2,
+U16:2,
+F16:2,
+BF16:2,
+I32:4,
+U32:4,
+F32:4,
+I64:8,
+U64:8,
+F64:8,
+F8_E4M3FN:1
+};
+
+if(!sizes[dtype])return null;
+
+let count=1n;
+
+for(const d of shape){
+if(!Number.isSafeInteger(d)||d<0)return null;
+count*=BigInt(d);
+}
+
+return count*BigInt(sizes[dtype]);
+}
+
+async function run(){
+
+$("log").textContent="";
+$("result").textContent="正在审计……";
+
+auditResults=[];
+tensorList=[];
+configData=null;
+
+log("========== DREAMLITE V6.128 ==========");
+
+if(!weightFile){
+log("ERROR | 尚未选择 Safetensors");
+return;
+}
+
+if(!configFile){
+log("ERROR | 尚未选择 config.json");
+return;
+}
+
+try{
+
+log("\n========== MODEL FILE ==========");
+
+log("文件："+weightFile.name);
+log("大小："+weightFile.size+" bytes");
+
+const header=await readHeader(weightFile);
+
+const entries=Object.entries(header).filter(
+([name,t])=>
+name!=="__metadata__"&&
+t&&Array.isArray(t.shape)
+);
+
+log("Header Tensor 数量："+entries.length);
+
+let bad=0;
+let byteMismatch=0;
+
+const dataStart=8+
+new TextEncoder().encode(
+JSON.stringify({})
+).length;
+
+const headerLength=weightFile.size;
+
+for(const [name,t] of entries){
+
+const offsets=t.data_offsets;
+
+if(
+!Array.isArray(offsets)||
+offsets.length!==2||
+offsets[0]<0||
+offsets[1]<offsets[0]
+){
+bad++;
+continue;
+}
+
+const absoluteEnd=8+
+new TextEncoder().encode(
+JSON.stringify(header)
+).length+
+offsets[1];
+
+if(absoluteEnd>weightFile.size){
+bad++;
+continue;
+}
+
+const expected=expectedBytes(t.dtype,t.shape);
+
+if(expected!==null){
+const actual=BigInt(offsets[1]-offsets[0]);
+
+if(expected!==actual){
+byteMismatch++;
+}
+}
+
+tensorList.push({
+name,
+dtype:t.dtype,
+shape:t.shape,
+offsets,
+category:classify(name),
+layer:layerNumber(name)
+});
+
+}
+
+check("Safetensors Header",true);
+check("Tensor 数量",entries.length===625,
+String(entries.length));
+check("Tensor Offset",bad===0,
+"异常："+bad);
+check("Tensor 数据长度",byteMismatch===0,
+"异常："+byteMismatch);
+
+log("\n========== CONFIGURATION ==========");
+
+const configText=await configFile.text();
+const raw=JSON.parse(configText);
+configData=getConfig(raw);
+
+const cfg=configData;
+
+const fields=[
+["model_type","模型类型"],
+["hidden_size","隐藏维度"],
+["num_hidden_layers","Transformer 层数"],
+["num_attention_heads","注意力头数"],
+["num_key_value_heads","KV 头数"],
+["intermediate_size","MLP 中间维度"],
+["vocab_size","词汇表大小"],
+["max_position_embeddings","最大位置长度"]
+];
+
+for(const [key,label] of fields){
+if(cfg[key]!==undefined){
+log(label+"："+cfg[key]);
+}
+}
+
+check(
+"隐藏维度配置",
+Number.isInteger(cfg.hidden_size)
+);
+
+check(
+"Transformer 层数配置",
+Number.isInteger(cfg.num_hidden_layers)
+);
+
+log("\n========== TENSOR CATEGORIES ==========");
+
+const categories=[
+"Embedding",
+"LM Head",
+"Q Projection",
+"K Projection",
+"V Projection",
+"O Projection",
+"MLP Gate",
+"MLP Up",
+"MLP Down",
+"Input Norm",
+"Post Attention Norm",
+"Final Norm",
+"Rotary Embedding",
+"Other"
+];
+
+for(const category of categories){
+
+const found=tensorList.filter(
+t=>t.category===category
+);
+
+log("\n"+category+"："+found.length);
+
+for(const t of found.slice(0,2)){
+log(t.name);
+log("Shape："+JSON.stringify(t.shape)+
+" Dtype："+t.dtype);
+}
+
+if(found.length>2){
+log("其余 "+(found.length-2)+" 项");
+}
+
+}
+
+log("\n========== TRANSFORMER LAYERS ==========");
+
+const layers=[...new Set(
+tensorList
+.filter(t=>t.layer!==null)
+.map(t=>t.layer)
+)].sort((a,b)=>a-b);
+
+log("检测层数："+layers.length);
+
+if(layers.length){
+log("第一层："+layers[0]);
+log("最后一层："+layers[layers.length-1]);
+}
+
+const expectedLayers=cfg.num_hidden_layers;
+
+check(
+"Transformer 层数匹配",
+layers.length===expectedLayers,
+"配置："+expectedLayers+
+" 实际："+layers.length
+);
+
+let continuous=true;
+
+for(let i=0;i<layers.length;i++){
+if(layers[i]!==i){
+continuous=false;
+break;
+}
+}
+
+check(
+"Transformer 层编号连续",
+continuous
+);
+
+log("\n========== ATTENTION ==========");
+
+const attention=[
+"Q Projection",
+"K Projection",
+"V Projection",
+"O Projection"
+];
+
+for(const category of attention){
+
+const found=tensorList.filter(
+t=>t.category===category
+);
+
+const layerCount=new Set(
+found.filter(t=>t.layer!==null)
+.map(t=>t.layer)
+).size;
+
+log(category+"："+
+found.length+" 个，覆盖层："+layerCount);
+
+check(
+category+" 权重",
+found.length>0
+);
+
+}
+
+log("\n========== MLP ==========");
+
+for(const category of [
+"MLP Gate","MLP Up","MLP Down"
+]){
+
+const found=tensorList.filter(
+t=>t.category===category
+);
+
+const layerCount=new Set(
+found.filter(t=>t.layer!==null)
+.map(t=>t.layer)
+).size;
+
+log(category+"："+
+found.length+" 个，覆盖层："+layerCount);
+
+check(
+category+" 权重",
+found.length>0
+);
+
+}
+
+log("\n========== EMBEDDING ==========");
+
+const embeddings=tensorList.filter(
+t=>t.category==="Embedding"
+);
+
+for(const t of embeddings){
+log(t.name);
+log("Shape："+JSON.stringify(t.shape));
+log("Dtype："+t.dtype);
+}
+
+check(
+"Embedding 权重存在",
+embeddings.length>0
+);
+
+if(embeddings.length&&cfg.hidden_size){
+
+const shape=embeddings[0].shape;
+
+check(
+"Embedding 隐藏维度匹配",
+shape.length===2&&shape[1]===cfg.hidden_size,
+"配置："+cfg.hidden_size+
+" 权重："+JSON.stringify(shape)
+);
+
+}
+
+const passed=auditResults.filter(x=>x.ok).length;
+const failed=auditResults.length-passed;
+
+log("\n========== FINAL AUDIT ==========");
+log("检查项目："+auditResults.length);
+log("PASS："+passed);
+log("CHECK："+failed);
+
+log("\n注意：");
+log("本次读取真实 Safetensors 权重元数据。");
+log("没有执行 Transformer 前向推理。");
+log("没有生成真实 Text Encoder 输出。");
+
+$("result").textContent=
+"DreamLite V6.128 审计完成\n\n"+
+"Tensor："+tensorList.length+"\n"+
+"Transformer 层："+layers.length+"\n"+
+"PASS："+passed+"\n"+
+"CHECK："+failed+"\n\n"+
+"请查看上方完整日志。";
+
+}catch(e){
+
+log("\nERROR："+e.message);
+
+$("result").textContent=
+"审计失败："+e.message;
+
+}
+
+}
+
+$("start").addEventListener("click",run);
+
+</script>
+</body>
+</html>
