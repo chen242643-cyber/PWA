@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V7.3</title>
+<style>
+body{margin:0;padding:16px;background:#100f18;color:#fff;font:15px -apple-system,sans-serif;line-height:1.6}
+main{max-width:850px;margin:auto}
+.card{background:#1b1926;border:1px solid #393447;border-radius:14px;padding:15px;margin:14px 0}
+h1,h2{color:#ff83bd}
+button,input{width:100%;padding:13px;margin:7px 0;border-radius:10px;border:0;font-size:15px}
+button{background:#ff83bd;color:#241321;font-weight:bold}
+pre{white-space:pre-wrap;word-break:break-word;background:#08070c;padding:12px;font-size:12px;max-height:65vh;overflow:auto}
+.small{font-size:12px;color:#aaa5b8}
+.progress{height:9px;background:#393447;border-radius:20px;overflow:hidden}
+#bar{height:100%;width:0;background:#71e0ad}
+</style>
+</head>
+<body>
+<main>
+<h1>DreamLite V7.3 自动修复核验</h1>
+
+<div class="card">
+<h2>一、Manifest</h2>
+<button id="load">读取远程模型清单</button>
+<div id="status" class="small">正在读取</div>
+</div>
+
+<div class="card">
+<h2>二、导入 ZIP</h2>
+<input id="zipfile" type="file" accept=".zip,application/zip">
+<button id="check">自动修复并核验</button>
+<div class="progress"><div id="bar"></div></div>
+<p id="progress" class="small">等待选择</p>
+</div>
+
+<div class="card">
+<h2>三、核验报告</h2>
+<pre id="log">DREAMLITE V7.3 READY</pre>
+</div>
+
+<div class="card">
+<button id="copy" disabled>复制报告</button>
+<button id="save" disabled>保存 JSON 报告</button>
+</div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@zip.js/zip.js@2.7.57/dist/zip.min.js"></script>
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+const MANIFEST="./data/dreamlite-bucket-manifest.json";
+
+let manifest=null,report=null;
+
+const clean=s=>String(s||"")
+.replace(/\\/g,"/")
+.replace(/^\.\//,"")
+.replace(/^\/+/,"");
+
+const fmt=n=>n<1024?n+" B":
+n<1048576?(n/1024).toFixed(2)+" KB":
+n<1073741824?(n/1048576).toFixed(2)+" MB":
+(n/1073741824).toFixed(3)+" GiB";
+
+function say(s){
+$("log").textContent+=s+"\n";
+}
+
+function progress(a,b){
+let p=b?Math.round(a/b*100):0;
+$("bar").style.width=p+"%";
+$("progress").textContent=
+"核验进度 "+a+"/"+b+" ("+p+"%)";
+}
+
+async function loadManifest(){
+
+$("load").disabled=true;
+
+try{
+
+const r=await fetch(
+MANIFEST+"?t="+Date.now(),
+{cache:"no-store"}
+);
+
+if(!r.ok)throw Error("HTTP "+r.status);
+
+const d=await r.json();
+
+if(!Array.isArray(d.files))
+throw Error("Manifest 缺少 files");
+
+manifest=d;
+
+$("status").textContent=
+"PASS | "+d.file_count+
+" 个文件 | "+fmt(d.total_bytes);
+
+$("log").textContent=
+"DREAMLITE V7.3 READY\n"+
+"Manifest 读取成功\n"+
+"Bucket: "+d.bucket_id+"\n"+
+"远程文件数: "+d.file_count+"\n"+
+"远程总大小: "+fmt(d.total_bytes)+"\n";
+
+}catch(e){
+
+$("status").textContent="读取失败："+e.message;
+say("ERROR: "+e.message);
+
+}finally{
+
+$("load").disabled=false;
+
+}
+
+}
+
+function isAppleJunk(p){
+
+return p.split("/").some(x=>
+x==="__MACOSX"||x.startsWith("._")
+)||p===".DS_Store";
+
+}
+
+function canonicalize(original,expectedSet){
+
+let p=clean(original);
+
+if(isAppleJunk(p))
+return {ignored:true};
+
+const candidates=[];
+
+if(expectedSet.has(p))
+candidates.push(p);
+
+const parts=p.split("/");
+
+for(let i=1;i<parts.length;i++){
+
+const tail=parts.slice(i).join("/");
+
+if(expectedSet.has(tail))
+candidates.push(tail);
+
+}
+
+if(candidates.length){
+
+const unique=[...new Set(candidates)];
+
+if(unique.length===1){
+
+return {
+path:unique[0],
+rule:unique[0]===p?
+"完整路径":"去除 ZIP 外层目录"
+};
+
+}
+
+}
+
+const aliases=[
+[
+/(^|\/)gitattributes$/,
+"$1.gitattributes",
+"gitattributes → .gitattributes"
+],
+[
+/(^|\/)README\.md\.md$/,
+"$1README.md",
+"README.md.md → README.md"
+],
+[
+/(^|\/)merges\.txt\.txt$/,
+"$1merges.txt",
+"merges.txt.txt → merges.txt"
+]
+];
+
+for(const [re,repl,rule] of aliases){
+
+const q=p.replace(re,repl);
+
+if(q!==p){
+
+const a=q.split("/");
+
+for(let i=0;i<a.length;i++){
+
+const tail=a.slice(i).join("/");
+
+if(expectedSet.has(tail)){
+
+return {
+path:tail,
+rule
+};
+
+}
+
+}
+
+}
+
+}
+
+return {path:null};
+
+}
+
+async function run(){
+
+$("check").disabled=true;
+$("copy").disabled=true;
+$("save").disabled=true;
+$("log").textContent="";
+$("bar").style.width="0%";
+
+let reader=null;
+
+try{
+
+if(!manifest)
+throw Error("请先读取 Manifest");
+
+const zf=$("zipfile").files[0];
+
+if(!zf)
+throw Error("请先选择 ZIP 文件");
+
+if(!window.zip||!zip.ZipReader)
+throw Error("ZIP 读取库未加载，请联网刷新");
+
+reader=new zip.ZipReader(
+new zip.BlobReader(zf)
+);
+
+const entries=await reader.getEntries();
+
+const expected=new Map(
+manifest.files.map(f=>[clean(f.path),f])
+);
+
+const expectedSet=new Set(expected.keys());
+
+const found=new Map();
+const ignored=[];
+const extras=[];
+const duplicates=[];
+const aliasLog=[];
+
+let zipTotal=0;
+
+for(const e of entries){
+
+if(e.directory)continue;
+
+const original=clean(e.filename);
+const size=Number(e.uncompressedSize)||0;
+
+zipTotal+=size;
+
+const c=canonicalize(original,expectedSet);
+
+if(c.ignored){
+
+ignored.push(original);
+continue;
+
+}
+
+if(!c.path){
+
+extras.push({
+path:original,
+size
+});
+
+continue;
+
+}
+
+if(c.rule&&c.rule!=="完整路径"){
+
+aliasLog.push({
+from:original,
+to:c.path,
+rule:c.rule
+});
+
+}
+
+if(found.has(c.path)){
+
+duplicates.push({
+path:c.path,
+duplicate:original
+});
+
+continue;
+
+}
+
+found.set(c.path,e);
+
+}
+
+const missing=[];
+const mismatch=[];
+const jsonErrors=[];
+const rows=[];
+
+say("========== DREAMLITE V7.3 ==========");
+say("ZIP: "+zf.name);
+say("Manifest 文件数: "+manifest.file_count);
+say("ZIP 条目数: "+entries.length);
+say("匹配文件数: "+found.size);
+say("ZIP 解压后总大小: "+fmt(zipTotal));
+
+say("");
+say("========== AUTO REPAIR ==========");
+say("忽略 macOS 隐藏文件: "+ignored.length);
+say("额外文件: "+extras.length);
+say("自动修正文件名: "+aliasLog.length);
+
+aliasLog.forEach(x=>
+say("FIX | "+x.from+" → "+x.to)
+);
+
+for(let i=0;i<manifest.files.length;i++){
+
+const ex=manifest.files[i];
+const p=clean(ex.path);
+const entry=found.get(p);
+
+const row={
+path:p,
+expectedSize:ex.size,
+status:"MISSING"
+};
+
+if(!entry){
+
+missing.push(p);
+rows.push(row);
+
+progress(i+1,manifest.files.length);
+
+continue;
+
+}
+
+const actual=Number(entry.uncompressedSize)||0;
+
+row.actualSize=actual;
+row.zipPath=entry.filename;
+
+row.status=
+actual===ex.size?"PASS":"SIZE_MISMATCH";
+
+if(actual!==ex.size)
+mismatch.push(p);
+
+if(p.endsWith(".json")){
+
+try{
+
+if(actual>25*1024*1024)
+throw Error("JSON 文件过大");
+
+const txt=await entry.getData(
+new zip.TextWriter()
+);
+
+JSON.parse(txt);
+
+row.jsonValid=true;
+
+}catch(e){
+
+row.jsonValid=false;
+row.jsonError=e.message;
+
+jsonErrors.push(p);
+
+}
+
+}
+
+if(p.endsWith(".safetensors")){
+
+row.headerCheck="NOT_READ_ZIP_MODE";
+
+}
+
+rows.push(row);
+
+say(
+row.status+" | "+p+
+" | "+actual+"/"+ex.size+" bytes"
+);
+
+progress(i+1,manifest.files.length);
+
+}
+
+const required=[
+"model_index.json",
+"text_encoder/model.safetensors",
+"unet/diffusion_pytorch_model.safetensors",
+"vae/diffusion_pytorch_model.safetensors"
+];
+
+const requiredMissing=required.filter(p=>
+!found.has(p)||mismatch.includes(p)
+);
+
+const complete=
+missing.length===0&&
+mismatch.length===0&&
+jsonErrors.length===0&&
+duplicates.length===0;
+
+report={
+
+version:"DreamLite V7.3",
+
+generatedAt:new Date().toISOString(),
+
+bucket:manifest.bucket_id,
+
+summary:{
+
+manifestFiles:manifest.file_count,
+zipEntries:entries.length,
+matchedFiles:found.size,
+missingFiles:missing.length,
+sizeMismatch:mismatch.length,
+jsonErrors:jsonErrors.length,
+ignoredAppleMetadata:ignored.length,
+extraFiles:extras.length,
+autoCorrections:aliasLog.length,
+duplicateMappings:duplicates.length,
+safetensorsHeaderChecks:0,
+requiredMissing
+
+},
+
+files:rows,
+autoCorrections:aliasLog,
+ignored,
+extras,
+duplicates,
+missing,
+sizeMismatch:mismatch,
+jsonErrors,
+
+note:
+"ZIP directory and JSON audit only. Safetensors headers not inspected. No model inference executed."
+
+};
+
+say("");
+say("========== COMPONENT AUDIT ==========");
+
+say((missing.length?"FAIL":"PASS")+
+" | Missing files: "+missing.length);
+
+say((mismatch.length?"FAIL":"PASS")+
+" | Size mismatch: "+mismatch.length);
+
+say((jsonErrors.length?"FAIL":"PASS")+
+" | JSON errors: "+jsonErrors.length);
+
+say((duplicates.length?"FAIL":"PASS")+
+" | Duplicate mappings: "+duplicates.length);
+
+say("");
+say("========== SUMMARY ==========");
+
+say("缺失文件: "+missing.length);
+say("大小不匹配: "+mismatch.length);
+say("JSON 错误: "+jsonErrors.length);
+say("忽略 macOS 文件: "+ignored.length);
+say("额外文件: "+extras.length);
+say("自动修复名称: "+aliasLog.length);
+say("重复映射: "+duplicates.length);
+say("Safetensors Header 检查: 0");
+
+if(missing.length){
+
+say("");
+say("========== MISSING FILES ==========");
+
+missing.forEach(p=>say("MISSING | "+p));
+
+}
+
+if(mismatch.length){
+
+say("");
+say("========== SIZE MISMATCH ==========");
+
+mismatch.forEach(p=>say("MISMATCH | "+p));
+
+}
+
+if(extras.length){
+
+say("");
+say("========== EXTRA FILES ==========");
+
+extras.forEach(x=>
+say("EXTRA | "+x.path+" | "+x.size+" bytes")
+);
+
+}
+
+say("");
+say("V7.3 FILE AUDIT: "+
+(complete?"PASS":"INCOMPLETE"));
+
+say("ZIP 模式未解压大型权重，Safetensors Header 尚未检查。");
+say("文件清单通过不等于模型推理成功。");
+
+$("copy").disabled=false;
+$("save").disabled=false;
+
+}catch(e){
+
+say("ERROR: "+(e.stack||e.message));
+$("copy").disabled=false;
+
+}finally{
+
+if(reader){
+
+try{await reader.close()}catch(e){}
+
+}
+
+$("check").disabled=false;
+
+}
+
+}
+
+$("load").addEventListener("click",loadManifest);
+$("check").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+
+try{
+
+await navigator.clipboard.writeText(
+$("log").textContent
+);
+
+alert("报告已复制");
+
+}catch(e){
+
+alert("请长按报告手动复制");
+
+}
+
+});
+
+$("save").addEventListener("click",()=>{
+
+if(!report)return;
+
+const b=new Blob(
+[JSON.stringify(report,null,2)],
+{type:"application/json"}
+);
+
+const u=URL.createObjectURL(b);
+const a=document.createElement("a");
+
+a.href=u;
+a.download="dreamlite-v7-3-audit.json";
+a.click();
+
+setTimeout(()=>URL.revokeObjectURL(u),3000);
+
+});
+
+loadManifest();
+
+</script>
+</body>
+</html>
