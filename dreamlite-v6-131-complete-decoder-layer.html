@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V6.131</title>
+<style>
+:root{
+--bg:#100f18;--panel:#1c1a29;
+--pink:#ff83bd;--violet:#a78bfa;
+--green:#54e6a5;--red:#ff667e;
+--text:#f5f1fa;--muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px;background:var(--bg);
+color:var(--text);
+font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:17px}
+.panel{
+background:var(--panel);border:1px solid #393348;
+border-radius:14px;padding:15px;margin:14px 0;
+}
+input,button{
+display:block;width:100%;padding:13px;margin:12px 0;
+border-radius:10px;
+}
+input{background:#292536;color:white;border:1px solid #514765}
+button{border:0;background:var(--violet);font-weight:bold}
+button:disabled{opacity:.45}
+.hint{font-size:13px;color:var(--muted);line-height:1.8}
+#log{
+white-space:pre-wrap;overflow-wrap:anywhere;
+font-family:monospace;font-size:12px;line-height:1.65;
+background:#090811;padding:13px;border-radius:10px;
+min-height:180px;
+}
+.status{
+background:#090811;padding:12px;border-radius:9px;
+font-size:13px;line-height:1.7;overflow-wrap:anywhere;
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V6.131</h1>
+<div class="hint">第一层完整 Decoder Block · Attention · MLP · Residual</div>
+
+<div class="panel">
+<h2>第一步：选择模型权重</h2>
+<input id="weight" type="file">
+<div id="weightStatus" class="status">等待选择 model.safetensors</div>
+</div>
+
+<div class="panel">
+<h2>第二步：选择模型配置</h2>
+<input id="config" type="file" multiple>
+<div id="configStatus" class="status">等待选择 config.json</div>
+</div>
+
+<div class="panel">
+<h2>第三步：开始完整计算</h2>
+<div class="hint">
+真实 BF16 模型权重。
+第一层 Attention、两次残差、MLP。
+Q/K/V/O/Gate/Up/Down 线性投影使用 WebGPU。
+RMSNorm、RoPE、Attention、SiLU 使用 JavaScript。
+不会读取整个 4.25GB 文件。
+</div>
+<button id="start">开始 V6.131 计算</button>
+</div>
+
+<div class="panel">
+<h2>运行日志</h2>
+<div id="log">等待导入文件……</div>
+</div>
+
+<div class="panel">
+<h2>最终结果</h2>
+<div id="result" class="status">尚未开始</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+
+let weightFile=null;
+let configFile=null;
+let busy=false;
+
+const TOKENS=[
+102292,108541,116076,3837,104427,104166,
+113788,9370,100237,108141,3837,100267,
+101385,104040,3837,107245,104449,1773
+];
+
+const T=TOKENS.length;
+const H=2048;
+const D=128;
+const QH=16;
+const KH=8;
+
+function log(s){
+$("log").textContent+=s+"\n";
+}
+
+function finite(a,name){
+let bad=0,min=Infinity,max=-Infinity,sum=0;
+for(const x of a){
+if(!Number.isFinite(x)){bad++;continue}
+min=Math.min(min,x);
+max=Math.max(max,x);
+sum+=x;
+}
+if(bad)throw Error(name+" 出现 NaN/Infinity："+bad);
+return {min,max,mean:sum/a.length};
+}
+
+function rmsNorm(input,weight,eps){
+const out=new Float32Array(input.length);
+for(let t=0;t<T;t++){
+let ss=0;
+const base=t*H;
+for(let i=0;i<H;i++){
+const x=input[base+i];
+ss+=x*x;
+}
+const scale=1/Math.sqrt(ss/H+eps);
+for(let i=0;i<H;i++){
+out[base+i]=input[base+i]*scale*weight[i];
+}
+}
+return out;
+}
+
+function headNorm(input,weight,heads,eps){
+const out=new Float32Array(input.length);
+for(let t=0;t<T;t++){
+for(let h=0;h<heads;h++){
+const base=(t*heads+h)*D;
+let ss=0;
+for(let i=0;i<D;i++){
+const x=input[base+i];
+ss+=x*x;
+}
+const scale=1/Math.sqrt(ss/D+eps);
+for(let i=0;i<D;i++){
+out[base+i]=input[base+i]*scale*weight[i];
+}
+}
+}
+return out;
+}
+
+function bf16(bytes){
+if(bytes.byteLength%2)throw Error("BF16 字节长度错误");
+const dv=new DataView(bytes);
+const out=new Float32Array(bytes.byteLength/2);
+const ab=new ArrayBuffer(4);
+const v=new DataView(ab);
+for(let i=0;i<out.length;i++){
+v.setUint32(0,dv.getUint16(i*2,true)<<16,true);
+out[i]=v.getFloat32(0,true);
+}
+return out;
+}
+
+async function readHeader(file){
+const first=await file.slice(0,8).arrayBuffer();
+const len=Number(new DataView(first).getBigUint64(0,true));
+if(!Number.isSafeInteger(len)||len<=0||len>100000000)
+throw Error("Safetensors Header 长度异常");
+if(8+len>file.size)throw Error("Header 超出文件范围");
+const bytes=await file.slice(8,8+len).arrayBuffer();
+return {
+header:JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes)),
+start:8+len
+};
+}
+
+function getTensor(header,name,shape){
+const t=header[name];
+if(!t)throw Error("缺少权重："+name);
+if(t.dtype!=="BF16")throw Error(name+" 不是 BF16");
+if(JSON.stringify(t.shape)!==JSON.stringify(shape))
+throw Error(name+" Shape 错误："+JSON.stringify(t.shape));
+return t;
+}
+
+async function readTensor(file,start,t){
+const a=start+t.data_offsets[0];
+const b=start+t.data_offsets[1];
+if(a<0||b>file.size||b<=a)throw Error("权重偏移错误");
+const bytes=await file.slice(a,b).arrayBuffer();
+const count=t.shape.reduce((x,y)=>x*y,1);
+if(bytes.byteLength!==count*2)throw Error("权重字节数错误");
+const result=bf16(bytes);
+finite(result,"Tensor");
+return result;
+}
+
+async function readEmbedding(file,start,t){
+const out=new Float32Array(T*H);
+for(let i=0;i<T;i++){
+const id=TOKENS[i];
+if(id<0||id>=t.shape[0])throw Error("Token 越界");
+const a=start+t.data_offsets[0]+id*H*2;
+const row=bf16(await file.slice(a,a+H*2).arrayBuffer());
+out.set(row,i*H);
+}
+finite(out,"Embedding");
+return out;
+}
+
+function makeShader(tokens,inputDim,outputDim){
+return `
+struct Data{values:array<f32>};
+@group(0) @binding(0) var<storage,read> X:Data;
+@group(0) @binding(1) var<storage,read> W:Data;
+@group(0) @binding(2) var<storage,read_write> Y:Data;
+
+@compute @workgroup_size(8,8)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+let o=id.x;
+let t=id.y;
+if(o>=${outputDim}u || t>=${tokens}u){return;}
+var sum=0.0;
+for(var k=0u;k<${inputDim}u;k=k+1u){
+sum+=X.values[t*${inputDim}u+k]*
+W.values[o*${inputDim}u+k];
+}
+Y.values[t*${outputDim}u+o]=sum;
+}
+`;
+}
+
+async function gpuLinear(device,input,weight,inputDim,outputDim,label){
+
+const outBytes=T*outputDim*4;
+
+for(const size of [
+input.byteLength,weight.byteLength,outBytes
+]){
+if(size>device.limits.maxStorageBufferBindingSize||
+size>device.limits.maxBufferSize){
+throw Error(label+" 超出 GPU Buffer 限制："+size);
+}
+}
+
+const x=device.createBuffer({
+size:input.byteLength,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+});
+const w=device.createBuffer({
+size:weight.byteLength,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+});
+const y=device.createBuffer({
+size:outBytes,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+});
+const read=device.createBuffer({
+size:outBytes,
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+});
+
+try{
+
+device.queue.writeBuffer(x,0,input);
+device.queue.writeBuffer(w,0,weight);
+
+const module=device.createShaderModule({
+code:makeShader(T,inputDim,outputDim)
+});
+
+const info=await module.getCompilationInfo();
+const errors=info.messages.filter(m=>m.type==="error");
+if(errors.length)throw Error("Shader 编译失败："+errors.map(x=>x.message).join(";"));
+
+const pipeline=device.createComputePipeline({
+layout:"auto",
+compute:{module,entryPoint:"main"}
+});
+
+const bind=device.createBindGroup({
+layout:pipeline.getBindGroupLayout(0),
+entries:[
+{binding:0,resource:{buffer:x}},
+{binding:1,resource:{buffer:w}},
+{binding:2,resource:{buffer:y}}
+]
+});
+
+const encoder=device.createCommandEncoder();
+const pass=encoder.beginComputePass();
+pass.setPipeline(pipeline);
+pass.setBindGroup(0,bind);
+pass.dispatchWorkgroups(
+Math.ceil(outputDim/8),
+Math.ceil(T/8)
+);
+pass.end();
+
+encoder.copyBufferToBuffer(y,0,read,0,outBytes);
+device.queue.submit([encoder.finish()]);
+await device.queue.onSubmittedWorkDone();
+
+await read.mapAsync(GPUMapMode.READ);
+const result=new Float32Array(read.getMappedRange().slice(0));
+read.unmap();
+
+finite(result,label);
+log("PASS | "+label+" WebGPU");
+return result;
+
+}finally{
+x.destroy();
+w.destroy();
+y.destroy();
+read.destroy();
+}
+}
+
+function rope(input,heads,theta){
+const out=new Float32Array(input.length);
+for(let t=0;t<T;t++){
+for(let h=0;h<heads;h++){
+const base=(t*heads+h)*D;
+for(let i=0;i<D/2;i++){
+const freq=1/Math.pow(theta,2*i/D);
+const angle=t*freq;
+const c=Math.cos(angle);
+const s=Math.sin(angle);
+const x=input[base+i];
+const y=input[base+i+D/2];
+out[base+i]=x*c-y*s;
+out[base+i+D/2]=y*c+x*s;
+}
+}
+}
+return out;
+}
+
+function attention(q,k,v){
+
+const out=new Float32Array(T*H);
+const scale=1/Math.sqrt(D);
+
+for(let t=0;t<T;t++){
+for(let qh=0;qh<QH;qh++){
+
+const kvh=Math.floor(qh/(QH/KH));
+const scores=new Float32Array(t+1);
+let max=-Infinity;
+
+for(let j=0;j<=t;j++){
+let dot=0;
+const qb=(t*QH+qh)*D;
+const kb=(j*KH+kvh)*D;
+for(let d=0;d<D;d++)dot+=q[qb+d]*k[kb+d];
+scores[j]=dot*scale;
+max=Math.max(max,scores[j]);
+}
+
+let sum=0;
+for(let j=0;j<=t;j++){
+scores[j]=Math.exp(scores[j]-max);
+sum+=scores[j];
+}
+
+const base=t*H+qh*D;
+
+for(let j=0;j<=t;j++){
+const p=scores[j]/sum;
+const vb=(j*KH+kvh)*D;
+for(let d=0;d<D;d++){
+out[base+d]+=p*v[vb+d];
+}
+}
+}
+}
+
+return out;
+}
+
+function silu(x){
+return x/(1+Math.exp(-x));
+}
+
+function add(a,b){
+if(a.length!==b.length)throw Error("残差维度不一致");
+const out=new Float32Array(a.length);
+for(let i=0;i<a.length;i++)out[i]=a[i]+b[i];
+finite(out,"Residual");
+return out;
+}
+
+$("weight").addEventListener("change",e=>{
+weightFile=e.target.files[0]||null;
+$("weightStatus").textContent=weightFile?
+"已选择："+weightFile.name+
+"\n大小："+weightFile.size+" bytes":
+"等待选择 model.safetensors";
+});
+
+$("config").addEventListener("change",e=>{
+const files=[...e.target.files];
+configFile=files.find(f=>
+f.name==="config.json"||f.name==="text_config.json"
+)||null;
+$("configStatus").textContent=configFile?
+"已选择："+configFile.name:
+"未找到 config.json";
+});
+
+async function run(){
+
+if(busy)return;
+if(!weightFile){alert("请选择 model.safetensors");return}
+if(!configFile){alert("请选择 config.json");return}
+if(!navigator.gpu){alert("当前 Safari 不支持 WebGPU");return}
+
+busy=true;
+$("start").disabled=true;
+$("log").textContent="";
+$("result").textContent="正在计算……";
+
+let device=null;
+
+try{
+
+log("========== DREAMLITE V6.131 ==========");
+
+const adapter=await navigator.gpu.requestAdapter({
+powerPreference:"high-performance"
+});
+if(!adapter)throw Error("WebGPU Adapter 不可用");
+
+device=await adapter.requestDevice();
+log("PASS | WebGPU Adapter");
+
+const raw=JSON.parse(await configFile.text());
+const cfg=raw.text_config||raw;
+
+if(cfg.hidden_size!==2048||
+cfg.num_hidden_layers!==28||
+cfg.num_attention_heads!==16||
+cfg.num_key_value_heads!==8||
+cfg.intermediate_size!==6144){
+throw Error("模型配置与当前计算架构不匹配");
+}
+
+const eps=cfg.rms_norm_eps||1e-6;
+const theta=cfg.rope_theta||5000000;
+
+if(cfg.hidden_act&&cfg.hidden_act!=="silu")
+throw Error("当前版本只支持 SiLU，配置为："+cfg.hidden_act);
+
+log("PASS | 模型配置");
+log("Hidden Size："+H);
+log("Intermediate Size："+cfg.intermediate_size);
+log("RMSNorm Epsilon："+eps);
+log("RoPE Theta："+theta);
+
+const parsed=await readHeader(weightFile);
+const header=parsed.header;
+const start=parsed.start;
+
+log("PASS | Safetensors Header");
+
+const root="model.language_model.layers.0.";
+const att=root+"self_attn.";
+const mlp=root+"mlp.";
+
+const names={
+embedding:"model.language_model.embed_tokens.weight",
+inputNorm:root+"input_layernorm.weight",
+postNorm:root+"post_attention_layernorm.weight",
+q:att+"q_proj.weight",
+k:att+"k_proj.weight",
+v:att+"v_proj.weight",
+o:att+"o_proj.weight",
+qn:att+"q_norm.weight",
+kn:att+"k_norm.weight",
+gate:mlp+"gate_proj.weight",
+up:mlp+"up_proj.weight",
+down:mlp+"down_proj.weight"
+};
+
+const ts={};
+ts.embedding=getTensor(header,names.embedding,[151936,H]);
+ts.inputNorm=getTensor(header,names.inputNorm,[H]);
+ts.postNorm=getTensor(header,names.postNorm,[H]);
+ts.q=getTensor(header,names.q,[H,H]);
+ts.k=getTensor(header,names.k,[1024,H]);
+ts.v=getTensor(header,names.v,[1024,H]);
+ts.o=getTensor(header,names.o,[H,H]);
+ts.qn=getTensor(header,names.qn,[D]);
+ts.kn=getTensor(header,names.kn,[D]);
+ts.gate=getTensor(header,names.gate,[6144,H]);
+ts.up=getTensor(header,names.up,[6144,H]);
+ts.down=getTensor(header,names.down,[H,6144]);
+
+log("PASS | 第一层 12 组权重 Shape 检查");
+
+log("\n========== EMBEDDING ==========");
+
+const original=await readEmbedding(
+weightFile,start,ts.embedding
+);
+
+log("PASS | 真实 Embedding");
+log("Token 数量："+T);
+
+log("\n========== INPUT RMSNORM ==========");
+
+const inputNormWeight=await readTensor(
+weightFile,start,ts.inputNorm
+);
+
+const normalized=rmsNorm(
+original,inputNormWeight,eps
+);
+
+finite(normalized,"Input RMSNorm");
+log("PASS | Input RMSNorm");
+
+log("\n========== ATTENTION PROJECTION ==========");
+
+const qw=await readTensor(weightFile,start,ts.q);
+const kw=await readTensor(weightFile,start,ts.k);
+const vw=await readTensor(weightFile,start,ts.v);
+
+const q=await gpuLinear(device,normalized,qw,H,H,"Q Projection");
+const k=await gpuLinear(device,normalized,kw,H,1024,"K Projection");
+const v=await gpuLinear(device,normalized,vw,H,1024,"V Projection");
+
+log("\n========== Q/K NORM ==========");
+
+const qnw=await readTensor(weightFile,start,ts.qn);
+const knw=await readTensor(weightFile,start,ts.kn);
+
+const qn=headNorm(q,qnw,QH,eps);
+const kn=headNorm(k,knw,KH,eps);
+
+finite(qn,"Q Norm");
+finite(kn,"K Norm");
+
+log("PASS | Q Head RMSNorm");
+log("PASS | K Head RMSNorm");
+
+log("\n========== ROPE ==========");
+
+const qr=rope(qn,QH,theta);
+const kr=rope(kn,KH,theta);
+
+finite(qr,"Q RoPE");
+finite(kr,"K RoPE");
+
+log("PASS | Q RoPE");
+log("PASS | K RoPE");
+
+log("\n========== GQA ATTENTION ==========");
+
+const attended=attention(qr,kr,v);
+finite(attended,"Attention");
+
+log("PASS | GQA");
+log("PASS | Causal Attention");
+log("PASS | Softmax");
+
+log("\n========== O PROJECTION ==========");
+
+const ow=await readTensor(weightFile,start,ts.o);
+
+const projected=await gpuLinear(
+device,attended,ow,H,H,"O Projection"
+);
+
+log("\n========== FIRST RESIDUAL ==========");
+
+const afterAttention=add(original,projected);
+
+log("PASS | Attention Residual");
+
+log("\n========== POST ATTENTION RMSNORM ==========");
+
+const postWeight=await readTensor(
+weightFile,start,ts.postNorm
+);
+
+const postNormalized=rmsNorm(
+afterAttention,postWeight,eps
+);
+
+finite(postNormalized,"Post Attention RMSNorm");
+log("PASS | Post Attention RMSNorm");
+
+log("\n========== MLP GATE / UP ==========");
+
+const gateWeight=await readTensor(
+weightFile,start,ts.gate
+);
+
+const gate=await gpuLinear(
+device,postNormalized,gateWeight,H,6144,"Gate Projection"
+);
+
+const upWeight=await readTensor(
+weightFile,start,ts.up
+);
+
+const up=await gpuLinear(
+device,postNormalized,upWeight,H,6144,"Up Projection"
+);
+
+log("\n========== SILU GATED ACTIVATION ==========");
+
+const activated=new Float32Array(T*6144);
+
+for(let i=0;i<activated.length;i++){
+activated[i]=silu(gate[i])*up[i];
+}
+
+finite(activated,"SiLU Gated Activation");
+log("PASS | SiLU(Gate) × Up");
+
+log("\n========== MLP DOWN PROJECTION ==========");
+
+const downWeight=await readTensor(
+weightFile,start,ts.down
+);
+
+const down=await gpuLinear(
+device,activated,downWeight,6144,H,"Down Projection"
+);
+
+log("\n========== SECOND RESIDUAL ==========");
+
+const finalOutput=add(afterAttention,down);
+
+const stats=finite(finalOutput,"Decoder Layer Output");
+
+log("PASS | 第二次残差连接");
+
+log("\n========== FINAL RESULT ==========");
+log("Embedding：PASS");
+log("Input RMSNorm：PASS");
+log("Q/K/V：PASS");
+log("Q/K Norm：PASS");
+log("RoPE：PASS");
+log("GQA Attention：PASS");
+log("O Projection：PASS");
+log("第一次残差：PASS");
+log("Post Attention RMSNorm：PASS");
+log("Gate Projection：PASS");
+log("Up Projection：PASS");
+log("SiLU Gated Activation：PASS");
+log("Down Projection：PASS");
+log("第二次残差：PASS");
+
+log("\n输出 Shape："+T+" × "+H);
+log("NaN/Infinity：0");
+log("最小值："+stats.min);
+log("最大值："+stats.max);
+log("平均值："+stats.mean);
+
+log("\n计算边界：");
+log("已经执行第一层 Decoder Block 的主要计算。");
+log("尚未执行后续 27 层。");
+log("尚未执行最终 Text Encoder Norm 和语言模型输出。");
+log("当前 Token ID 是测试输入，不代表已验证的完整中文分词流程。");
+log("RoPE 使用当前测试页面的连续文本位置，尚未覆盖多模态位置编码。");
+
+$("result").innerHTML=
+'<span class="pass">V6.131 第一层 Decoder Block 计算完成</span><br><br>'+
+'Input RMSNorm：PASS<br>'+
+'Attention：PASS<br>'+
+'两次残差连接：PASS<br>'+
+'Post Attention RMSNorm：PASS<br>'+
+'MLP：PASS<br>'+
+'输出维度：18 × 2048<br>'+
+'NaN/Infinity：0<br><br>'+
+'请保存完整日志并发回。';
+
+}catch(e){
+
+log("\n========== ERROR ==========");
+log(e.name+": "+e.message);
+
+$("result").innerHTML=
+'<span class="fail">计算未完成</span><br>'+
+e.name+": "+e.message;
+
+}finally{
+
+if(device)device.destroy();
+busy=false;
+$("start").disabled=false;
+
+}
+}
+
+$("start").addEventListener("click",run);
+</script>
+</body>
+</html>
