@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V7.0 Runtime Preflight</title>
+<style>
+:root{--bg:#100f18;--card:#1b1926;--line:#393447;--pink:#ff83bd;--green:#71e0ad;--red:#ff7373;--muted:#aaa5b8}
+*{box-sizing:border-box}
+body{margin:0;padding:18px;background:var(--bg);color:#f5f1fa;font:15px -apple-system,BlinkMacSystemFont,sans-serif;line-height:1.6}
+main{max-width:900px;margin:auto}
+h1{font-size:24px;color:var(--pink)}
+h2{font-size:17px;color:var(--pink);margin:0 0 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:16px;margin:14px 0}
+button,input{width:100%;padding:13px;margin:8px 0;border-radius:10px;border:1px solid var(--line);background:#292536;color:white;font-size:15px}
+button{background:var(--pink);color:#241321;font-weight:700;border:0}
+button:disabled{opacity:.45}
+pre{white-space:pre-wrap;word-break:break-word;background:#0b0a10;padding:13px;border-radius:10px;font-size:12px;max-height:60vh;overflow:auto}
+.small{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>DreamLite V7.0 · Runtime Preflight</h1>
+<p>模型目录扫描、Safetensors 权重映射、设备内存规划。只读取文件头和 JSON，不会把 5GB 模型整体载入内存。</p>
+
+<div class="card">
+<h2>第一步：导入模型目录</h2>
+<input id="folder" type="file" multiple webkitdirectory directory>
+<p class="small">在 iPhone「文件」选择已保存的 DreamLite 模型文件夹。若文件夹选择不可用，可改用下面的多文件选择。</p>
+<input id="files" type="file" multiple>
+<button id="scan">扫描模型并生成 V7 Runtime Manifest</button>
+<button id="copy" disabled>复制扫描报告</button>
+<button id="save" disabled>保存 Runtime Manifest JSON</button>
+</div>
+
+<div class="card">
+<h2>扫描结果</h2>
+<pre id="log">等待导入模型文件。</pre>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+let selected=[],manifest=null,report="";
+
+function log(s){
+ $("log").textContent+=s+"\n";
+}
+
+function bytes(n){
+ if(n<1024)return n+" B";
+ if(n<1048576)return (n/1024).toFixed(2)+" KB";
+ if(n<1073741824)return (n/1048576).toFixed(2)+" MB";
+ return (n/1073741824).toFixed(2)+" GB";
+}
+
+function pathOf(f){
+ return f.webkitRelativePath||f.name;
+}
+
+function pickFiles(){
+ const a=[...$("folder").files,...$("files").files];
+ const m=new Map();
+
+ for(const f of a){
+  m.set(pathOf(f)+"|"+f.size,f);
+ }
+
+ selected=[...m.values()];
+}
+
+function roleOf(p){
+ const s=p.toLowerCase().replace(/\\/g,"/");
+
+ if(/(^|\/)text_encoder\//.test(s))return "text_encoder";
+ if(/(^|\/)unet\//.test(s))return "unet";
+ if(/(^|\/)vae\//.test(s))return "vae";
+
+ if(/(^|\/)tokenizer\//.test(s)||
+    /tokenizer\.json$/.test(s)||
+    /vocab\.json$/.test(s)||
+    /merges\.txt$/.test(s))return "tokenizer";
+
+ if(/(^|\/)scheduler\//.test(s))return "scheduler";
+ if(/(^|\/)processor\//.test(s))return "processor";
+ if(/model_index\.json$/.test(s))return "pipeline";
+
+ return "other";
+}
+
+const dtypeBytes={
+ BOOL:1,U8:1,I8:1,
+ F8_E4M3:1,F8_E5M2:1,
+ I16:2,U16:2,F16:2,BF16:2,
+ I32:4,U32:4,F32:4,
+ I64:8,U64:8,F64:8
+};
+
+async function readHeader(file){
+
+ if(file.size<8){
+  throw Error("文件不足 8 字节");
+ }
+
+ const first=await file.slice(0,8).arrayBuffer();
+
+ const len=Number(
+  new DataView(first).getBigUint64(0,true)
+ );
+
+ if(!Number.isSafeInteger(len)||
+    len<2||
+    len>file.size-8||
+    len>64*1024*1024){
+  throw Error("Safetensors Header 长度异常："+pathOf(file));
+ }
+
+ const header=JSON.parse(
+  await file.slice(8,8+len).text()
+ );
+
+ const start=8+len;
+ const entries=[];
+ const intervals=[];
+
+ let params=0;
+ let invalid=0;
+ let overlap=0;
+ let unknown=0;
+
+ for(const [name,t] of Object.entries(header)){
+
+  if(name==="__metadata__")continue;
+
+  if(!t||
+     !Array.isArray(t.shape)||
+     !Array.isArray(t.data_offsets)||
+     t.data_offsets.length!==2){
+   invalid++;
+   continue;
+  }
+
+  const shape=t.shape;
+
+  if(shape.some(x=>!Number.isSafeInteger(x)||x<0)){
+   invalid++;
+   continue;
+  }
+
+  const count=shape.reduce((a,b)=>a*b,1);
+
+  if(!Number.isSafeInteger(count)){
+   invalid++;
+   continue;
+  }
+
+  const unit=dtypeBytes[t.dtype];
+
+  if(!unit){
+   unknown++;
+   continue;
+  }
+
+  const expected=count*unit;
+  const [a,b]=t.data_offsets;
+
+  if(!Number.isSafeInteger(a)||
+     !Number.isSafeInteger(b)||
+     a<0||b<a||
+     b>file.size-start||
+     b-a!==expected){
+   invalid++;
+   continue;
+  }
+
+  params+=count;
+  intervals.push([a,b,name]);
+
+  entries.push({
+   name,
+   dtype:t.dtype,
+   shape,
+   params:count,
+   bytes:expected,
+   start:a,
+   end:b
+  });
+ }
+
+ intervals.sort((a,b)=>a[0]-b[0]);
+
+ for(let i=1;i<intervals.length;i++){
+  if(intervals[i][0]<intervals[i-1][1]){
+   overlap++;
+  }
+ }
+
+ return {
+  headerBytes:len,
+  dataStart:start,
+  tensorCount:Object.keys(header).filter(k=>k!=="__metadata__").length,
+  validCount:entries.length,
+  invalidCount:invalid,
+  overlapCount:overlap,
+  unknownDtypeCount:unknown,
+  parameterCount:params,
+  dtypes:[...new Set(entries.map(x=>x.dtype))],
+  tensors:entries,
+  metadata:header.__metadata__||{}
+ };
+}
+
+async function getDevice(){
+
+ if(!navigator.gpu){
+  return {
+   available:false,
+   reason:"浏览器未提供 WebGPU"
+  };
+ }
+
+ try{
+
+  const a=await navigator.gpu.requestAdapter({
+   powerPreference:"high-performance"
+  });
+
+  if(!a){
+   return {
+    available:false,
+    reason:"未取得 GPU Adapter"
+   };
+  }
+
+  const l=a.limits;
+
+  return {
+   available:true,
+   limits:{
+    maxBufferSize:l.maxBufferSize,
+    maxStorageBufferBindingSize:l.maxStorageBufferBindingSize,
+    maxComputeWorkgroupStorageSize:l.maxComputeWorkgroupStorageSize,
+    maxComputeInvocationsPerWorkgroup:l.maxComputeInvocationsPerWorkgroup
+   }
+  };
+
+ }catch(e){
+
+  return {
+   available:false,
+   reason:String(e)
+  };
+
+ }
+}
+
+async function scan(){
+
+ $("scan").disabled=true;
+ $("log").textContent="";
+
+ try{
+
+  pickFiles();
+
+  if(!selected.length){
+   throw Error("请先选择模型目录或多个模型文件");
+  }
+
+  log("========== DREAMLITE V7.0 PREFLIGHT ==========");
+  log("导入文件数："+selected.length);
+
+  log("文件总大小："+bytes(
+   selected.reduce((n,f)=>n+f.size,0)
+  ));
+
+  const files=[];
+  const configs={};
+  const safetensors=[];
+
+  for(let i=0;i<selected.length;i++){
+
+   const f=selected[i];
+   const p=pathOf(f);
+   const role=roleOf(p);
+
+   const item={
+    path:p,
+    name:f.name,
+    size:f.size,
+    role,
+    type:f.name.toLowerCase().endsWith(".json")
+      ?"json"
+      :f.name.toLowerCase().endsWith(".safetensors")
+       ?"safetensors"
+       :"other"
+   };
+
+   if(item.type==="json"){
+
+    try{
+
+     const obj=JSON.parse(await f.text());
+
+     configs[p]=obj;
+     item.jsonValid=true;
+     item.jsonKeys=Object.keys(obj).slice(0,30);
+
+    }catch(e){
+
+     item.jsonValid=false;
+     item.error=String(e);
+
+    }
+   }
+
+   if(item.type==="safetensors"){
+
+    const h=await readHeader(f);
+
+    item.header={
+     headerBytes:h.headerBytes,
+     tensorCount:h.tensorCount,
+     validCount:h.validCount,
+     invalidCount:h.invalidCount,
+     overlapCount:h.overlapCount,
+     unknownDtypeCount:h.unknownDtypeCount,
+     parameterCount:h.parameterCount,
+     dtypes:h.dtypes
+    };
+
+    safetensors.push({
+     file:f,
+     path:p,
+     role,
+     header:h
+    });
+   }
+
+   files.push(item);
+
+   if((i+1)%3===0){
+    log("文件头扫描进度："+(i+1)+"/"+selected.length);
+   }
+  }
+
+  const byRole={};
+
+  for(const f of files){
+   (byRole[f.role]??=[]).push(f);
+  }
+
+  const device=await getDevice();
+
+  const expected={
+   pipeline:files.some(f=>f.name==="model_index.json"),
+   text_encoder:safetensors.some(f=>f.role==="text_encoder"),
+   unet:safetensors.some(f=>f.role==="unet"),
+   vae:safetensors.some(f=>f.role==="vae"),
+   tokenizer:files.some(f=>f.role==="tokenizer"&&f.type==="json"),
+   scheduler:files.some(f=>f.role==="scheduler"&&f.type==="json"),
+   processor:files.some(f=>f.role==="processor"&&f.type==="json")
+  };
+
+  const unet=safetensors.filter(x=>x.role==="unet");
+  const text=safetensors.filter(x=>x.role==="text_encoder");
+  const vae=safetensors.filter(x=>x.role==="vae");
+
+  const invalid=safetensors.reduce(
+   (n,x)=>n+x.header.invalidCount,0
+  );
+
+  const overlaps=safetensors.reduce(
+   (n,x)=>n+x.header.overlapCount,0
+  );
+
+  const overLimit=[];
+
+  if(device.available){
+
+   for(const s of safetensors){
+
+    for(const t of s.header.tensors){
+
+     if(t.bytes>device.limits.maxStorageBufferBindingSize){
+
+      overLimit.push({
+       file:s.path,
+       tensor:t.name,
+       bytes:t.bytes
+      });
+
+     }
+    }
+   }
+  }
+
+  const unetTensorNames=unet.flatMap(
+   x=>x.header.tensors.map(t=>t.name)
+  );
+
+  const vaeTensorNames=vae.flatMap(
+   x=>x.header.tensors.map(t=>t.name)
+  );
+
+  const textTensorNames=text.flatMap(
+   x=>x.header.tensors.map(t=>t.name)
+  );
+
+  const has=(arr,p)=>arr.some(n=>n===p);
+
+  const checks={
+
+   modelIndex:expected.pipeline,
+
+   textEncoderWeights:expected.text_encoder,
+
+   unetWeights:expected.unet,
+
+   vaeWeights:expected.vae,
+
+   tokenizerJson:expected.tokenizer,
+
+   schedulerJson:expected.scheduler,
+
+   processorJson:expected.processor,
+
+   noInvalidTensorOffsets:invalid===0,
+
+   noTensorOverlap:overlaps===0,
+
+   unetInputConv:has(unetTensorNames,"conv_in.weight"),
+
+   unetOutputConv:has(unetTensorNames,"conv_out.weight"),
+
+   vaeDecoderInput:has(
+    vaeTensorNames,
+    "decoder.layers.0.weight"
+   ),
+
+   vaeDecoderOutput:has(
+    vaeTensorNames,
+    "decoder.layers.18.weight"
+   ),
+
+   textEmbedding:has(
+    textTensorNames,
+    "model.language_model.embed_tokens.weight"
+   )
+  };
+
+  manifest={
+
+   schema:"dreamlite-runtime-manifest-v7",
+
+   createdAt:new Date().toISOString(),
+
+   note:"Preflight inventory only. No model inference was executed.",
+
+   files:files.map(({
+    path,name,size,role,type,header,jsonValid,error
+   })=>({
+    path,name,size,role,type,header,jsonValid,error
+   })),
+
+   configs,
+
+   safetensors:safetensors.map(s=>({
+
+    path:s.path,
+    role:s.role,
+    fileSize:s.file.size,
+    headerBytes:s.header.headerBytes,
+    dataStart:s.header.dataStart,
+    tensorCount:s.header.tensorCount,
+    validCount:s.header.validCount,
+    invalidCount:s.header.invalidCount,
+    overlapCount:s.header.overlapCount,
+    parameterCount:s.header.parameterCount,
+    dtypes:s.header.dtypes,
+    tensors:s.header.tensors
+
+   })),
+
+   checks,
+   device,
+
+   overLimitTensorCount:overLimit.length,
+
+   overLimitTensors:overLimit.slice(0,100),
+
+   totals:{
+    files:files.length,
+    safetensors:safetensors.length,
+    parameters:safetensors.reduce(
+     (n,x)=>n+x.header.parameterCount,0
+    ),
+    invalidTensorOffsets:invalid,
+    tensorOverlaps:overlaps
+   }
+  };
+
+  log("");
+  log("========== COMPONENT CHECKS ==========");
+
+  for(const [k,v] of Object.entries(checks)){
+   log((v?"PASS":"NEEDS FILE / CHECK")+" | "+k);
+  }
+
+  log("");
+  log("========== SAFETENSORS SUMMARY ==========");
+
+  for(const s of safetensors){
+
+   log(
+    s.role+" | "+s.path+
+    " | "+bytes(s.file.size)+
+    " | tensors="+s.header.tensorCount+
+    " | valid="+s.header.validCount+
+    " | invalid="+s.header.invalidCount+
+    " | dtypes="+s.header.dtypes.join(",")
+   );
+
+  }
+
+  log("");
+  log("========== DEVICE / MEMORY PLAN ==========");
+
+  log("WebGPU："+(
+   device.available?"AVAILABLE":"UNAVAILABLE"
+  ));
+
+  if(device.available){
+
+   log("maxBufferSize："+bytes(
+    device.limits.maxBufferSize
+   ));
+
+   log("maxStorageBufferBindingSize："+bytes(
+    device.limits.maxStorageBufferBindingSize
+   ));
+
+   log("超过单个 Storage Binding 限制的 Tensor："+overLimit.length);
+
+   log("规划：必须按 Tensor 分块读取；超限 Tensor 再按行/矩阵块切片，不允许整文件一次性载入 GPU。");
+
+  }else{
+
+   log("原因："+device.reason);
+
+  }
+
+  log("");
+  log("========== SUMMARY ==========");
+
+  log("Safetensors 文件："+safetensors.length);
+
+  log("总参数量："+manifest.totals.parameters.toLocaleString());
+
+  log("异常偏移："+invalid);
+
+  log("重叠区间："+overlaps);
+
+  const complete=
+   Object.values(checks).every(Boolean)&&
+   device.available;
+
+  log("V7 Runtime Preflight："+(
+   complete?"PASS":"INCOMPLETE"
+  ));
+
+  log("");
+  log("注意：本页面只完成文件目录、权重 Header、Tensor 映射与设备限制盘点。没有执行 Text Encoder、UNet、Scheduler、VAE 完整推理，也没有生成图片。");
+
+  report=$("log").textContent;
+
+  $("copy").disabled=false;
+  $("save").disabled=false;
+
+ }catch(e){
+
+  log("\nERROR："+(
+   e.stack||e.message||String(e)
+  ));
+
+  report=$("log").textContent;
+
+  $("copy").disabled=false;
+
+ }finally{
+
+  $("scan").disabled=false;
+
+ }
+}
+
+$("folder").addEventListener("change",pickFiles);
+$("files").addEventListener("change",pickFiles);
+$("scan").addEventListener("click",scan);
+
+$("copy").addEventListener("click",async()=>{
+
+ try{
+
+  await navigator.clipboard.writeText(report);
+  log("报告已复制");
+
+ }catch(e){
+
+  log("请长按报告手动复制");
+
+ }
+
+ report=$("log").textContent;
+
+});
+
+$("save").addEventListener("click",()=>{
+
+ if(!manifest){
+  alert("请先完成扫描");
+  return;
+ }
+
+ const blob=new Blob(
+  [JSON.stringify(manifest,null,2)],
+  {type:"application/json"}
+ );
+
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement("a");
+
+ a.href=url;
+ a.download="dreamlite-v7-runtime-manifest.json";
+ a.click();
+
+ setTimeout(()=>URL.revokeObjectURL(url),1500);
+
+});
+</script>
+</body>
+</html>
