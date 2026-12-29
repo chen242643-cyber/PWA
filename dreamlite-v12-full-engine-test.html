@@ -4,17 +4,13 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <meta name="theme-color" content="#100f18">
-<title>DreamLite V12.0 Full Engine Test</title>
+<title>DreamLite V12.1</title>
 <style>
 :root{
---bg:#100f18;
---panel:#1d1a29;
---pink:#ff83bd;
---violet:#a78bfa;
---green:#63e6a5;
---red:#ff687d;
---yellow:#ffd479;
---muted:#aaa2b8
+--bg:#100f18;--panel:#1d1a29;
+--pink:#ff83bd;--violet:#a78bfa;
+--green:#63e6a5;--red:#ff687d;
+--yellow:#ffd479;--muted:#aaa2b8
 }
 *{box-sizing:border-box}
 body{
@@ -25,44 +21,24 @@ font-family:-apple-system,BlinkMacSystemFont,sans-serif
 main{max-width:950px;margin:auto}
 h1{color:var(--pink);font-size:23px}
 .card{
-background:var(--panel);
-border:1px solid #393447;
-border-radius:14px;
-padding:15px;margin:13px 0
+background:var(--panel);border:1px solid #393447;
+border-radius:14px;padding:15px;margin:13px 0
 }
 button{
-width:100%;padding:15px;border:0;
-border-radius:10px;
+width:100%;padding:15px;border:0;border-radius:10px;
 background:linear-gradient(100deg,var(--pink),var(--violet));
 font-weight:800;font-size:15px;color:#17121f
 }
-button:disabled{opacity:.4}
-.progress{
-height:9px;background:#393447;
-border-radius:10px;overflow:hidden;margin:12px 0
-}
-.bar{
-height:100%;width:0%;
-background:linear-gradient(90deg,var(--pink),var(--violet))
-}
+button:disabled{opacity:.45}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}
+.stat{background:#292536;padding:12px;border-radius:9px;font-size:12px}
+.stat b{display:block;color:var(--pink);font-size:16px;margin-top:5px;overflow-wrap:anywhere}
+.progress{height:9px;background:#393447;border-radius:10px;overflow:hidden;margin:12px 0}
+.bar{height:100%;width:0%;background:linear-gradient(90deg,var(--pink),var(--violet))}
 .log{
-height:460px;overflow:auto;background:#0b0a10;
-padding:12px;border-radius:9px;
-font:11px/1.7 monospace;
+height:440px;overflow:auto;background:#0b0a10;
+padding:12px;border-radius:9px;font:11px/1.7 monospace;
 white-space:pre-wrap;overflow-wrap:anywhere
-}
-.grid{
-display:grid;grid-template-columns:repeat(2,1fr);
-gap:9px
-}
-.stat{
-background:#292536;padding:12px;
-border-radius:9px;font-size:12px
-}
-.stat b{
-display:block;color:var(--pink);
-font-size:17px;margin-top:5px;
-overflow-wrap:anywhere
 }
 .green{color:var(--green)}
 .red{color:var(--red)}
@@ -73,10 +49,8 @@ overflow-wrap:anywhere
 <body>
 <main>
 
-<h1>DreamLite V12.0</h1>
-<div class="muted">
-ONE-CLICK FULL ENGINE AUDIT · REAL MODEL WEIGHTS · WEBGPU
-</div>
+<h1>DreamLite V12.1</h1>
+<div class="muted">ONE-CLICK ENGINE TEST · STARTUP FIX</div>
 
 <div class="card">
 <div class="grid">
@@ -88,13 +62,13 @@ ONE-CLICK FULL ENGINE AUDIT · REAL MODEL WEIGHTS · WEBGPU
 </div>
 
 <div class="card">
-<div id="status">准备就绪，点击开始一次性测试。</div>
+<div id="status">正在初始化页面……</div>
 <div class="progress"><div id="bar" class="bar"></div></div>
 <div id="percent" class="muted">0%</div>
 </div>
 
 <div class="card">
-<button id="start">开始 V12.0 一键全引擎测试</button>
+<button id="start" type="button" disabled>正在初始化……</button>
 </div>
 
 <div class="card">
@@ -102,86 +76,105 @@ ONE-CLICK FULL ENGINE AUDIT · REAL MODEL WEIGHTS · WEBGPU
 <div id="log" class="log"></div>
 </div>
 
+</main>
+
 <script>
 "use strict";
 
-/* ==================================
-   DREAMLITE V12.0
-================================== */
+/* =================================
+   GLOBAL CONFIGURATION
+================================= */
 
 const DB_NAME="dreamlite-chunk-store-v1";
 
 const JOB=
 "b534cec0e6ffe71d2f9787175293a12a4757318a0eb96acd2bfcc2aceb3f9236";
 
-const FILE_PATH=
-"unet/diffusion_pytorch_model.safetensors";
+const FILE_PATH="unet/diffusion_pytorch_model.safetensors";
 
 const FILE_SIZE=780074688;
 const HEADER_SIZE=137904;
 const CHUNK_SIZE=8*1024*1024;
+
 const EXPECTED_TENSORS=1075;
 const EXPECTED_PARAMS=389968388;
 
 const TARGET="add_embedding.linear_1.weight";
 const TARGET_BIAS="add_embedding.linear_1.bias";
 
-const results=[];
 let db=null;
-let chunks=[];
-let header=null;
-let dataStart=0;
 let device=null;
-let gpuLost=false;
-let running=false;
+let chunks=[];
 let tensorMap=new Map();
+let dataStart=0;
+let running=false;
+let gpuLost=false;
 let passed=0;
 let failed=0;
 let notImplemented=0;
 
 const $=id=>document.getElementById(id);
 
-function write(s,type=""){
+/* =================================
+   STARTUP DIAGNOSTICS
+================================= */
+
+function log(message,type){
 const el=document.createElement("div");
-el.textContent=
-new Date().toLocaleTimeString()+" | "+s;
+el.textContent=new Date().toLocaleTimeString()+
+" | "+message;
 if(type)el.className=type;
 $("log").appendChild(el);
 $("log").scrollTop=$("log").scrollHeight;
 }
 
-function setStatus(s){
-$("status").textContent=s;
+function status(message){
+$("status").textContent=message;
 }
 
-function setProgress(p,s){
-$("bar").style.width=p+"%";
+function progress(value,message){
+$("bar").style.width=value+"%";
 $("percent").textContent=
-p.toFixed(1)+"% · "+s;
+value.toFixed(1)+"% · "+message;
 }
 
-function assert(v,s){
-if(!v)throw new Error(s);
+function assert(value,message){
+if(!value)throw new Error(message);
 }
+
+window.onerror=function(message,source,line,column,error){
+log("JAVASCRIPT ERROR: "+message,"red");
+if(line)log("位置："+line+":"+column,"red");
+status("JavaScript 错误："+message);
+return false;
+};
+
+window.onunhandledrejection=function(event){
+const reason=event.reason;
+log("UNHANDLED REJECTION: "+
+(reason?.message||String(reason)),"red");
+};
+
+/* =================================
+   REPORT
+================================= */
 
 function report(name,state,detail=""){
 if(state==="PASS"){
 passed++;
-write("PASS | "+name+(detail?" | "+detail),"green");
+log("PASS | "+name+" | "+detail,"green");
 }else if(state==="FAIL"){
 failed++;
-write("FAIL | "+name+(detail?" | "+detail),"red");
+log("FAIL | "+name+" | "+detail,"red");
 }else{
 notImplemented++;
-write("NOT IMPLEMENTED | "+name+
-(detail?" | "+detail:""),"yellow");
+log("NOT IMPLEMENTED | "+name+" | "+detail,"yellow");
 }
-results.push({name,state,detail});
 }
 
-/* ==================================
-   DATABASE
-================================== */
+/* =================================
+   INDEXEDDB
+================================= */
 
 function openDatabase(){
 return new Promise((resolve,reject)=>{
@@ -192,13 +185,18 @@ request.onerror=()=>reject(request.error);
 
 request.onupgradeneeded=()=>{
 try{request.transaction.abort()}catch(e){}
-reject(new Error("未找到现有模型数据库"));
+reject(new Error("现有模型数据库不存在"));
 };
 });
 }
 
 function getAll(storeName){
 return new Promise((resolve,reject)=>{
+if(!db.objectStoreNames.contains(storeName)){
+reject(new Error("数据库缺少对象仓库："+storeName));
+return;
+}
+
 const tx=db.transaction(storeName,"readonly");
 const req=tx.objectStore(storeName).getAll();
 
@@ -218,9 +216,9 @@ return f.jobId===JOB &&
 });
 }
 
-/* ==================================
-   CHUNKS
-================================== */
+/* =================================
+   CHUNK VALIDATION
+================================= */
 
 function prepareChunks(records,file){
 const list=records
@@ -228,7 +226,7 @@ const list=records
 .sort((a,b)=>Number(a.index)-Number(b.index));
 
 assert(list.length===93,
-"UNet 分块数错误："+list.length);
+"UNet 分块数量错误："+list.length);
 
 let total=0;
 
@@ -239,11 +237,10 @@ assert(Number(c.index)===i,
 "分块索引错误："+i);
 
 assert(c.blob instanceof Blob,
-"分块数据不是 Blob："+i);
+"分块 Blob 无效："+i);
 
 const expected=i===92?
-FILE_SIZE-92*CHUNK_SIZE:
-CHUNK_SIZE;
+FILE_SIZE-92*CHUNK_SIZE:CHUNK_SIZE;
 
 assert(c.blob.size===expected,
 "分块大小错误："+i);
@@ -251,21 +248,17 @@ assert(c.blob.size===expected,
 total+=c.blob.size;
 }
 
-assert(total===FILE_SIZE,
-"文件总长度错误");
+assert(total===FILE_SIZE,"UNet 总大小不匹配");
 
 return list;
 }
 
 async function readRange(start,length){
-assert(start>=0&&length>=0,
-"非法读取区间");
-
-assert(start+length<=FILE_SIZE,
-"读取超出模型范围");
+assert(start>=0&&length>=0,"读取范围非法");
+assert(start+length<=FILE_SIZE,"读取超出模型范围");
 
 const end=start+length;
-const out=new Uint8Array(length);
+const output=new Uint8Array(length);
 let copied=0;
 
 for(let i=0;i<chunks.length;i++){
@@ -278,40 +271,32 @@ if(base>=end)break;
 const a=Math.max(start,base);
 const b=Math.min(limit,end);
 
-const buf=await chunks[i].blob
-.slice(a-base,b-base)
-.arrayBuffer();
+const buffer=await chunks[i].blob
+.slice(a-base,b-base).arrayBuffer();
 
-out.set(new Uint8Array(buf),a-start);
+output.set(new Uint8Array(buffer),a-start);
 copied+=b-a;
 }
 
-assert(copied===length,
-"模型分块读取不完整");
-
-return out;
+assert(copied===length,"分块读取不完整");
+return output;
 }
 
-/* ==================================
-   SAFETENSORS HEADER
-================================== */
+/* =================================
+   SAFETENSORS
+================================= */
 
 async function parseHeader(){
 const first=await readRange(0,8);
 
 const length=Number(
-new DataView(first.buffer)
-.getBigUint64(0,true)
+new DataView(first.buffer).getBigUint64(0,true)
 );
 
-assert(length===HEADER_SIZE,
-"Header 长度不匹配："+length);
+assert(length===HEADER_SIZE,"Header 长度错误："+length);
 
 const raw=await readRange(8,length);
-
-const json=JSON.parse(
-new TextDecoder().decode(raw)
-);
+const json=JSON.parse(new TextDecoder().decode(raw));
 
 return{
 json,
@@ -334,15 +319,9 @@ let total=0n;
 for(const [name,item] of Object.entries(json)){
 if(name==="__metadata__")continue;
 
-assert(Array.isArray(item.shape),
-"Tensor shape 无效："+name);
-
-assert(Array.isArray(item.data_offsets),
-"Tensor offsets 无效："+name);
-
-const dtype=item.dtype;
-assert(DTYPE[dtype],
-"未知 Tensor dtype："+dtype);
+assert(Array.isArray(item.shape),"Tensor Shape 错误："+name);
+assert(Array.isArray(item.data_offsets),"Tensor Offset 错误："+name);
+assert(DTYPE[item.dtype],"不支持的 Tensor 类型："+item.dtype);
 
 const shape=item.shape.map(Number);
 const elements=shape.reduce((a,b)=>a*BigInt(b),1n);
@@ -350,27 +329,18 @@ const elements=shape.reduce((a,b)=>a*BigInt(b),1n);
 const begin=Number(item.data_offsets[0]);
 const end=Number(item.data_offsets[1]);
 
-assert(Number.isSafeInteger(begin)&&
-Number.isSafeInteger(end),
-"Tensor offset 不安全："+name);
+assert(Number.isSafeInteger(begin)&&Number.isSafeInteger(end),
+"Tensor Offset 不安全："+name);
 
-assert(end>=begin,
-"Tensor offset 逆序："+name);
+assert(end>=begin,"Tensor Offset 逆序："+name);
 
-const expected=elements*BigInt(DTYPE[dtype]);
-
-assert(BigInt(end-begin)===expected,
-"Tensor 数据长度不匹配："+name);
+assert(BigInt(end-begin)===elements*BigInt(DTYPE[item.dtype]),
+"Tensor 字节数不匹配："+name);
 
 total+=elements;
 
 map.set(name,{
-name,
-dtype,
-shape,
-elements,
-begin,
-end,
+name,dtype:item.dtype,shape,elements,begin,end,
 bytes:end-begin
 });
 }
@@ -378,9 +348,9 @@ bytes:end-begin
 return{map,total};
 }
 
-/* ==================================
+/* =================================
    CRC32
-================================== */
+================================= */
 
 const CRC_TABLE=(()=>{
 const table=new Uint32Array(256);
@@ -409,118 +379,90 @@ crc=CRC_TABLE[(crc^block[i])&255]^(crc>>>8);
 }
 
 position+=length;
-setProgress(
+
+progress(
 20+position/FILE_SIZE*25,
-"UNet CRC32 "+Math.round(position/FILE_SIZE*100)+"%"
+"CRC32 "+Math.round(position/FILE_SIZE*100)+"%"
 );
 
-await new Promise(r=>setTimeout(r,0));
+await new Promise(resolve=>setTimeout(resolve,0));
 }
 
-return ((crc^0xffffffff)>>>0)
+return((crc^0xffffffff)>>>0)
 .toString(16).padStart(8,"0");
 }
 
-/* ==================================
-   BF16
-================================== */
+/* =================================
+   BF16 CONVERSION
+================================= */
 
 function bf16ToFloat(v){
 const buffer=new ArrayBuffer(4);
 const view=new DataView(buffer);
-
 view.setUint32(0,v<<16,true);
 return view.getFloat32(0,true);
 }
 
-function floatToBF16(v){
-const buffer=new ArrayBuffer(4);
-const view=new DataView(buffer);
-
-view.setFloat32(0,v,true);
-
-return view.getUint32(0,true)>>>16;
-}
-
 async function readTensor(tensor){
-assert(tensor.dtype==="BF16",
-"目标 Tensor 不是 BF16");
+assert(tensor.dtype==="BF16","Tensor 不是 BF16："+tensor.name);
 
-return readRange(
-dataStart+tensor.begin,
-tensor.bytes
-);
+return readRange(dataStart+tensor.begin,tensor.bytes);
 }
 
-/* ==================================
-   WEBGPU
-================================== */
+/* =================================
+   GPU BUFFER HELPERS
+================================= */
 
-async function initGPU(){
-assert(navigator.gpu,
-"浏览器不支持 WebGPU");
+function createStorageBuffer(data){
+const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
 
-const adapter=await navigator.gpu.requestAdapter();
-
-assert(adapter,"无法取得 GPU Adapter");
-
-device=await adapter.requestDevice();
-
-assert(device,"GPU Device 创建失败");
-
-device.lost.then(info=>{
-gpuLost=true;
-write("GPU DEVICE LOST: "+info.reason+
-" "+info.message,"red");
+const buffer=device.createBuffer({
+size,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,
+mappedAtCreation:true
 });
 
-$("gpuStatus").textContent="READY";
+const mapped=buffer.getMappedRange();
+new Uint8Array(mapped).set(
+new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
+);
 
-write("GPU Adapter PASS","green");
-write("GPU Device PASS","green");
-
-write("shader-f16: "+
-!!adapter.features.has("shader-f16"));
-
-return adapter;
+buffer.unmap();
+return buffer;
 }
 
-/* ==================================
-   GPU LINEAR
-   Y = X W^T + b
-================================== */
+/* =================================
+   REAL LINEAR GPU COMPUTE
+================================= */
 
 async function runLinear(weight,bias){
 const rows=weight.shape[0];
 const cols=weight.shape[1];
 
 assert(rows===1024&&cols===512,
-"Linear 形状与预期不同："+weight.shape);
+"Linear 维度不符合预期："+weight.shape);
 
-const wBytes=await readTensor(weight);
+const bytes=await readTensor(weight);
 
-const wView=new DataView(
-wBytes.buffer,
-wBytes.byteOffset,
-wBytes.byteLength
+const view=new DataView(
+bytes.buffer,bytes.byteOffset,bytes.byteLength
 );
 
 const weights=new Float32Array(rows*cols);
 
 for(let i=0;i<weights.length;i++){
-weights[i]=bf16ToFloat(wView.getUint16(i*2,true));
+weights[i]=bf16ToFloat(view.getUint16(i*2,true));
 }
 
-let biases=new Float32Array(rows);
+const biases=new Float32Array(rows);
 
 if(bias){
+assert(bias.dtype==="BF16","Bias 类型错误");
+
 const bBytes=await readTensor(bias);
 const bv=new DataView(
 bBytes.buffer,bBytes.byteOffset,bBytes.byteLength
 );
-
-assert(bias.shape[0]===rows,
-"Bias 维度错误");
 
 for(let i=0;i<rows;i++){
 biases[i]=bf16ToFloat(bv.getUint16(i*2,true));
@@ -539,7 +481,6 @@ const cpu=new Float32Array(rows);
 
 for(let r=0;r<rows;r++){
 let sum=biases[r];
-
 const base=r*cols;
 
 for(let c=0;c<cols;c++){
@@ -549,96 +490,71 @@ sum+=weights[base+c]*input[c];
 cpu[r]=sum;
 }
 
-write("CPU Linear reference 完成");
+log("CPU Reference 完成");
+
+/* GPU shader */
 
 const shader=`
 struct Params {
  rows:u32,
- cols:u32,
+ cols:u32
 };
 
 @group(0) @binding(0)
-var<storage,read> weights:array<f32>;
+var<storage,read> W:array<f32>;
 
 @group(0) @binding(1)
-var<storage,read> input:array<f32>;
+var<storage,read> X:array<f32>;
 
 @group(0) @binding(2)
-var<storage,read> bias:array<f32>;
+var<storage,read> B:array<f32>;
 
 @group(0) @binding(3)
-var<storage,read_write> output:array<f32>;
+var<storage,read_write> Y:array<f32>;
 
 @group(0) @binding(4)
-var<uniform> params:Params;
+var<uniform> P:Params;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid:vec3<u32>){
-let r=gid.x;
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+let r=id.x;
+if(r>=P.rows){return;}
 
-if(r>=params.rows){return;}
+var sum=B[r];
 
-var sum=bias[r];
-
-for(var c=0u;c<params.cols;c++){
-sum+=weights[r*params.cols+c]*input[c];
+for(var c=0u;c<P.cols;c++){
+sum+=W[r*P.cols+c]*X[c];
 }
 
-output[r]=sum;
+Y[r]=sum;
 }
 `;
 
-const module=device.createShaderModule({
-code:shader
-});
+const module=device.createShaderModule({code:shader});
 
-const info=await module.getCompilationInfo();
-
-const errors=info.messages.filter(
-m=>m.type==="error"
-);
+const compilation=await module.getCompilationInfo();
+const errors=compilation.messages.filter(m=>m.type==="error");
 
 assert(errors.length===0,
-"Linear Shader 编译错误："+errors.map(e=>e.message).join(";"));
+"WGSL 编译失败："+errors.map(e=>e.message).join(";"));
 
 const pipeline=device.createComputePipeline({
 layout:"auto",
-compute:{
-module,
-entryPoint:"main"
-}
+compute:{module,entryPoint:"main"}
 });
 
-function storage(data,usage){
-const padded=new Uint8Array(
-Math.ceil(data.byteLength/4)*4
-);
-padded.set(new Uint8Array(
-data.buffer,data.byteOffset,data.byteLength
-));
-
-return device.createBuffer({
-size:padded.byteLength,
-usage:usage||GPUBufferUsage.STORAGE|
-GPUBufferUsage.COPY_DST,
-mappedAtCreation:true
-});
-}
-
-const wBuffer=storage(weights);
-const xBuffer=storage(input);
-const bBuffer=storage(biases);
+const wBuffer=createStorageBuffer(weights);
+const xBuffer=createStorageBuffer(input);
+const bBuffer=createStorageBuffer(biases);
 
 const outputBuffer=device.createBuffer({
 size:rows*4,
-usage:GPUBufferUsage.STORAGE|
-GPUBufferUsage.COPY_SRC
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
 });
 
 const uniform=device.createBuffer({
 size:8,
-usage:GPUBufferUsage.UNIFORM|
-GPUBufferUsage.COPY_DST
+usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
 });
 
 device.queue.writeBuffer(
@@ -647,8 +563,7 @@ uniform,0,new Uint32Array([rows,cols])
 
 const readback=device.createBuffer({
 size:rows*4,
-usage:GPUBufferUsage.COPY_DST|
-GPUBufferUsage.MAP_READ
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
 });
 
 const bind=device.createBindGroup({
@@ -675,7 +590,6 @@ outputBuffer,0,readback,0,rows*4
 );
 
 device.queue.submit([encoder.finish()]);
-
 await device.queue.onSubmittedWorkDone();
 
 await readback.mapAsync(GPUMapMode.READ);
@@ -687,18 +601,17 @@ readback.getMappedRange().slice(0)
 readback.unmap();
 
 let maxError=0;
+let rmse=0;
 let mismatch=0;
 
 for(let i=0;i<rows;i++){
-const error=Math.abs(gpu[i]-cpu[i]);
-maxError=Math.max(maxError,error);
-
-if(error>0.002) mismatch++;
+const e=Math.abs(gpu[i]-cpu[i]);
+maxError=Math.max(maxError,e);
+rmse+=e*e;
+if(e>0.002)mismatch++;
 }
 
-write("Linear GPU 输出："+gpu.length+" elements");
-write("CPU/GPU 最大误差："+maxError);
-write("误差超过 0.002 的元素："+mismatch);
+rmse=Math.sqrt(rmse/rows);
 
 wBuffer.destroy();
 xBuffer.destroy();
@@ -707,21 +620,15 @@ outputBuffer.destroy();
 uniform.destroy();
 readback.destroy();
 
-assert(!gpuLost,"GPU 设备意外丢失");
+assert(!gpuLost,"GPU 设备丢失");
+assert(mismatch===0,"GPU 与 CPU 对照失败");
 
-assert(mismatch===0,
-"CPU/GPU 结果对照失败");
-
-return{
-rows,cols,
-maxError,
-mismatch
-};
+return{rows,cols,maxError,rmse,mismatch};
 }
 
-/* ==================================
-   MODULE MAPPING
-================================== */
+/* =================================
+   MODULE CLASSIFICATION
+================================= */
 
 function classify(name){
 if(name.includes("add_embedding"))return"Add Embedding";
@@ -736,210 +643,195 @@ if(name.includes("attn"))return"Attention";
 return"Other";
 }
 
-function inspectModules(map){
+function inspectModules(){
 const groups={};
 
-for(const name of map.keys()){
+for(const name of tensorMap.keys()){
 const group=classify(name);
 groups[group]=(groups[group]||0)+1;
 }
 
-write("========== MODULE MAPPING ==========");
-
 for(const [name,count] of Object.entries(groups)){
-write(name+" : "+count+" tensors");
+log("MODULE | "+name+" | "+count);
 }
 
 return groups;
 }
 
-/* ==================================
-   MAIN TEST
-================================== */
+/* =================================
+   MAIN
+================================= */
 
 async function run(){
 if(running)return;
+
 running=true;
 $("start").disabled=true;
+passed=0;
+failed=0;
+notImplemented=0;
 
 try{
-write("========== DREAMLITE V12.0 ==========");
-
-setStatus("正在打开本地模型数据库");
-setProgress(2,"数据库");
+log("========== DREAMLITE V12.1 ==========");
+status("正在打开模型数据库");
+progress(2,"数据库");
 
 db=await openDatabase();
-
-report("IndexedDB 打开","PASS");
+report("IndexedDB","PASS","数据库打开成功");
 
 const files=await getAll("files");
 const records=await getAll("chunks");
 
 const file=findFile(files);
-
-assert(file,"找不到已经导入的 UNet 文件");
-
-write("模型文件记录："+file.id);
+assert(file,"没有找到已导入的 UNet 文件");
 
 chunks=prepareChunks(records,file);
+report("UNet 分块","PASS","93 / 93");
 
-report("UNet 93 个分块","PASS",
-"780074688 bytes");
+progress(10,"模型分块完成");
 
-setProgress(10,"模型分块检查完成");
+status("正在解析 Safetensors Header");
 
-setStatus("解析 Safetensors Header");
+const parsedHeader=await parseHeader();
+dataStart=parsedHeader.dataStart;
 
-header=await parseHeader();
-dataStart=header.dataStart;
-
-const parsed=parseTensors(header.json);
+const parsed=parseTensors(parsedHeader.json);
 tensorMap=parsed.map;
 
 assert(tensorMap.size===EXPECTED_TENSORS,
-"Tensor 数量错误："+tensorMap.size);
+"Tensor 数量异常："+tensorMap.size);
 
 assert(parsed.total===BigInt(EXPECTED_PARAMS),
-"参数总量错误："+parsed.total);
+"参数数量异常："+parsed.total);
+
+$("tensorCount").textContent=tensorMap.size;
 
 report("Safetensors Header","PASS");
 report("Tensor 数量","PASS",tensorMap.size);
 report("参数总量","PASS",String(parsed.total));
 
-$("tensorCount").textContent=tensorMap.size;
-
-for(const [name,t] of tensorMap){
-assert(t.begin>=0&&t.end<=FILE_SIZE-dataStart,
-"Tensor 越界："+name);
+for(const tensor of tensorMap.values()){
+assert(tensor.begin>=0&&tensor.end<=FILE_SIZE-dataStart,
+"Tensor 数据区间越界："+tensor.name);
 }
 
 report("全部 Tensor 数据区间","PASS");
 
-setProgress(18,"Tensor 元数据检查完成");
+progress(18,"Tensor 检查完成");
 
-setStatus("正在验证 UNet 完整数据 CRC32");
+status("正在计算 UNet 完整 CRC32");
 
 const crc=await calculateCRC();
 
-write("UNet CRC32："+crc);
+assert(crc==="4ee14501","CRC32 不匹配："+crc);
+report("UNet 完整 CRC32","PASS",crc);
 
-assert(crc==="4ee14501",
-"CRC32 不匹配："+crc);
+progress(48,"完整权重验证完成");
 
-report("UNet 完整数据 CRC32","PASS",crc);
+status("检查模型模块映射");
 
-setProgress(48,"完整权重校验完成");
-
-setStatus("检查模型架构");
-
-const groups=inspectModules(tensorMap);
-
-report("模块名称映射","PASS",
-Object.keys(groups).length+" groups");
+const groups=inspectModules();
+report("模型模块映射","PASS",Object.keys(groups).length+" groups");
 
 const weight=tensorMap.get(TARGET);
 const bias=tensorMap.get(TARGET_BIAS);
 
-assert(weight,"找不到真实 Linear 权重");
-
-assert(weight.dtype==="BF16",
-"Linear 权重类型不是 BF16");
-
-assert(weight.shape.length===2,
-"Linear 权重不是二维矩阵");
+assert(weight,"缺少 Linear 权重");
+assert(weight.dtype==="BF16","Linear 权重不是 BF16");
+assert(weight.shape.length===2,"Linear 不是二维矩阵");
 
 report("真实 Linear 权重","PASS",
-weight.name+" "+weight.shape);
+weight.name+" "+weight.shape.join(" × "));
 
 if(bias){
-report("真实 Linear Bias","PASS",
-bias.name+" "+bias.shape);
+report("真实 Linear Bias","PASS",bias.name);
 }else{
-report("真实 Linear Bias","NOT IMPLEMENTED",
-"未找到预期 Bias；本次计算按零 Bias 处理");
+report("Linear Bias","NOT IMPLEMENTED","未找到 Bias");
 }
 
-setProgress(55,"真实权重准备完成");
+progress(55,"模型权重准备完成");
 
-setStatus("初始化 WebGPU");
+status("正在初始化 WebGPU");
 
-await initGPU();
+assert(navigator.gpu,"浏览器不支持 WebGPU");
 
+const adapter=await navigator.gpu.requestAdapter();
+assert(adapter,"GPU Adapter 不可用");
+
+device=await adapter.requestDevice();
+
+device.lost.then(info=>{
+gpuLost=true;
+log("GPU DEVICE LOST | "+info.reason+" | "+info.message,"red");
+});
+
+$("gpuStatus").textContent="READY";
+
+report("WebGPU Adapter","PASS");
 report("WebGPU Device","PASS");
 
-setProgress(65,"GPU 初始化完成");
+progress(65,"GPU 初始化完成");
 
-setStatus("执行真实 BF16 Linear 运算");
+status("正在执行真实 Linear GPU 运算");
 
-const linear=await runLinear(weight,bias);
+const result=await runLinear(weight,bias);
 
 report("BF16 权重转换","PASS");
-report("真实权重 GPU Linear","PASS",
-linear.rows+" × "+linear.cols);
+report("真实 Linear GPU 运算","PASS",
+result.rows+" × "+result.cols);
 
-report("GPU/CPU 数值比较","PASS",
-"最大误差 "+linear.maxError);
+report("GPU/CPU 数值对照","PASS",
+"Max Error="+result.maxError+
+" RMSE="+result.rmse);
 
-setProgress(85,"Linear 运算完成");
+progress(85,"Linear GPU 运算完成");
 
-/* 当前尚未接入完整网络前向传播的模块 */
+/* 未完成的完整推理模块必须如实报告 */
 
-report("Conv2D 完整模型层运算",
-"NOT IMPLEMENTED",
-"尚未完成真实层参数与激活连接");
+report("Conv2D 完整层运算","NOT IMPLEMENTED",
+"尚未接通全部真实卷积层");
 
-report("Depthwise Conv2D 完整模型层运算",
-"NOT IMPLEMENTED",
-"尚未完成自定义 SepConv 层连接");
+report("Depthwise Conv2D","NOT IMPLEMENTED",
+"尚未接通全部真实卷积层");
 
-report("Attention 完整前向传播",
-"NOT IMPLEMENTED",
-"尚未完成 Q/K/V、RoPE、QK Norm 和输出投影的完整连接");
+report("Attention 完整前向传播","NOT IMPLEMENTED",
+"Q/K/V、RoPE、QK Norm 尚未完整连接");
 
-report("ResNet 完整前向传播",
-"NOT IMPLEMENTED",
-"尚未完成全部归一化、时间嵌入和残差路径连接");
+report("ResNet 完整前向传播","NOT IMPLEMENTED",
+"归一化、时间嵌入和残差路径尚未全部连接");
 
-report("完整 UNet 前向传播",
-"NOT IMPLEMENTED",
-"尚未完成全部 Down/Mid/Up 激活连接");
+report("完整 UNet 前向传播","NOT IMPLEMENTED",
+"Down/Mid/Up 激活路径尚未全部连接");
 
-report("Text Encoder 前向传播",
-"NOT IMPLEMENTED",
-"尚未完成 Qwen3VL 文本编码器");
+report("Qwen3VL 文本编码","NOT IMPLEMENTED",
+"文本编码器尚未完整运行");
 
-report("FlowMatch Scheduler",
-"NOT IMPLEMENTED",
-"尚未完成真实采样循环");
+report("FlowMatch Scheduler","NOT IMPLEMENTED",
+"完整采样循环尚未连接");
 
-report("VAE 图像解码",
-"NOT IMPLEMENTED",
-"尚未完成真实 Latent 到 RGB 图像解码");
+report("VAE 图像解码","NOT IMPLEMENTED",
+"Latent 到 RGB 尚未完成");
 
-setProgress(100,"测试结束");
+progress(100,"测试结束");
+status("V12.1 测试完成");
 
 }catch(error){
-failed++;
-write("FATAL ERROR | "+error.message,"red");
-write(error.stack||"");
-setStatus("测试中止："+error.message);
+report("测试执行","FAIL",error.message);
+status("测试失败："+error.message);
+log(error.stack||String(error),"red");
+
 }finally{
-write("");
-write("========== FINAL REPORT ==========");
-write("PASS："+passed,"green");
-write("FAIL："+failed,"red");
-write("NOT IMPLEMENTED："+notImplemented,"yellow");
-
-if(gpuLost){
-write("GPU DEVICE LOST：YES","red");
-}else{
-write("GPU DEVICE LOST：NO","green");
-}
-
-write("==================================");
+log("");
+log("========== FINAL REPORT ==========");
+log("PASS: "+passed,"green");
+log("FAIL: "+failed,"red");
+log("NOT IMPLEMENTED: "+notImplemented,"yellow");
+log("GPU DEVICE LOST: "+(gpuLost?"YES":"NO"),
+gpuLost?"red":"green");
+log("========== END ==========");
 
 if(db){
-db.close();
+try{db.close()}catch(e){}
 db=null;
 }
 
@@ -949,17 +841,49 @@ device=null;
 }
 
 $("start").disabled=false;
+$("start").textContent="重新运行 V12.1 测试";
 running=false;
-
 }
 }
 
-$("start").addEventListener("click",run);
+/* =================================
+   SAFE EVENT INITIALIZATION
+================================= */
 
-write("DreamLite V12.0 已准备就绪");
-write("不会重新导入 ZIP");
-write("不会修改现有 IndexedDB");
-write("等待开始一键测试");
+function initialize(){
+try{
+log("V12.1 JavaScript 启动成功","green");
+log("DOM 初始化成功","green");
+
+const button=$("start");
+
+assert(button,"找不到开始按钮");
+
+button.addEventListener("click",()=>{
+log("收到开始按钮点击事件","green");
+run().catch(error=>{
+log("启动失败："+error.message,"red");
+status("启动失败："+error.message);
+});
+});
+
+button.disabled=false;
+button.textContent="开始 V12.1 一键全引擎测试";
+
+status("准备就绪，可以开始测试");
+log("按钮事件绑定成功","green");
+
+}catch(error){
+status("页面初始化失败："+error.message);
+log("初始化错误："+error.message,"red");
+}
+}
+
+if(document.readyState==="loading"){
+document.addEventListener("DOMContentLoaded",initialize);
+}else{
+initialize();
+}
 
 </script>
 </body>
