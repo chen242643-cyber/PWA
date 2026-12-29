@@ -1,0 +1,1377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V16.4</title>
+
+<style>
+:root{
+--bg:#100f18;
+--panel:#1d1a29;
+--pink:#ff83bd;
+--violet:#a78bfa;
+--green:#63e6a5;
+--red:#ff687d;
+--yellow:#ffd479;
+--muted:#aaa2b8;
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:16px;background:var(--bg);
+color:#f5f1fa;
+font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:1000px;margin:auto}
+h1{color:var(--pink);font-size:24px}
+.card{
+background:var(--panel);
+border:1px solid #393447;
+border-radius:14px;
+padding:15px;margin:13px 0
+}
+.grid{
+display:grid;
+grid-template-columns:repeat(2,1fr);
+gap:9px
+}
+.stat{
+background:#292536;
+padding:12px;
+border-radius:9px;
+font-size:12px
+}
+.stat b{
+display:block;
+color:var(--pink);
+font-size:17px;
+margin-top:5px
+}
+button{
+width:100%;
+padding:14px;
+margin:5px 0;
+border:0;
+border-radius:10px;
+background:linear-gradient(100deg,var(--pink),var(--violet));
+font-size:14px;
+font-weight:800;
+color:#17121f
+}
+button:disabled{opacity:.4}
+.secondary{
+background:#383246;
+color:white
+}
+.progress{
+height:9px;
+background:#393447;
+border-radius:10px;
+overflow:hidden;
+margin:12px 0
+}
+.bar{
+height:100%;width:0%;
+background:linear-gradient(90deg,var(--pink),var(--violet))
+}
+.log{
+height:520px;
+overflow:auto;
+background:#0b0a10;
+padding:12px;
+border-radius:9px;
+font:11px/1.7 monospace;
+white-space:pre-wrap;
+overflow-wrap:anywhere
+}
+.green{color:var(--green)}
+.red{color:var(--red)}
+.yellow{color:var(--yellow)}
+.muted{color:var(--muted)}
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>DreamLite V16.4</h1>
+<div class="muted">REAL UNET COMPUTE GRAPH BUILDER</div>
+
+<div class="card">
+<div class="grid">
+<div class="stat">数据库<b id="db">等待</b></div>
+<div class="stat">Tensor<b id="tensor">等待</b></div>
+<div class="stat">计算图节点<b id="nodes">等待</b></div>
+<div class="stat">连接候选<b id="edges">等待</b></div>
+<div class="stat">ResNet<b id="resnet">等待</b></div>
+<div class="stat">Attention<b id="attention">等待</b></div>
+<div class="stat">通道检查<b id="channels">等待</b></div>
+<div class="stat">最终状态<b id="result">等待</b></div>
+</div>
+</div>
+
+<div class="card">
+<div id="status">准备就绪</div>
+<div class="progress">
+<div class="bar" id="bar"></div>
+</div>
+<div id="percent" class="muted">0%</div>
+</div>
+
+<div class="card">
+<button id="start">构建真实 UNet 计算图</button>
+<button id="copy" class="secondary" disabled>复制完整计算图 JSON</button>
+<button id="download" class="secondary" disabled>导出计算图 JSON</button>
+</div>
+
+<div class="card">
+<b>V16.4 运行报告</b>
+<div class="log" id="log"></div>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+/* ==========================================
+   DREAMLITE V16.4
+   REAL UNET COMPUTE GRAPH BUILDER
+========================================== */
+
+const DB_NAME="dreamlite-chunk-store-v1";
+
+const JOB=
+"b534cec0e6ffe71d2f9787175293a12a4757318a0eb96acd2bfcc2aceb3f9236";
+
+let db=null;
+let running=false;
+let passed=0;
+let failed=0;
+let graph=null;
+let graphText="";
+
+const $=id=>document.getElementById(id);
+
+function log(s,type=""){
+const e=document.createElement("div");
+e.textContent=new Date().toLocaleTimeString()+" | "+s;
+e.className=type;
+$("log").appendChild(e);
+$("log").scrollTop=$("log").scrollHeight;
+}
+
+function pass(n,d){
+passed++;
+log("PASS | "+n+" | "+d,"green");
+}
+
+function fail(n,d){
+failed++;
+log("FAIL | "+n+" | "+d,"red");
+}
+
+function warn(n,d){
+log("INFO | "+n+" | "+d,"yellow");
+}
+
+function assert(v,s){
+if(!v)throw Error(s);
+}
+
+function progress(v,s){
+$("bar").style.width=v+"%";
+$("percent").textContent=v.toFixed(1)+"% · "+s;
+}
+
+function setStatus(s){
+$("status").textContent=s;
+}
+
+/* ==========================================
+   DATABASE
+========================================== */
+
+function openDB(){
+return new Promise((resolve,reject)=>{
+const r=indexedDB.open(DB_NAME);
+
+r.onsuccess=()=>resolve(r.result);
+r.onerror=()=>reject(r.error);
+
+r.onupgradeneeded=()=>{
+try{r.transaction.abort()}catch(e){}
+reject(Error("模型数据库不存在"));
+};
+});
+}
+
+function getAll(store){
+return new Promise((resolve,reject)=>{
+
+assert(
+db.objectStoreNames.contains(store),
+"缺少数据库仓库："+store
+);
+
+const tx=db.transaction(store,"readonly");
+const r=tx.objectStore(store).getAll();
+
+r.onsuccess=()=>resolve(r.result||[]);
+r.onerror=()=>reject(r.error);
+tx.onerror=()=>reject(tx.error);
+
+});
+}
+
+function pathOf(f){
+return String(
+f.relativePath||f.path||f.name||""
+).replace(/^\/+/,"").replace(/\\/g,"/");
+}
+
+/* ==========================================
+   FILE READER
+========================================== */
+
+function makeReader(file,chunks){
+
+const parts=chunks
+.filter(c=>c.fileId===file.id)
+.sort((a,b)=>Number(a.index)-Number(b.index));
+
+assert(parts.length>0,"文件分块不存在："+pathOf(file));
+
+let total=0;
+const ranges=[];
+
+for(const c of parts){
+
+assert(c.blob instanceof Blob,"无效文件分块");
+
+ranges.push({
+start:total,
+end:total+c.blob.size,
+blob:c.blob
+});
+
+total+=c.blob.size;
+}
+
+async function readRange(start,length){
+
+assert(
+start>=0&&length>=0&&start+length<=total,
+"文件读取范围无效"
+);
+
+const end=start+length;
+const output=new Uint8Array(length);
+let copied=0;
+
+for(const p of ranges){
+
+if(p.end<=start)continue;
+if(p.start>=end)break;
+
+const a=Math.max(start,p.start);
+const b=Math.min(end,p.end);
+
+const raw=await p.blob.slice(
+a-p.start,b-p.start
+).arrayBuffer();
+
+output.set(new Uint8Array(raw),a-start);
+copied+=b-a;
+}
+
+assert(copied===length,"文件分块读取不完整");
+
+return output;
+}
+
+return{
+total,
+readRange
+};
+}
+
+/* ==========================================
+   CONFIG
+========================================== */
+
+async function readJSON(reader){
+
+const raw=await reader.readRange(0,reader.total);
+
+return JSON.parse(
+new TextDecoder().decode(raw)
+);
+}
+
+/* ==========================================
+   SAFETENSORS
+========================================== */
+
+async function readHeader(reader){
+
+const first=await reader.readRange(0,8);
+
+const size=Number(
+new DataView(
+first.buffer,
+first.byteOffset,
+8
+).getBigUint64(0,true)
+);
+
+assert(
+Number.isSafeInteger(size)&&
+size>0&&size<reader.total,
+"Safetensors Header 长度错误"
+);
+
+const raw=await reader.readRange(8,size);
+
+return JSON.parse(
+new TextDecoder().decode(raw)
+);
+}
+
+function parseHeader(header){
+
+const tensors=[];
+let parameters=0n;
+let invalid=0;
+
+const dtypeBytes={
+BF16:2,F16:2,F32:4,F64:8,
+I8:1,U8:1,BOOL:1,
+I16:2,U16:2,
+I32:4,U32:4,
+I64:8,U64:8
+};
+
+for(const [name,t] of Object.entries(header)){
+
+if(name==="__metadata__")continue;
+
+if(!Array.isArray(t.shape)||
+!Array.isArray(t.data_offsets)){
+invalid++;
+continue;
+}
+
+const elements=t.shape.reduce(
+(a,b)=>a*BigInt(b),1n
+);
+
+const bytes=
+Number(t.data_offsets[1])-
+Number(t.data_offsets[0]);
+
+const unit=dtypeBytes[t.dtype];
+
+const valid=
+unit!==undefined&&
+BigInt(bytes)===elements*BigInt(unit);
+
+if(!valid)invalid++;
+
+parameters+=elements;
+
+tensors.push({
+name,
+shape:t.shape,
+dtype:t.dtype,
+elements:elements.toString(),
+bytes,
+valid
+});
+}
+
+return{
+tensors,
+parameters:parameters.toString(),
+invalid
+};
+}
+
+/* ==========================================
+   MODULE IDENTIFICATION
+========================================== */
+
+function identify(name){
+
+const rules=[
+["RESNET",/^(down_blocks|up_blocks|mid_block)\.resnets\.\d+/],
+["ATTENTION",/^(down_blocks|up_blocks|mid_block)\.attentions\.\d+/],
+["DOWNSAMPLE",/^down_blocks\.\d+\.downsamplers\.\d+/],
+["UPSAMPLE",/^up_blocks\.\d+\.upsamplers\.\d+/],
+["TIME_EMBEDDING",/^time_embedding\./],
+["ADD_EMBEDDING",/^add_embedding\./],
+["INPUT_CONV",/^conv_in\./],
+["OUTPUT_CONV",/^conv_out\./],
+["OUTPUT_NORM",/^conv_norm_out\./]
+];
+
+for(const [type,re] of rules){
+if(re.test(name))return type;
+}
+
+return "OTHER";
+}
+
+function moduleKey(name){
+
+const patterns=[
+
+/^(down_blocks\.\d+\.resnets\.\d+)/,
+/^(up_blocks\.\d+\.resnets\.\d+)/,
+/^(mid_block\.resnets\.\d+)/,
+
+/^(down_blocks\.\d+\.attentions\.\d+)/,
+/^(up_blocks\.\d+\.attentions\.\d+)/,
+/^(mid_block\.attentions\.\d+)/,
+
+/^(down_blocks\.\d+\.downsamplers\.\d+)/,
+/^(up_blocks\.\d+\.upsamplers\.\d+)/,
+
+/^(time_embedding)/,
+/^(add_embedding)/,
+/^(conv_in)/,
+/^(conv_out)/,
+/^(conv_norm_out)/
+];
+
+for(const re of patterns){
+const m=name.match(re);
+if(m)return m[1];
+}
+
+return name;
+}
+
+/* ==========================================
+   TENSOR SHAPE VALIDATION
+========================================== */
+
+function validateModule(key,list){
+
+const byName={};
+
+for(const t of list){
+
+const suffix=t.name.slice(key.length+1);
+byName[suffix]=t;
+}
+
+const issues=[];
+const type=identify(list[0].name);
+
+function shape(s){
+return byName[s]?.shape||null;
+}
+
+if(type==="RESNET"){
+
+const n1=shape("norm1.weight");
+const n2=shape("norm2.weight");
+
+const d1=shape("conv1.depthwise.weight");
+const p1=shape("conv1.pointwise.weight");
+
+const d2=shape("conv2.depthwise.weight");
+const p2=shape("conv2.pointwise.weight");
+
+const time=shape("time_emb_proj.weight");
+
+if(!n1)issues.push("缺少 norm1.weight");
+if(!n2)issues.push("缺少 norm2.weight");
+if(!d1)issues.push("缺少 conv1.depthwise.weight");
+if(!p1)issues.push("缺少 conv1.pointwise.weight");
+if(!d2)issues.push("缺少 conv2.depthwise.weight");
+if(!p2)issues.push("缺少 conv2.pointwise.weight");
+if(!time)issues.push("缺少 time_emb_proj.weight");
+
+if(n1&&d1&&n1[0]!==d1[0]){
+issues.push("norm1 / depthwise 通道不一致");
+}
+
+if(d1&&p1&&d1[0]!==p1[1]){
+issues.push("conv1 depthwise / pointwise 不匹配");
+}
+
+if(n2&&d2&&n2[0]!==d2[0]){
+issues.push("norm2 / depthwise 通道不一致");
+}
+
+if(d2&&p2&&d2[0]!==p2[1]){
+issues.push("conv2 depthwise / pointwise 不匹配");
+}
+
+if(n2&&p2&&n2[1]!==p2[0]){
+issues.push("ResNet 输出通道不匹配");
+}
+
+if(time&&n2&&time[0]!==n2[0]){
+issues.push("Time Embedding 输出维度不匹配");
+}
+
+const shortcut=shape("conv_shortcut.weight");
+
+if(shortcut&&p2&&shortcut[0]!==p2[0]){
+issues.push("Shortcut 输出通道不匹配");
+}
+}
+
+if(type==="ATTENTION"){
+
+const q=shape("transformer_blocks.0.attn2.to_q.weight");
+const k=shape("transformer_blocks.0.attn2.to_k.weight");
+const v=shape("transformer_blocks.0.attn2.to_v.weight");
+
+if(!q)issues.push("缺少 Cross Attention Q");
+if(!k)issues.push("缺少 Cross Attention K");
+if(!v)issues.push("缺少 Cross Attention V");
+
+if(q&&k&&q[0]!==k[0]){
+issues.push("Q/K 输出维度不一致");
+}
+
+if(k&&v&&k[0]!==v[0]){
+issues.push("K/V 输出维度不一致");
+}
+
+const qn=shape("transformer_blocks.0.attn2.norm_q.weight");
+const kn=shape("transformer_blocks.0.attn2.norm_k.weight");
+
+if(qn&&kn&&qn[0]!==kn[0]){
+issues.push("Q/K Norm 维度不一致");
+}
+}
+
+if(type==="DOWNSAMPLE"||type==="UPSAMPLE"){
+
+const w=shape("conv.weight");
+const b=shape("conv.bias");
+
+if(!w)issues.push("缺少卷积权重");
+if(!b)issues.push("缺少卷积偏置");
+
+if(w&&b&&w[0]!==b[0]){
+issues.push("卷积权重输出通道与 Bias 不匹配");
+}
+}
+
+return{
+valid:issues.length===0,
+issues
+};
+}
+
+/* ==========================================
+   BUILD MODULES
+========================================== */
+
+function buildModules(tensors){
+
+const groups=new Map();
+
+for(const t of tensors){
+
+const key=moduleKey(t.name);
+
+if(!groups.has(key)){
+groups.set(key,[]);
+}
+
+groups.get(key).push(t);
+}
+
+const modules=[];
+
+for(const [key,list] of groups){
+
+const type=identify(list[0].name);
+const validation=validateModule(key,list);
+
+const params=list.reduce(
+(a,t)=>a+BigInt(t.elements),0n
+);
+
+modules.push({
+id:key,
+type,
+stage:key.startsWith("down_blocks.")?"DOWN":
+key.startsWith("up_blocks.")?"UP":
+key.startsWith("mid_block.")?"MID":
+"GLOBAL",
+tensorCount:list.length,
+parameterCount:params.toString(),
+valid:validation.valid,
+issues:validation.issues,
+tensors:list.map(t=>({
+name:t.name,
+shape:t.shape,
+dtype:t.dtype,
+elements:t.elements,
+valid:t.valid
+}))
+});
+}
+
+return modules;
+}
+
+/* ==========================================
+   GRAPH NODE CREATION
+========================================== */
+
+function makeNode(id,type,stage,extra={}){
+
+return{
+id,
+type,
+stage,
+executionStatus:"NOT_EXECUTED",
+weightStatus:"MAPPED",
+connectionStatus:"TO_BE_VERIFIED",
+...extra
+};
+}
+
+function buildNodes(modules,config){
+
+const nodes=[];
+const byId=new Map();
+
+function add(node){
+nodes.push(node);
+byId.set(node.id,node);
+}
+
+add(makeNode(
+"input.latent",
+"LATENT_INPUT",
+"INPUT",
+{channels:config.in_channels}
+));
+
+add(makeNode(
+"global.conv_in",
+"CONV2D",
+"INPUT",
+{weight:"conv_in.weight",bias:"conv_in.bias"}
+));
+
+add(makeNode(
+"global.time_embedding",
+"TIME_EMBEDDING",
+"GLOBAL"
+));
+
+add(makeNode(
+"global.add_embedding",
+"ADD_EMBEDDING",
+"GLOBAL"
+));
+
+const orderedStages=[
+...modules.filter(m=>m.stage==="DOWN"),
+...modules.filter(m=>m.stage==="MID"),
+...modules.filter(m=>m.stage==="UP")
+];
+
+for(const m of orderedStages){
+
+add(makeNode(
+m.id,
+m.type,
+m.stage,
+{
+tensorCount:m.tensorCount,
+parameterCount:m.parameterCount,
+moduleValid:m.valid,
+issues:m.issues,
+tensorNames:m.tensors.map(t=>t.name)
+}
+));
+}
+
+add(makeNode(
+"global.output_norm",
+"NORMALIZATION",
+"OUTPUT",
+{weight:"conv_norm_out.weight",bias:"conv_norm_out.bias"}
+));
+
+add(makeNode(
+"global.conv_out",
+"CONV2D",
+"OUTPUT",
+{weight:"conv_out.weight",bias:"conv_out.bias"}
+));
+
+add(makeNode(
+"output.noise_prediction",
+"LATENT_OUTPUT",
+"OUTPUT",
+{channels:config.out_channels}
+));
+
+return{nodes,byId};
+}
+
+/* ==========================================
+   GRAPH CONNECTION CANDIDATES
+========================================== */
+
+/*
+重要：
+这里只建立阶段顺序候选关系。
+不将候选连接伪装成已验证的真实 forward graph。
+真实 Skip Connection 和模块内部执行顺序，
+仍需要依据模型实现源码或真实激活验证。
+*/
+
+function buildEdges(nodes){
+
+const edges=[];
+
+function edge(from,to,type,confidence,reason){
+
+edges.push({
+id:"edge_"+edges.length,
+from,
+to,
+type,
+confidence,
+verified:false,
+reason
+});
+}
+
+edge(
+"input.latent",
+"global.conv_in",
+"DATA_FLOW_CANDIDATE",
+"STRUCTURAL",
+"模型配置声明输入通道"
+);
+
+const down=nodes.filter(n=>n.stage==="DOWN");
+const mid=nodes.filter(n=>n.stage==="MID");
+const up=nodes.filter(n=>n.stage==="UP");
+
+edge(
+"global.conv_in",
+down[0]?.id||"global.output_norm",
+"DATA_FLOW_CANDIDATE",
+"STAGE_ORDER",
+"输入卷积后进入 Down 阶段候选"
+);
+
+for(let i=0;i<down.length-1;i++){
+
+edge(
+down[i].id,
+down[i+1].id,
+"STAGE_ORDER_CANDIDATE",
+"INFERRED",
+"同一 Down 阶段的候选顺序；具体模块交错顺序待实现源码确认"
+);
+}
+
+if(down.length&&mid.length){
+
+edge(
+down[down.length-1].id,
+mid[0].id,
+"STAGE_ORDER_CANDIDATE",
+"INFERRED",
+"Down 到 Mid 阶段候选连接"
+);
+}
+
+for(let i=0;i<mid.length-1;i++){
+
+edge(
+mid[i].id,
+mid[i+1].id,
+"STAGE_ORDER_CANDIDATE",
+"INFERRED",
+"Mid 阶段候选顺序"
+);
+}
+
+if(mid.length&&up.length){
+
+edge(
+mid[mid.length-1].id,
+up[0].id,
+"STAGE_ORDER_CANDIDATE",
+"INFERRED",
+"Mid 到 Up 阶段候选连接"
+);
+}
+
+for(let i=0;i<up.length-1;i++){
+
+edge(
+up[i].id,
+up[i+1].id,
+"STAGE_ORDER_CANDIDATE",
+"INFERRED",
+"Up 阶段候选顺序"
+);
+}
+
+if(up.length){
+
+edge(
+up[up.length-1].id,
+"global.output_norm",
+"STAGE_ORDER_CANDIDATE",
+"INFERRED",
+"Up 到输出 Norm 候选连接"
+);
+}
+
+edge(
+"global.output_norm",
+"global.conv_out",
+"DATA_FLOW_CANDIDATE",
+"STRUCTURAL",
+"输出 Norm 后接输出卷积"
+);
+
+edge(
+"global.conv_out",
+"output.noise_prediction",
+"DATA_FLOW_CANDIDATE",
+"STRUCTURAL",
+"输出噪声预测"
+);
+
+return edges;
+}
+
+/* ==========================================
+   CHANNEL AUDIT
+========================================== */
+
+function channelAudit(config,modules){
+
+const results=[];
+
+function check(name,condition,detail){
+
+results.push({
+name,
+valid:!!condition,
+detail
+});
+}
+
+const input=modules.find(m=>m.id==="conv_in");
+
+const output=modules.find(m=>m.id==="conv_out");
+
+const inputW=input?.tensors.find(
+t=>t.name==="conv_in.weight"
+);
+
+const outputW=output?.tensors.find(
+t=>t.name==="conv_out.weight"
+);
+
+if(inputW){
+
+check(
+"Input Conv Channels",
+inputW.shape[1]===config.in_channels,
+"权重输入="+inputW.shape[1]+
+" 配置输入="+config.in_channels
+);
+}else{
+check("Input Conv Channels",false,"找不到 conv_in 权重");
+}
+
+if(outputW){
+
+check(
+"Output Conv Channels",
+outputW.shape[0]===config.out_channels,
+"权重输出="+outputW.shape[0]+
+" 配置输出="+config.out_channels
+);
+}else{
+check("Output Conv Channels",false,"找不到 conv_out 权重");
+}
+
+for(const m of modules){
+
+if(m.type==="RESNET"){
+
+check(
+"ResNet "+m.id,
+m.valid,
+m.valid?"权重形状关系通过":m.issues.join("; ")
+);
+}
+
+if(m.type==="ATTENTION"){
+
+check(
+"Attention "+m.id,
+m.valid,
+m.valid?"Q/K/V 基本形状检查通过":m.issues.join("; ")
+);
+}
+}
+
+return results;
+}
+
+/* ==========================================
+   GRAPH SUMMARY
+========================================== */
+
+function summarize(nodes,edges,modules,tensors){
+
+const types={};
+
+for(const n of nodes){
+types[n.type]=(types[n.type]||0)+1;
+}
+
+const moduleTypes={};
+
+for(const m of modules){
+moduleTypes[m.type]=(moduleTypes[m.type]||0)+1;
+}
+
+const params=tensors.reduce(
+(a,t)=>a+BigInt(t.elements),0n
+);
+
+return{
+nodeCount:nodes.length,
+edgeCandidateCount:edges.length,
+tensorCount:tensors.length,
+parameterCount:params.toString(),
+moduleCount:modules.length,
+nodeTypes:types,
+moduleTypes
+};
+}
+
+/* ==========================================
+   MAIN
+========================================== */
+
+async function execute(){
+
+$("log").textContent="";
+passed=0;
+failed=0;
+graph=null;
+graphText="";
+
+try{
+
+log("========== DREAMLITE V16.4 ==========");
+log("REAL UNET COMPUTE GRAPH BUILD");
+log("Existing model database will be reused");
+
+setStatus("连接现有模型数据库");
+
+db=await openDB();
+
+const files=(await getAll("files"))
+.filter(f=>f.jobId===JOB);
+
+const chunks=await getAll("chunks");
+
+assert(files.length>0,"没有找到模型文件");
+
+pass("IndexedDB","连接成功");
+pass("模型文件清单",files.length+" 个");
+
+$("db").textContent="已连接";
+
+progress(10,"数据库连接完成");
+
+/* CONFIG */
+
+const configFile=files.find(
+f=>pathOf(f)==="unet/config.json"
+);
+
+assert(configFile,"找不到 unet/config.json");
+
+const config=await readJSON(
+makeReader(configFile,chunks)
+);
+
+pass("UNet Configuration","读取成功");
+
+/* WEIGHTS */
+
+const weightFiles=files.filter(f=>
+pathOf(f).startsWith("unet/")&&
+pathOf(f).endsWith(".safetensors")
+);
+
+assert(weightFiles.length>0,"没有 UNet 权重文件");
+
+let tensors=[];
+let invalid=0;
+
+for(let i=0;i<weightFiles.length;i++){
+
+setStatus(
+"读取 Safetensors Header "+
+(i+1)+"/"+weightFiles.length
+);
+
+const reader=makeReader(weightFiles[i],chunks);
+
+const header=await readHeader(reader);
+
+const parsed=parseHeader(header);
+
+tensors.push(...parsed.tensors);
+invalid+=parsed.invalid;
+
+progress(
+15+(i+1)/weightFiles.length*25,
+"读取 Tensor 映射"
+);
+}
+
+assert(tensors.length>0,"没有找到 Tensor");
+
+pass("Tensor 映射",tensors.length+" 个");
+
+if(invalid===0){
+pass("Tensor Header","全部有效");
+}else{
+fail("Tensor Header",invalid+" 个异常");
+}
+
+/* MODULES */
+
+setStatus("构建真实模块");
+
+const modules=buildModules(tensors);
+
+const moduleCount={
+RESNET:modules.filter(m=>m.type==="RESNET").length,
+ATTENTION:modules.filter(m=>m.type==="ATTENTION").length,
+DOWNSAMPLE:modules.filter(m=>m.type==="DOWNSAMPLE").length,
+UPSAMPLE:modules.filter(m=>m.type==="UPSAMPLE").length
+};
+
+log("========== REAL MODULE MAP ==========");
+
+for(const [k,v] of Object.entries(moduleCount)){
+log(k+" = "+v);
+}
+
+$("resnet").textContent=moduleCount.RESNET;
+$("attention").textContent=moduleCount.ATTENTION;
+
+pass("模块映射",modules.length+" 个模块");
+
+progress(50,"模块映射完成");
+
+/* NODES */
+
+setStatus("构建计算图节点");
+
+const built=buildNodes(modules,config);
+
+const nodes=built.nodes;
+
+$("nodes").textContent=nodes.length;
+
+pass("计算图节点",nodes.length+" 个");
+
+/* EDGES */
+
+setStatus("构建阶段连接候选");
+
+const edges=buildEdges(nodes);
+
+$("edges").textContent=edges.length;
+
+pass("连接候选",edges.length+" 条");
+
+/* CHANNEL AUDIT */
+
+setStatus("执行通道和模块形状检查");
+
+const checks=channelAudit(config,modules);
+
+let checkPass=0;
+let checkFail=0;
+
+log("========== MODULE VALIDATION ==========");
+
+for(const c of checks){
+
+if(c.valid){
+checkPass++;
+pass(c.name,c.detail);
+}else{
+checkFail++;
+fail(c.name,c.detail);
+}
+}
+
+$("channels").textContent=
+checkFail===0?"通过":checkFail+" 项差异";
+
+/* BUILD FINAL GRAPH */
+
+const summary=summarize(
+nodes,
+edges,
+modules,
+tensors
+);
+
+graph={
+format:"DreamLiteComputeGraph",
+version:"16.4",
+createdAt:new Date().toISOString(),
+
+model:{
+className:config._class_name,
+diffusersVersion:config._diffusers_version,
+sampleSize:config.sample_size,
+inChannels:config.in_channels,
+outChannels:config.out_channels,
+blockOutChannels:config.block_out_channels,
+downBlockTypes:config.down_block_types,
+upBlockTypes:config.up_block_types,
+layersPerBlock:config.layers_per_block,
+transformerLayersPerBlock:config.transformer_layers_per_block,
+attentionHeadDim:config.attention_head_dim,
+crossAttentionDim:config.cross_attention_dim,
+normNumGroups:config.norm_num_groups,
+normEps:config.norm_eps,
+activation:config.act_fn,
+timeEmbeddingType:config.time_embedding_type,
+additionEmbeddingType:config.addition_embed_type
+},
+
+summary,
+
+nodes,
+
+edges,
+
+modules,
+
+checks,
+
+execution:{
+ready:false,
+reason:[
+"模块权重已映射，但尚未完成全部 GPU Kernel",
+"模块内部执行顺序仍需与真实 forward 实现核对",
+"Skip Connection 的真实张量来源与顺序尚未验证",
+"尚未接入真实 UNet 激活张量",
+"尚未完成完整 UNet GPU 推理"
+]
+}
+};
+
+graphText=JSON.stringify(graph,null,2);
+
+try{
+
+localStorage.setItem(
+"dreamlite-v16-4-compute-graph",
+graphText
+);
+
+pass("本地计算图","保存成功");
+
+}catch(e){
+
+warn("本地计算图","localStorage 空间不足，可使用导出按钮");
+}
+
+/* REPORT */
+
+log("========== GRAPH SUMMARY ==========");
+
+log("Nodes: "+summary.nodeCount);
+log("Edge Candidates: "+summary.edgeCandidateCount);
+log("Modules: "+summary.moduleCount);
+log("Tensors: "+summary.tensorCount);
+log("Parameters: "+summary.parameterCount);
+
+log("========== GRAPH NODE LIST ==========");
+
+for(const n of nodes){
+
+log(
+n.id+
+" | "+n.type+
+" | "+n.stage+
+" | "+n.weightStatus
+);
+}
+
+log("========== GRAPH EDGE CANDIDATES ==========");
+
+for(const e of edges){
+
+log(
+e.from+" -> "+e.to+
+" | "+e.type+
+" | "+e.confidence+
+" | verified="+e.verified
+);
+}
+
+/* FINAL */
+
+log("========== V16.4 FINAL REPORT ==========");
+
+log("PASS: "+passed);
+log("FAIL: "+failed);
+
+log("Graph JSON Bytes: "+
+new TextEncoder().encode(graphText).length);
+
+log("Tensor Mapping: COMPLETE");
+log("Module Mapping: COMPLETE");
+log("Graph Blueprint: BUILT");
+log("GPU Execution: NOT YET ENABLED");
+log("Real Forward Graph: REQUIRES VALIDATION");
+
+$("result").textContent=
+failed===0?"构建成功":"存在差异";
+
+$("copy").disabled=false;
+$("download").disabled=false;
+
+setStatus("V16.4 计算图构建完成");
+
+progress(100,"计算图构建完成");
+
+log("RESULT: COMPUTE GRAPH BLUEPRINT BUILT","green");
+
+}catch(e){
+
+failed++;
+
+log("FATAL | "+(e.stack||e.message),"red");
+
+$("result").textContent="失败";
+setStatus("构建失败："+e.message);
+
+log("PASS: "+passed);
+log("FAIL: "+failed);
+}
+}
+
+/* ==========================================
+   EXPORT
+========================================== */
+
+async function copyGraph(){
+
+if(!graphText)return;
+
+try{
+
+await navigator.clipboard.writeText(graphText);
+
+log("PASS | JSON | 已复制到剪贴板","green");
+
+}catch(e){
+
+const area=document.createElement("textarea");
+
+area.value=graphText;
+area.style.position="fixed";
+area.style.opacity="0";
+
+document.body.appendChild(area);
+area.select();
+
+const ok=document.execCommand("copy");
+
+area.remove();
+
+if(ok){
+log("PASS | JSON | 复制成功","green");
+}else{
+log("FAIL | JSON | 复制失败，请使用导出按钮","red");
+}
+}
+}
+
+function downloadGraph(){
+
+if(!graphText)return;
+
+const blob=new Blob(
+[graphText],
+{type:"application/json"}
+);
+
+const url=URL.createObjectURL(blob);
+
+const a=document.createElement("a");
+
+a.href=url;
+a.download="dreamlite-v16-4-compute-graph.json";
+
+document.body.appendChild(a);
+a.click();
+a.remove();
+
+setTimeout(()=>URL.revokeObjectURL(url),3000);
+
+log("PASS | JSON | 导出完成","green");
+}
+
+/* ==========================================
+   START
+========================================== */
+
+$("start").addEventListener("click",async()=>{
+
+if(running)return;
+
+running=true;
+$("start").disabled=true;
+
+try{
+await execute();
+}finally{
+running=false;
+$("start").disabled=false;
+$("start").textContent="重新构建计算图";
+}
+
+});
+
+$("copy").addEventListener("click",copyGraph);
+$("download").addEventListener("click",downloadGraph);
+
+log("DreamLite V16.4 initialized","green");
+log("No model re-import required","green");
+
+</script>
+</body>
+</html>
