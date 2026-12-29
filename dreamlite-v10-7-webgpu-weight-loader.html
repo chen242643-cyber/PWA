@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.7 WebGPU Loader</title>
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;padding:18px;
+  background:#100f18;color:#eee;
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#ff83bd}
+.card{
+  background:#211d2c;
+  border:1px solid #484052;
+  border-radius:14px;
+  padding:15px;margin:12px 0
+}
+button{
+  width:100%;padding:15px;
+  border:0;border-radius:10px;
+  background:#ff83bd;color:#21101d;
+  font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.5}
+#log{
+  white-space:pre-wrap;
+  word-break:break-word;
+  font-family:monospace;
+  font-size:12px;line-height:1.65
+}
+.progress{
+  height:9px;background:#393345;
+  border-radius:9px;overflow:hidden
+}
+#bar{
+  width:0;height:100%;
+  background:#ff83bd
+}
+.pass{color:#7deda9}
+.fail{color:#ff7373}
+.warn{color:#ffd479}
+.small{font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V10.7</h2>
+
+<div class="card">
+<b>REAL WEBGPU WEIGHT LOADER</b>
+<p class="small">
+UNet + VAE 完整权重分段上传。
+保留 GPU Buffer，不重新导入模型。
+</p>
+<button id="start">开始真实 GPU 权重加载</button>
+<br><br>
+<div class="progress"><div id="bar"></div></div>
+<p id="status" class="small">等待开始</p>
+</div>
+
+<div class="card">
+<div id="log">DREAMLITE V10.7 READY</div>
+</div>
+
+<script>
+"use strict";
+
+const DB_NAME="dreamlite-chunk-store-v1";
+
+const JOB=
+"b534cec0e6ffe71d2f9787175293a12a4757318a0eb96acd2bfcc2aceb3f9236";
+
+const CHUNK_SIZE=8388608;
+const SEGMENT_SIZE=64*1024*1024;
+
+const MODELS=[
+{
+ name:"UNet",
+ path:"unet/diffusion_pytorch_model.safetensors",
+ size:780074688,
+ chunks:93,
+ crc:"4ee14501"
+},
+{
+ name:"VAE",
+ path:"vae/diffusion_pytorch_model.safetensors",
+ size:4903270,
+ chunks:1,
+ crc:"5f741784"
+}
+];
+
+const gpuBuffers=[];
+let device=null;
+let adapter=null;
+
+const $=id=>document.getElementById(id);
+
+function log(s,cls=""){
+ const el=document.createElement("div");
+ el.textContent=s;
+ if(cls)el.className=cls;
+ $("log").appendChild(el);
+ el.scrollIntoView({block:"end"});
+}
+
+function progress(v,msg){
+ $("bar").style.width=Math.min(100,v)+"%";
+ $("status").textContent=msg;
+}
+
+function req(req){
+ return new Promise((resolve,reject)=>{
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const r=indexedDB.open(DB_NAME);
+
+  r.onupgradeneeded=()=>{
+   try{r.transaction.abort()}catch(e){}
+   reject(new Error("数据库不存在，已阻止创建"));
+  };
+
+  r.onsuccess=()=>resolve(r.result);
+  r.onerror=()=>reject(r.error);
+ });
+}
+
+async function readDB(){
+ const db=await openDB();
+
+ try{
+  const tx=db.transaction(
+   ["files","chunks"],"readonly"
+  );
+
+  const [files,chunks]=await Promise.all([
+   req(tx.objectStore("files").getAll()),
+   req(tx.objectStore("chunks").getAll())
+  ]);
+
+  return {files,chunks};
+ }finally{
+  db.close();
+ }
+}
+
+function locate(meta,chunks){
+ return chunks.filter(c=>c.fileId===meta.id);
+}
+
+function validate(meta,model,records){
+ const map=new Map();
+
+ for(const c of records){
+  const i=Number(c.index);
+
+  if(!Number.isInteger(i) ||
+     i<0 || i>=model.chunks){
+   throw new Error("无效分块索引："+c.id);
+  }
+
+  if(map.has(i)){
+   throw new Error("重复分块索引："+i);
+  }
+
+  map.set(i,c);
+ }
+
+ for(let i=0;i<model.chunks;i++){
+  if(!map.has(i)){
+   throw new Error("缺失分块："+i);
+  }
+ }
+
+ return map;
+}
+
+async function initGPU(){
+ if(!navigator.gpu){
+  throw new Error("navigator.gpu 不可用");
+ }
+
+ adapter=await navigator.gpu.requestAdapter({
+  powerPreference:"high-performance"
+ });
+
+ if(!adapter){
+  throw new Error("无法获取 WebGPU Adapter");
+ }
+
+ const limits=adapter.limits;
+
+ log("========== GPU DEVICE ==========");
+ log("maxBufferSize："+limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+
+     limits.maxStorageBufferBindingSize);
+ log("maxStorageBuffersPerShaderStage："+
+     limits.maxStorageBuffersPerShaderStage);
+
+ if(limits.maxStorageBufferBindingSize<SEGMENT_SIZE){
+  throw new Error(
+   "GPU Storage Buffer 上限不足 64 MiB"
+  );
+ }
+
+ if(limits.maxBufferSize<SEGMENT_SIZE){
+  throw new Error(
+   "GPU maxBufferSize 不足 64 MiB"
+  );
+ }
+
+ device=await adapter.requestDevice({
+  requiredLimits:{
+   maxBufferSize:limits.maxBufferSize,
+   maxStorageBufferBindingSize:
+    limits.maxStorageBufferBindingSize
+  }
+ });
+
+ device.lost.then(info=>{
+  log("GPU DEVICE LOST："+info.reason,"fail");
+  log(info.message||"");
+ });
+
+ log("GPU Adapter：PASS","pass");
+ log("GPU Device：PASS","pass");
+}
+
+async function uploadModel(model,meta,allChunks,index){
+ log("");
+ log("==================================");
+ log("GPU LOAD："+model.name);
+ log("==================================");
+
+ const records=locate(meta,allChunks);
+
+ log("IndexedDB 分块："+records.length);
+
+ const map=validate(meta,model,records);
+
+ const segmentCount=Math.ceil(
+  model.size/SEGMENT_SIZE
+ );
+
+ log("目标权重："+model.size+" bytes");
+ log("GPU Segment："+SEGMENT_SIZE+" bytes");
+ log("GPU Buffer 数量："+segmentCount);
+
+ let uploaded=0;
+
+ for(let s=0;s<segmentCount;s++){
+
+  const start=s*SEGMENT_SIZE;
+  const end=Math.min(
+   start+SEGMENT_SIZE,
+   model.size
+  );
+
+  const segmentLength=end-start;
+
+  const staging=new Uint8Array(segmentLength);
+
+  const firstIndex=Math.floor(start/CHUNK_SIZE);
+  const lastIndex=Math.floor(
+   (end-1)/CHUNK_SIZE
+  );
+
+  for(let i=firstIndex;i<=lastIndex;i++){
+
+   const record=map.get(i);
+
+   if(!record ||
+      !(record.blob instanceof Blob)){
+    throw new Error("GPU 上传前分块异常："+i);
+   }
+
+   const chunkStart=i*CHUNK_SIZE;
+
+   const copyStart=Math.max(start,chunkStart);
+   const copyEnd=Math.min(
+    end,
+    chunkStart+record.blob.size
+   );
+
+   const sourceStart=copyStart-chunkStart;
+   const targetStart=copyStart-start;
+   const copyLength=copyEnd-copyStart;
+
+   const buffer=await record.blob.slice(
+    sourceStart,
+    sourceStart+copyLength
+   ).arrayBuffer();
+
+   staging.set(
+    new Uint8Array(buffer),
+    targetStart
+   );
+  }
+
+  const gpuBuffer=device.createBuffer({
+   label:model.name+" segment "+s,
+   size:Math.ceil(segmentLength/4)*4,
+   usage:
+    GPUBufferUsage.STORAGE|
+    GPUBufferUsage.COPY_DST|
+    GPUBufferUsage.COPY_SRC
+  });
+
+  try{
+   device.queue.writeBuffer(
+    gpuBuffer,
+    0,
+    staging.buffer,
+    staging.byteOffset,
+    staging.byteLength
+   );
+
+   gpuBuffers.push({
+    model:model.name,
+    index:s,
+    start,
+    size:segmentLength,
+    buffer:gpuBuffer
+   });
+
+  }catch(e){
+   gpuBuffer.destroy();
+   throw e;
+  }
+
+  uploaded+=segmentLength;
+
+  const pct=(
+   index+
+   uploaded/model.size
+  )/MODELS.length*100;
+
+  progress(
+   pct,
+   model.name+
+   " GPU 上传："+(uploaded/1024/1024).toFixed(1)+
+   " / "+(model.size/1024/1024).toFixed(1)+" MiB"
+  );
+
+  log(
+   "PASS | Segment "+(s+1)+"/"+segmentCount+
+   " | "+segmentLength+" bytes",
+   "pass"
+  );
+
+  await new Promise(resolve=>setTimeout(resolve,0));
+ }
+
+ await device.queue.onSubmittedWorkDone();
+
+ log("GPU Queue：完成","pass");
+ log("上传总字节："+uploaded,"pass");
+
+ return {
+  name:model.name,
+  bytes:uploaded,
+  segments:segmentCount,
+  pass:true
+ };
+}
+
+/*
+  抽查 GPU Buffer 数据：
+  将首段前 256 字节复制回 CPU，
+  与 IndexedDB 原始数据比较。
+*/
+async function verifyGPU(model,meta,allChunks){
+ log("");
+ log("GPU READBACK CHECK："+model.name);
+
+ const first=allChunks.find(
+  c=>c.fileId===meta.id &&
+     Number(c.index)===0
+ );
+
+ if(!first){
+  throw new Error("找不到原始第一分块");
+ }
+
+ const source=new Uint8Array(
+  await first.blob.slice(0,256).arrayBuffer()
+ );
+
+ const target=gpuBuffers.find(
+  b=>b.model===model.name &&
+     b.index===0
+ );
+
+ if(!target){
+  throw new Error("GPU Buffer 不存在");
+ }
+
+ const readback=device.createBuffer({
+  size:256,
+  usage:
+   GPUBufferUsage.COPY_DST|
+   GPUBufferUsage.MAP_READ
+ });
+
+ const encoder=device.createCommandEncoder();
+
+ encoder.copyBufferToBuffer(
+  target.buffer,0,
+  readback,0,
+  256
+ );
+
+ device.queue.submit([encoder.finish()]);
+
+ await readback.mapAsync(GPUMapMode.READ);
+
+ const actual=new Uint8Array(
+  readback.getMappedRange()
+ );
+
+ for(let i=0;i<256;i++){
+  if(actual[i]!==source[i]){
+   readback.unmap();
+   readback.destroy();
+   throw new Error(
+    "GPU 数据不一致，字节位置："+i
+   );
+  }
+ }
+
+ readback.unmap();
+ readback.destroy();
+
+ log("GPU READBACK 256 bytes：PASS","pass");
+}
+
+async function run(){
+ $("start").disabled=true;
+ $("log").textContent="";
+
+ try{
+  log("========== DREAMLITE V10.7 ==========");
+  log("REAL GPU WEIGHT TRANSFER");
+  log("数据库只读，不修改模型");
+  log("目标：UNet + VAE");
+
+  progress(0,"读取本地模型数据库...");
+
+  const data=await readDB();
+
+  log("文件记录："+data.files.length);
+  log("分块记录："+data.chunks.length);
+
+  await initGPU();
+
+  const results=[];
+
+  for(let i=0;i<MODELS.length;i++){
+   const model=MODELS[i];
+   const id=JOB+"::"+model.path;
+
+   const meta=data.files.find(f=>f.id===id);
+
+   if(!meta){
+    throw new Error("找不到模型元数据："+model.name);
+   }
+
+   if(meta.status!=="complete"){
+    throw new Error(model.name+" 状态不是 complete");
+   }
+
+   const result=await uploadModel(
+    model,meta,data.chunks,i
+   );
+
+   results.push(result);
+
+   await verifyGPU(
+    model,meta,data.chunks
+   );
+  }
+
+  await device.queue.onSubmittedWorkDone();
+
+  log("");
+  log("========== GPU SUMMARY ==========");
+
+  for(const r of results){
+   log(
+    r.name+
+    " | GPU UPLOAD PASS"+
+    " | "+r.segments+" buffers"+
+    " | "+r.bytes+" bytes",
+    "pass"
+   );
+  }
+
+  const total=results.reduce(
+   (n,r)=>n+r.bytes,0
+  );
+
+  log("GPU 总上传："+total+" bytes","pass");
+  log("GPU Buffer 保留数量："+gpuBuffers.length,"pass");
+  log("UNet + VAE GPU LOAD：ALL PASS","pass");
+
+  log("");
+  log("注意：Text Encoder 尚未上传");
+  log("当前结果不代表已经完成模型推理");
+
+  progress(100,"UNet + VAE GPU 加载完成");
+
+ }catch(e){
+  log("");
+  log("========== GPU LOAD FAILURE ==========");
+  log(e.stack||e.message||String(e),"fail");
+
+  log("已成功创建 GPU Buffer："+gpuBuffers.length,"warn");
+
+  log("失败时保留已创建 Buffer，供诊断。","warn");
+
+  progress(
+   parseFloat($("bar").style.width)||0,
+   "GPU 加载失败，请复制完整报告"
+  );
+
+ }finally{
+  $("start").disabled=false;
+ }
+}
+
+$("start").addEventListener("click",run);
+
+</script>
+</body>
+</html>
