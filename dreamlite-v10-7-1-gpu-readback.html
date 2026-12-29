@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.7.1</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#ff83bd}
+.card{
+ background:#211d2c;
+ border:1px solid #484052;
+ border-radius:14px;
+ padding:15px;margin:12px 0
+}
+button{
+ width:100%;padding:15px;
+ border:0;border-radius:10px;
+ background:#ff83bd;color:#21101d;
+ font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.5}
+#log{
+ white-space:pre-wrap;
+ word-break:break-word;
+ font-family:monospace;
+ font-size:12px;line-height:1.65
+}
+.progress{
+ height:9px;background:#393345;
+ border-radius:9px;overflow:hidden
+}
+#bar{
+ width:0;height:100%;
+ background:#ff83bd
+}
+.pass{color:#7deda9}
+.fail{color:#ff7373}
+.warn{color:#ffd479}
+.small{font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V10.7.1</h2>
+
+<div class="card">
+ <b>LOW MEMORY GPU READBACK TEST</b>
+ <p class="small">
+ 每次最多测试16 MiB。
+ 上传 → GPU复制 → 回读 → 逐字节比较 → 释放。
+ </p>
+ <button id="start">开始 GPU 低内存测试</button>
+ <br><br>
+ <div class="progress"><div id="bar"></div></div>
+ <p id="status" class="small">等待开始</p>
+</div>
+
+<div class="card">
+ <div id="log">DREAMLITE V10.7.1 READY</div>
+</div>
+
+<script>
+"use strict";
+
+const DB_NAME="dreamlite-chunk-store-v1";
+
+const JOB=
+"b534cec0e6ffe71d2f9787175293a12a4757318a0eb96acd2bfcc2aceb3f9236";
+
+const CHUNK_SIZE=8388608;
+const TEST_SIZE=16*1024*1024;
+
+const MODELS=[
+ {
+  name:"UNet",
+  path:"unet/diffusion_pytorch_model.safetensors",
+  size:780074688,
+  chunks:93
+ },
+ {
+  name:"VAE",
+  path:"vae/diffusion_pytorch_model.safetensors",
+  size:4903270,
+  chunks:1
+ }
+];
+
+let device=null;
+let adapter=null;
+let deviceLost=false;
+let lostInfo=null;
+
+const $=id=>document.getElementById(id);
+
+function log(s,cls=""){
+ const el=document.createElement("div");
+ el.textContent=s;
+ if(cls)el.className=cls;
+ $("log").appendChild(el);
+ el.scrollIntoView({block:"end"});
+}
+
+function setProgress(v,msg){
+ $("bar").style.width=Math.min(100,v)+"%";
+ $("status").textContent=msg;
+}
+
+function requestResult(r){
+ return new Promise((resolve,reject)=>{
+  r.onsuccess=()=>resolve(r.result);
+  r.onerror=()=>reject(r.error);
+ });
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const r=indexedDB.open(DB_NAME);
+
+  r.onupgradeneeded=()=>{
+   try{r.transaction.abort()}catch(e){}
+   reject(new Error("数据库不存在，已阻止创建"));
+  };
+
+  r.onsuccess=()=>resolve(r.result);
+  r.onerror=()=>reject(r.error);
+ });
+}
+
+async function readDB(){
+ const db=await openDB();
+
+ try{
+  const tx=db.transaction(
+   ["files","chunks"],"readonly"
+  );
+
+  const [files,chunks]=await Promise.all([
+   requestResult(tx.objectStore("files").getAll()),
+   requestResult(tx.objectStore("chunks").getAll())
+  ]);
+
+  return {files,chunks};
+ }finally{
+  db.close();
+ }
+}
+
+function getChunkMap(meta,model,chunks){
+ const records=chunks.filter(
+  c=>c.fileId===meta.id
+ );
+
+ const map=new Map();
+
+ for(const c of records){
+  const i=Number(c.index);
+
+  if(!Number.isInteger(i) ||
+     i<0 || i>=model.chunks){
+   throw new Error("发现无效分块索引："+i);
+  }
+
+  if(map.has(i)){
+   throw new Error("发现重复分块："+i);
+  }
+
+  map.set(i,c);
+ }
+
+ if(map.size!==model.chunks){
+  throw new Error(
+   "分块数量不匹配："+map.size+
+   "/"+model.chunks
+  );
+ }
+
+ for(let i=0;i<model.chunks;i++){
+  if(!map.has(i)){
+   throw new Error("缺失分块："+i);
+  }
+ }
+
+ return map;
+}
+
+async function initGPU(){
+ if(!navigator.gpu){
+  throw new Error("当前 Safari 不支持 WebGPU");
+ }
+
+ adapter=await navigator.gpu.requestAdapter({
+  powerPreference:"high-performance"
+ });
+
+ if(!adapter){
+  throw new Error("无法获取 GPU Adapter");
+ }
+
+ const limits=adapter.limits;
+
+ log("========== GPU DEVICE ==========");
+ log("maxBufferSize："+limits.maxBufferSize);
+ log("maxStorageBufferBindingSize："+
+     limits.maxStorageBufferBindingSize);
+
+ device=await adapter.requestDevice();
+
+ deviceLost=false;
+ lostInfo=null;
+
+ device.lost.then(info=>{
+  deviceLost=true;
+  lostInfo=info;
+
+  log(
+   "GPU DEVICE LOST："+info.reason+
+   (info.message?" | "+info.message:""),
+   "fail"
+  );
+ });
+
+ log("GPU Adapter：PASS","pass");
+ log("GPU Device：PASS","pass");
+}
+
+function checkDevice(){
+ if(deviceLost){
+  throw new Error(
+   "GPU Device 已丢失："+(lostInfo?.reason||"unknown")
+  );
+ }
+}
+
+/*
+  按模型文件的逻辑偏移读取任意范围。
+  兼容普通数字 ID 和 8 位补零 ID，
+  实际定位依据是 fileId + index。
+*/
+async function readModelRange(
+ map,start,length,model
+){
+ const output=new Uint8Array(length);
+
+ const end=start+length;
+
+ const firstIndex=Math.floor(start/CHUNK_SIZE);
+ const lastIndex=Math.floor((end-1)/CHUNK_SIZE);
+
+ for(let i=firstIndex;i<=lastIndex;i++){
+  const record=map.get(i);
+
+  if(!record || !(record.blob instanceof Blob)){
+   throw new Error("分块 Blob 不存在："+i);
+  }
+
+  const chunkStart=i*CHUNK_SIZE;
+
+  const copyStart=Math.max(start,chunkStart);
+  const copyEnd=Math.min(
+   end,
+   chunkStart+record.blob.size
+  );
+
+  const sourceStart=copyStart-chunkStart;
+  const targetStart=copyStart-start;
+  const count=copyEnd-copyStart;
+
+  const buffer=await record.blob.slice(
+   sourceStart,
+   sourceStart+count
+  ).arrayBuffer();
+
+  output.set(
+   new Uint8Array(buffer),
+   targetStart
+  );
+ }
+
+ return output;
+}
+
+/*
+  WebGPU Buffer 的复制尺寸要求4字节对齐。
+  对不足4字节的末尾补零，
+  但实际比较时只比较原始文件字节。
+*/
+function align4(n){
+ return Math.ceil(n/4)*4;
+}
+
+async function testOneRange(
+ model,map,start,length,label
+){
+ checkDevice();
+
+ log("");
+ log("---------- "+label+" ----------");
+ log("文件偏移："+start);
+ log("实际数据长度："+length);
+
+ const source=await readModelRange(
+  map,start,length,model
+ );
+
+ checkDevice();
+
+ const aligned=align4(length);
+
+ const staging=new Uint8Array(aligned);
+ staging.set(source);
+
+ let gpuBuffer=null;
+ let readBuffer=null;
+
+ try{
+  gpuBuffer=device.createBuffer({
+   label:model.name+" upload test",
+   size:aligned,
+   usage:
+    GPUBufferUsage.COPY_DST|
+    GPUBufferUsage.COPY_SRC|
+    GPUBufferUsage.STORAGE
+  });
+
+  readBuffer=device.createBuffer({
+   label:model.name+" readback test",
+   size:aligned,
+   usage:
+    GPUBufferUsage.COPY_DST|
+    GPUBufferUsage.MAP_READ
+  });
+
+  checkDevice();
+
+  device.queue.writeBuffer(
+   gpuBuffer,
+   0,
+   staging.buffer,
+   staging.byteOffset,
+   aligned
+  );
+
+  log("GPU WRITE BUFFER：PASS","pass");
+
+  const encoder=device.createCommandEncoder();
+
+  encoder.copyBufferToBuffer(
+   gpuBuffer,
+   0,
+   readBuffer,
+   0,
+   aligned
+  );
+
+  device.queue.submit([
+   encoder.finish()
+  ]);
+
+  await device.queue.onSubmittedWorkDone();
+
+  checkDevice();
+
+  log("GPU COPY COMMAND：PASS","pass");
+  log("GPU QUEUE：PASS","pass");
+
+  await readBuffer.mapAsync(
+   GPUMapMode.READ,
+   0,
+   aligned
+  );
+
+  checkDevice();
+
+  const gpuData=new Uint8Array(
+   readBuffer.getMappedRange(0,aligned)
+  );
+
+  let mismatch=-1;
+
+  for(let i=0;i<length;i++){
+   if(gpuData[i]!==source[i]){
+    mismatch=i;
+    break;
+   }
+  }
+
+  const actualLength=length;
+
+  if(mismatch>=0){
+   throw new Error(
+    "GPU 数据不一致，偏移位置："+mismatch+
+    "，CPU="+source[mismatch]+
+    "，GPU="+gpuData[mismatch]
+   );
+  }
+
+  log("GPU READBACK：PASS","pass");
+  log("逐字节比较："+actualLength+" bytes","pass");
+  log("DATA MATCH：100%","pass");
+
+  readBuffer.unmap();
+
+  return {
+   model:model.name,
+   label,
+   start,
+   length,
+   pass:true
+  };
+
+ }finally{
+  /*
+    每个测试完成后立即释放两个 Buffer。
+    不累计保留大块 GPU 内存。
+  */
+  try{
+   if(readBuffer){
+    try{readBuffer.unmap()}catch(e){}
+    readBuffer.destroy();
+   }
+  }catch(e){}
+
+  try{
+   if(gpuBuffer)gpuBuffer.destroy();
+  }catch(e){}
+
+  log("TEST BUFFER RELEASED");
+ }
+}
+
+async function testModel(model,meta,map){
+ log("");
+ log("==================================");
+ log("MODEL："+model.name);
+ log("==================================");
+
+ const ranges=[];
+
+ if(model.name==="UNet"){
+  const len=TEST_SIZE;
+
+  ranges.push({
+   start:0,
+   length:len,
+   label:"开头 16 MiB"
+  });
+
+  ranges.push({
+   start:Math.floor((model.size-len)/2),
+   length:len,
+   label:"中间 16 MiB"
+  });
+
+  ranges.push({
+   start:model.size-len,
+   length:len,
+   label:"结尾 16 MiB"
+  });
+
+ }else{
+  ranges.push({
+   start:0,
+   length:model.size,
+   label:"VAE 全文件"
+  });
+ }
+
+ const results=[];
+
+ for(let i=0;i<ranges.length;i++){
+  checkDevice();
+
+  const r=ranges[i];
+
+  const result=await testOneRange(
+   model,
+   map,
+   r.start,
+   r.length,
+   r.label
+  );
+
+  results.push(result);
+
+  setProgress(
+   (results.length/ranges.length)*100,
+   model.name+" 测试 "+
+   results.length+"/"+ranges.length
+  );
+
+  await new Promise(resolve=>setTimeout(resolve,100));
+ }
+
+ if(!results.every(x=>x.pass)){
+  throw new Error(model.name+" GPU 测试失败");
+ }
+
+ log(model.name+" GPU READBACK：ALL PASS","pass");
+
+ return results;
+}
+
+async function run(){
+ $("start").disabled=true;
+ $("log").textContent="";
+
+ try{
+  log("========== DREAMLITE V10.7.1 ==========");
+  log("LOW MEMORY GPU READBACK");
+  log("单次最大测试：16 MiB");
+  log("逐字节校验并立即释放 Buffer");
+  log("IndexedDB：READ ONLY");
+  log("");
+
+  setProgress(0,"读取 IndexedDB...");
+
+  const data=await readDB();
+
+  log("文件记录："+data.files.length);
+  log("分块记录："+data.chunks.length);
+
+  await initGPU();
+
+  const allResults=[];
+
+  for(let i=0;i<MODELS.length;i++){
+   checkDevice();
+
+   const model=MODELS[i];
+   const id=JOB+"::"+model.path;
+
+   const meta=data.files.find(
+    f=>f.id===id
+   );
+
+   if(!meta){
+    throw new Error("找不到元数据："+model.name);
+   }
+
+   if(meta.status!=="complete"){
+    throw new Error(model.name+" 状态异常");
+   }
+
+   if(Number(meta.expectedSize)!==model.size){
+    throw new Error(model.name+" 文件大小不匹配");
+   }
+
+   const map=getChunkMap(
+    meta,
+    model,
+    data.chunks
+   );
+
+   log("");
+   log(model.name+" 分块完整："+map.size,"pass");
+
+   const results=await testModel(
+    model,
+    meta,
+    map
+   );
+
+   allResults.push(...results);
+  }
+
+  checkDevice();
+
+  log("");
+  log("========== FINAL SUMMARY ==========");
+
+  for(const r of allResults){
+   log(
+    r.model+
+    " | "+r.label+
+    " | "+r.length+" bytes"+
+    " | GPU READBACK PASS",
+    "pass"
+   );
+  }
+
+  log("");
+  log("UNet：开头 / 中间 / 结尾 全部通过","pass");
+  log("VAE：完整文件通过","pass");
+  log("GPU Buffer：已逐项释放","pass");
+  log("IndexedDB：没有修改","pass");
+  log("V10.7.1 FINAL：ALL PASS","pass");
+
+  setProgress(100,"GPU 低内存测试全部通过");
+
+ }catch(e){
+  log("");
+  log("========== TEST FAILURE ==========");
+  log(e.stack||e.message||String(e),"fail");
+
+  log("IndexedDB 原始模型未修改","warn");
+
+  if(deviceLost){
+   log("GPU Device 已丢失，停止后续测试","fail");
+  }
+
+  setProgress(
+   parseFloat($("bar").style.width)||0,
+   "测试未完成，请复制完整报告"
+  );
+
+ }finally{
+  $("start").disabled=false;
+ }
+}
+
+$("start").addEventListener("click",run);
+</script>
+
+</body>
+</html>
