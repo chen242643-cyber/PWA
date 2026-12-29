@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.6.2 Chunk Forensics</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#201d2c;padding:16px;border-radius:14px;margin:14px 0}
+button{display:block;width:100%;border:0;border-radius:10px;padding:14px;margin:8px 0;background:#a78bfa;color:#171321;font-weight:bold}
+pre{white-space:pre-wrap;word-break:break-word;background:#11101a;padding:13px;border-radius:9px;font-size:12px;line-height:1.6}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+progress{width:100%;height:18px}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V10.6.2</h2>
+<p class="small">IndexedDB 分块索引取证 · 只读检查 · 不修改模型数据</p>
+
+<div class="card">
+<h3>数据库状态</h3>
+<pre id="db">等待连接</pre>
+</div>
+
+<div class="card">
+<h3>取证进度</h3>
+<progress id="progress" value="0" max="100"></progress>
+<pre id="status">等待开始</pre>
+<button id="start">开始分块取证</button>
+</div>
+
+<div class="card">
+<h3>完整取证报告</h3>
+<pre id="report">等待检查</pre>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const DB_NAME="dreamlite-chunk-store-v1";
+const FILES="files";
+const CHUNKS="chunks";
+
+const TARGETS=[
+ "unet/diffusion_pytorch_model.safetensors",
+ "vae/diffusion_pytorch_model.safetensors",
+ "text_encoder/model.safetensors"
+];
+
+const $=id=>document.getElementById(id);
+let db=null;
+let lines=[];
+let busy=false;
+
+function out(s){
+ lines.push(String(s));
+ $("report").textContent=lines.join("\n");
+}
+
+function fmt(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(3)+" GiB";
+ if(n>=1024**2)return (n/1024**2).toFixed(2)+" MiB";
+ if(n>=1024)return (n/1024).toFixed(2)+" KiB";
+ return n+" bytes";
+}
+
+function request(req){
+ return new Promise((resolve,reject)=>{
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error||new Error("IndexedDB 请求失败"));
+ });
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(DB_NAME,1);
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+  req.onblocked=()=>reject(new Error("数据库被其他页面占用"));
+ });
+}
+
+async function readAll(storeName){
+ const tx=db.transaction(storeName,"readonly");
+ return await request(tx.objectStore(storeName).getAll());
+}
+
+function describeId(id){
+ if(typeof id!=="string")return String(id);
+
+ const pos=id.lastIndexOf("::");
+
+ if(pos<0)return id;
+
+ return "前缀："+id.slice(0,pos)+
+  "\n后缀："+id.slice(pos+2);
+}
+
+function idMatches(id,fileId){
+ return typeof id==="string"&&
+  id.startsWith(fileId+"::");
+}
+
+function inspectFile(meta,allChunks){
+ const fileId=meta.id;
+
+ const byFileId=allChunks.filter(x=>x.fileId===fileId);
+ const byPrefix=allChunks.filter(x=>idMatches(x.id,fileId));
+
+ const exactPadded=[];
+ const exactPlain=[];
+ const malformed=[];
+
+ for(const c of allChunks){
+  if(c.fileId!==fileId&&!idMatches(c.id,fileId))continue;
+
+  if(typeof c.id!=="string")continue;
+
+  const suffix=c.id.slice((fileId+"::").length);
+
+  if(/^\d{8}$/.test(suffix)){
+   exactPadded.push(c);
+  }else if(/^\d+$/.test(suffix)){
+   exactPlain.push(c);
+  }else{
+   malformed.push(c);
+  }
+ }
+
+ const unique=new Map();
+
+ for(const c of [...byFileId,...byPrefix]){
+  unique.set(c.id,c);
+ }
+
+ const records=[...unique.values()].sort((a,b)=>{
+  const ai=Number(String(a.id).slice((fileId+"::").length));
+  const bi=Number(String(b.id).slice((fileId+"::").length));
+  return ai-bi;
+ });
+
+ return {
+  fileId,
+  byFileId,
+  byPrefix,
+  exactPadded,
+  exactPlain,
+  malformed,
+  records
+ };
+}
+
+async function run(){
+ if(busy)return;
+ busy=true;
+ $("start").disabled=true;
+ lines=[];
+
+ try{
+  out("========== DREAMLITE V10.6.2 ==========");
+  out("只读数据库取证");
+  out("不会写入、删除或修改任何记录");
+  out("");
+
+  db=await openDB();
+
+  $("db").textContent=
+   "PASS | "+DB_NAME+
+   "\nVersion："+db.version+
+   "\nStores："+Array.from(db.objectStoreNames).join(", ");
+
+  const files=await readAll(FILES);
+  const chunks=await readAll(CHUNKS);
+
+  out("文件记录总数："+files.length);
+  out("分块记录总数："+chunks.length);
+  out("");
+
+  let done=0;
+
+  for(const path of TARGETS){
+   out("======================================");
+   out("文件："+path);
+   out("======================================");
+
+   const candidates=files.filter(x=>
+    x.relativePath===path
+   );
+
+   if(!candidates.length){
+    out("FAIL | 找不到文件元数据");
+    done++;
+    continue;
+   }
+
+   candidates.sort((a,b)=>
+    (b.updated||0)-(a.updated||0)
+   );
+
+   const meta=candidates[0];
+
+   out("元数据 ID："+meta.id);
+   out("文件状态："+meta.status);
+   out("文件大小："+fmt(meta.expectedSize));
+   out("记录分块数："+meta.chunkCount);
+   out("分块大小："+meta.chunkSize);
+
+   const found=inspectFile(meta,chunks);
+
+   out("");
+   out("---------- INDEX COUNTS ----------");
+   out("fileId 完全匹配："+found.byFileId.length);
+   out("ID 前缀匹配："+found.byPrefix.length);
+   out("8 位补零格式："+found.exactPadded.length);
+   out("普通数字格式："+found.exactPlain.length);
+   out("其他格式："+found.malformed.length);
+
+   out("");
+   out("---------- ACTUAL CHUNK IDS ----------");
+
+   if(found.records.length===0){
+    out("没有找到任何关联分块");
+   }else{
+    const first=found.records.slice(0,5);
+    const last=found.records.slice(-3);
+
+    out("前五条记录：");
+
+    for(const c of first){
+     out("ID："+c.id);
+     out("fileId："+c.fileId);
+     out("index："+c.index);
+     out("size："+c.size);
+     out("Blob size："+(c.blob?.size??"无"));
+     out("---");
+    }
+
+    out("最后三条记录：");
+
+    for(const c of last){
+     out("ID："+c.id);
+     out("fileId："+c.fileId);
+     out("index："+c.index);
+     out("size："+c.size);
+     out("Blob size："+(c.blob?.size??"无"));
+     out("---");
+    }
+   }
+
+   out("");
+   out("---------- INDEX VALIDATION ----------");
+
+   const indexMap=new Map();
+
+   for(const c of found.records){
+    if(Number.isInteger(c.index)){
+     if(!indexMap.has(c.index))indexMap.set(c.index,[]);
+     indexMap.get(c.index).push(c);
+    }
+   }
+
+   const expected=meta.chunkCount;
+   const missing=[];
+   const duplicates=[];
+   const invalid=[];
+
+   for(let i=0;i<expected;i++){
+    const matches=indexMap.get(i)||[];
+
+    if(matches.length===0)missing.push(i);
+    if(matches.length>1)duplicates.push(i);
+   }
+
+   for(const c of found.records){
+    if(!Number.isInteger(c.index)||
+       c.index<0||
+       c.index>=expected){
+     invalid.push(c.id);
+    }
+   }
+
+   out("预期分块数："+expected);
+   out("实际关联记录："+found.records.length);
+   out("有效索引数："+indexMap.size);
+   out("缺失索引数："+missing.length);
+   out("重复索引数："+duplicates.length);
+   out("无效索引数："+invalid.length);
+
+   if(missing.length){
+    out("缺失索引："+missing.slice(0,50).join(", "));
+   }
+
+   if(duplicates.length){
+    out("重复索引："+duplicates.slice(0,50).join(", "));
+   }
+
+   if(invalid.length){
+    out("无效记录 ID："+invalid.slice(0,20).join(" | "));
+   }
+
+   const firstChunk=found.records.find(x=>x.index===0);
+
+   out("");
+   out("---------- FIRST CHUNK ----------");
+
+   if(firstChunk){
+    out("找到 index=0");
+    out("ID："+firstChunk.id);
+    out("Blob 类型："+Object.prototype.toString.call(firstChunk.blob));
+    out("Blob 大小："+fmt(firstChunk.blob?.size||0));
+
+    if(firstChunk.blob?.arrayBuffer){
+     try{
+      const buffer=await firstChunk.blob.slice(0,16).arrayBuffer();
+      const bytes=Array.from(new Uint8Array(buffer))
+       .map(x=>x.toString(16).padStart(2,"0"))
+       .join(" ");
+
+      out("前 16 字节："+bytes);
+     }catch(e){
+      out("读取失败："+e.name+" "+e.message);
+     }
+    }
+   }else{
+    out("没有找到 index=0");
+   }
+
+   out("");
+   out("---------- RESULT ----------");
+
+   if(found.records.length===expected&&
+      missing.length===0&&
+      duplicates.length===0&&
+      invalid.length===0){
+    out("INDEX RESULT：PASS");
+   }else{
+    out("INDEX RESULT：NEEDS REPAIR ANALYSIS");
+   }
+
+   out("");
+   done++;
+   $("progress").value=done/TARGETS.length*100;
+   $("status").textContent=
+    "完成 "+done+"/"+TARGETS.length+
+    "\n当前："+path;
+  }
+
+  out("");
+  out("========== GLOBAL SUMMARY ==========");
+  out("文件记录："+files.length);
+  out("分块记录："+chunks.length);
+  out("取证文件："+TARGETS.length);
+  out("数据库只读检查完成");
+
+  $("status").textContent="取证完成";
+
+ }catch(e){
+  out("");
+  out("FATAL ERROR");
+  out(e.stack||e.message);
+  $("status").textContent="取证失败："+e.message;
+
+ }finally{
+  if(db){
+   db.close();
+   db=null;
+  }
+
+  busy=false;
+  $("start").disabled=false;
+ }
+}
+
+$("start").onclick=run;
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   $("report").textContent
+  );
+  alert("报告已复制");
+ }catch(e){
+  alert("请长按报告手动复制");
+ }
+};
+</script>
+</body>
+</html>
