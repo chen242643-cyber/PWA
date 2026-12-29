@@ -1,0 +1,810 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>DreamLite V16.5.0 ResNet GPU</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+h2{color:#ff83bd;font-size:21px}
+button{width:100%;padding:15px;border:0;border-radius:12px;background:#a78bfa;color:#fff;font-size:16px;font-weight:700}
+.panel{background:#1d1a29;border:1px solid #393249;border-radius:12px;padding:14px;margin:12px 0}
+#status{color:#ffcf8b;white-space:pre-wrap;line-height:1.6;font-size:13px}
+#log{white-space:pre-wrap;word-break:break-word;font:12px/1.55 monospace;color:#c8f5d2;max-height:65vh;overflow:auto}
+.small{color:#aaa;font-size:12px}
+</style>
+</head>
+<body>
+<h2>DreamLite V16.5.0</h2>
+<div class="panel">
+  <b>真实 ResNet 权重 GPU 运算验证</b>
+  <p class="small">读取现有 IndexedDB，不需要重新导入模型。</p>
+  <button id="run">开始 V16.5.0 验证</button>
+</div>
+<div class="panel">
+  <div id="status">等待开始</div>
+</div>
+<div class="panel">
+  <div id="log"></div>
+</div>
+
+<script>
+"use strict";
+
+const VERSION="DREAMLITE V16.5.0";
+const DB_NAME="dreamlite-chunk-store-v1";
+const JOB_ID="b534cec0e6ffe71d2f9787175293a12a4757318a0eb96acd2bfcc2aceb3f9236";
+const TARGET="down_blocks.0.resnets.0";
+const $=id=>document.getElementById(id);
+
+let logs=[];
+function log(s){
+  const t=new Date().toLocaleTimeString();
+  logs.push(t+" | "+s);
+  $("log").textContent=logs.join("\n");
+}
+function status(s){$("status").textContent=s;log(s)}
+function assert(v,m){if(!v)throw Error(m)}
+function pass(m){log("PASS | "+m)}
+function fail(m){log("FAIL | "+m)}
+function sleep(){return new Promise(r=>setTimeout(r,0))}
+function align4(n){return (n+3)&~3}
+
+function seeded(count,seed=123456){
+  let x=seed>>>0;
+  const a=new Float32Array(count);
+  for(let i=0;i<count;i++){
+    x^=x<<13;x^=x>>>17;x^=x<<5;
+    a[i]=((x>>>0)/4294967295-.5)*0.2;
+  }
+  return a;
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(DB_NAME);
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+function getAll(db,store){
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction(store,"readonly");
+  const req=tx.objectStore(store).getAll();
+  req.onsuccess=()=>resolve(req.result||[]);
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+function keysOf(o){
+ try{return Object.keys(o||{}).join(",")}catch(e){return ""}
+}
+
+function pathOf(f){
+ return String(f.relativePath||f.path||f.name||f.filename||f.filePath||"");
+}
+
+function findFile(files){
+ return files.find(f=>{
+  const p=pathOf(f).replace(/\\/g,"/");
+  return p.endsWith("unet/diffusion_pytorch_model.safetensors");
+ });
+}
+
+function idOf(f){
+ return f.fileId??f.id??f.uuid??f.key??f._id;
+}
+
+function getChunkIndex(c){
+ const v=c.index??c.chunkIndex??c.partIndex??c.sequence;
+ return Number(v);
+}
+
+function getChunkBlob(c){
+ return c.blob??c.data??c.buffer??c.bytes??c.content;
+}
+
+function blobFromValue(v){
+ if(v instanceof Blob)return v;
+ if(v instanceof ArrayBuffer)return new Blob([v]);
+ if(ArrayBuffer.isView(v))return new Blob([v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength)]);
+ return null;
+}
+
+function findMatchingChunks(chunks,file){
+ const fid=idOf(file);
+ let matches=chunks.filter(c=>{
+  const cf=c.fileId??c.parentFileId??c.file_id;
+  return cf!==undefined&&String(cf)===String(fid);
+ });
+
+ if(!matches.length){
+  matches=chunks.filter(c=>{
+   const job=c.jobId??c.job_id??c.taskId;
+   return job!==undefined&&String(job)===JOB_ID;
+  });
+ }
+
+ if(!matches.length){
+  matches=chunks.filter(c=>{
+   const b=blobFromValue(getChunkBlob(c));
+   return b&&Number.isFinite(getChunkIndex(c));
+  });
+ }
+
+ return matches
+  .map(c=>({index:getChunkIndex(c),blob:blobFromValue(getChunkBlob(c)),raw:c}))
+  .filter(c=>Number.isFinite(c.index)&&c.blob)
+  .sort((a,b)=>a.index-b.index);
+}
+
+async function readBlobPart(blob,start,end){
+ const ab=await blob.slice(start,end).arrayBuffer();
+ return new Uint8Array(ab);
+}
+
+class ChunkReader{
+ constructor(chunks,size){
+  this.chunks=chunks;
+  this.size=size;
+  this.chunkSize=0;
+  this.byIndex=new Map();
+  for(const c of chunks)this.byIndex.set(c.index,c.blob);
+  const first=this.byIndex.get(0);
+  assert(first,"找不到第0号模型分块");
+  this.chunkSize=first.size;
+ }
+ async read(offset,length){
+  assert(offset>=0&&length>=0&&offset+length<=this.size,
+    "读取范围超出文件大小");
+  const out=new Uint8Array(length);
+  let done=0;
+  while(done<length){
+   const absolute=offset+done;
+   const index=Math.floor(absolute/this.chunkSize);
+   const inner=absolute%this.chunkSize;
+   const blob=this.byIndex.get(index);
+   assert(blob,"缺少模型分块 index="+index);
+   const take=Math.min(length-done,blob.size-inner);
+   assert(take>0,"分块长度异常");
+   out.set(await readBlobPart(blob,inner,inner+take),done);
+   done+=take;
+  }
+  return out;
+ }
+}
+
+function parseHeader(bytes){
+ const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ const len=Number(view.getBigUint64(0,true));
+ assert(len>0&&len<20*1024*1024,"Safetensors Header 长度异常: "+len);
+ const text=new TextDecoder().decode(bytes.subarray(8,8+len));
+ return {header:JSON.parse(text),length:len,headerEnd:8+len};
+}
+
+function tensorInfo(header,key){
+ const t=header[key];
+ assert(t,"找不到 Tensor: "+key);
+ assert(Array.isArray(t.shape),"Tensor shape 无效: "+key);
+ assert(Array.isArray(t.data_offsets),"Tensor offsets 无效: "+key);
+ return t;
+}
+
+async function readTensor(reader,header,headerEnd,key){
+ const t=tensorInfo(header,key);
+ const start=headerEnd+t.data_offsets[0];
+ const end=headerEnd+t.data_offsets[1];
+ const raw=await reader.read(start,end-start);
+ const count=t.shape.reduce((a,b)=>a*b,1);
+ const dtype=t.dtype;
+ let values;
+
+ if(dtype==="BF16"){
+  assert(raw.length===count*2,"BF16 字节长度不符: "+key);
+  const dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+  values=new Float32Array(count);
+  for(let i=0;i<count;i++){
+   const bits=dv.getUint16(i*2,true)<<16;
+   const tmp=new ArrayBuffer(4);
+   new DataView(tmp).setUint32(0,bits,false);
+   values[i]=new DataView(tmp).getFloat32(0,false);
+  }
+ }else if(dtype==="F32"){
+  assert(raw.length===count*4,"F32 字节长度不符: "+key);
+  values=new Float32Array(count);
+  const dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+  for(let i=0;i<count;i++)values[i]=dv.getFloat32(i*4,true);
+ }else if(dtype==="F16"){
+  assert(raw.length===count*2,"F16 字节长度不符: "+key);
+  values=new Float32Array(count);
+  const dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+  for(let i=0;i<count;i++)values[i]=halfToFloat(dv.getUint16(i*2,true));
+ }else{
+  throw Error("暂不支持 Tensor dtype: "+dtype+" "+key);
+ }
+
+ return {key,shape:t.shape,dtype,values};
+}
+
+function halfToFloat(h){
+ const s=(h&0x8000)?-1:1;
+ const e=(h>>10)&31;
+ const f=h&1023;
+ if(e===0)return s*Math.pow(2,-14)*(f/1024);
+ if(e===31)return f?NaN:s*Infinity;
+ return s*Math.pow(2,e-15)*(1+f/1024);
+}
+
+function pick(header,prefix,suffixes){
+ for(const suffix of suffixes){
+  const key=prefix+"."+suffix;
+  if(header[key])return key;
+ }
+ return null;
+}
+
+async function loadOptional(reader,header,headerEnd,prefix,suffixes){
+ const key=pick(header,prefix,suffixes);
+ if(!key)return null;
+ return await readTensor(reader,header,headerEnd,key);
+}
+
+function maxAbs(a){
+ let m=0;
+ for(const v of a)m=Math.max(m,Math.abs(v));
+ return m;
+}
+
+function checkFinite(a,name){
+ for(let i=0;i<a.length;i++)
+  if(!Number.isFinite(a[i]))throw Error(name+" 出现非有限值 index="+i);
+}
+
+function groupNormCPU(x,scale,bias,C,H,W,G,eps=1e-5){
+ const out=new Float32Array(x.length);
+ const groupC=C/G;
+ const spatial=H*W;
+ for(let g=0;g<G;g++){
+  const start=g*groupC*spatial;
+  const len=groupC*spatial;
+  let mean=0;
+  for(let i=0;i<len;i++)mean+=x[start+i];
+  mean/=len;
+  let variance=0;
+  for(let i=0;i<len;i++){
+   const d=x[start+i]-mean;
+   variance+=d*d;
+  }
+  variance/=len;
+  const inv=1/Math.sqrt(variance+eps);
+  for(let c=0;c<groupC;c++){
+   const channel=g*groupC+c;
+   for(let p=0;p<spatial;p++){
+    const idx=channel*spatial+p;
+    out[idx]=(x[idx]-mean)*inv*scale[channel]+bias[channel];
+   }
+  }
+ }
+ return out;
+}
+
+function siluCPU(x){
+ const y=new Float32Array(x.length);
+ for(let i=0;i<x.length;i++)y[i]=x[i]/(1+Math.exp(-x[i]));
+ return y;
+}
+
+function convCPU(x,w,bias,Cin,Cout,H,W,KH,KW,groups){
+ const out=new Float32Array(Cout*H*W);
+ const inPer=Cin/groups;
+ const outPer=Cout/groups;
+ const padH=Math.floor(KH/2),padW=Math.floor(KW/2);
+ for(let oc=0;oc<Cout;oc++){
+  const group=Math.floor(oc/outPer);
+  for(let y=0;y<H;y++)for(let z=0;z<W;z++){
+   let sum=bias?bias[oc]:0;
+   for(let ic0=0;ic0<inPer;ic0++){
+    const ic=group*inPer+ic0;
+    for(let ky=0;ky<KH;ky++)for(let kx=0;kx<KW;kx++){
+     const iy=y+ky-padH,ix=z+kx-padW;
+     if(iy<0||ix<0||iy>=H||ix>=W)continue;
+     const wi=(((oc*inPer+ic0)*KH+ky)*KW+kx);
+     sum+=x[ic*H*W+iy*W+ix]*w[wi];
+    }
+   }
+   out[oc*H*W+y*W+z]=sum;
+  }
+ }
+ return out;
+}
+
+function addCPU(a,b){
+ const o=new Float32Array(a.length);
+ for(let i=0;i<a.length;i++)o[i]=a[i]+b[i];
+ return o;
+}
+
+function createGPU(device,code,entries){
+ const module=device.createShaderModule({code});
+ return device.createComputePipeline({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+}
+
+function makeConvShader(){
+ return `
+struct Params {
+ cin:u32, cout:u32, h:u32, w:u32,
+ kh:u32, kw:u32, groups:u32, count:u32
+};
+@group(0) @binding(0) var<storage,read> input:array<f32>;
+@group(0) @binding(1) var<storage,read> weight:array<f32>;
+@group(0) @binding(2) var<storage,read> bias:array<f32>;
+@group(0) @binding(3) var<storage,read_write> output:array<f32>;
+@group(0) @binding(4) var<uniform> p:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let idx=gid.x;
+ if(idx>=p.count){return;}
+ let spatial=p.h*p.w;
+ let oc=idx/spatial;
+ let pos=idx%spatial;
+ let y=pos/p.w;
+ let x=pos%p.w;
+ let inPer=p.cin/p.groups;
+ let outPer=p.cout/p.groups;
+ let group=oc/outPer;
+ var sum=bias[oc];
+ for(var ic0=0u;ic0<inPer;ic0++){
+  let ic=group*inPer+ic0;
+  for(var ky=0u;ky<p.kh;ky++){
+   for(var kx=0u;kx<p.kw;kx++){
+    let iy=i32(y)+i32(ky)-i32(p.kh/2u);
+    let ix=i32(x)+i32(kx)-i32(p.kw/2u);
+    if(iy>=0&&ix>=0&&iy<i32(p.h)&&ix<i32(p.w)){
+     let wi=(((oc*inPer+ic0)*p.kh+ky)*p.kw+kx);
+     let ii=ic*spatial+u32(iy)*p.w+u32(ix);
+     sum+=input[ii]*weight[wi];
+    }
+   }
+  }
+ }
+ output[idx]=sum;
+}`;
+}
+
+function makeNormShader(){
+ return `
+struct Params{
+ channels:u32,height:u32,width:u32,groups:u32,
+ count:u32,eps:f32,pad0:u32,pad1:u32
+};
+@group(0) @binding(0) var<storage,read> input:array<f32>;
+@group(0) @binding(1) var<storage,read> scale:array<f32>;
+@group(0) @binding(2) var<storage,read> bias:array<f32>;
+@group(0) @binding(3) var<storage,read_write> output:array<f32>;
+@group(0) @binding(4) var<uniform> p:Params;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let idx=gid.x;
+ if(idx>=p.count){return;}
+ let spatial=p.height*p.width;
+ let groupC=p.channels/p.groups;
+ let group=idx/(groupC*spatial);
+ let start=group*groupC*spatial;
+ let len=groupC*spatial;
+ var mean=0.0;
+ for(var i=0u;i<len;i++){mean+=input[start+i];}
+ mean/=f32(len);
+ var variance=0.0;
+ for(var i=0u;i<len;i++){
+  let d=input[start+i]-mean;
+  variance+=d*d;
+ }
+ variance/=f32(len);
+ let inv=inverseSqrt(variance+p.eps);
+ let channel=(idx/spatial)%p.channels;
+ let v=(input[idx]-mean)*inv*scale[channel]+bias[channel];
+ output[idx]=v/(1.0+exp(-v));
+}`;
+}
+
+function makeAddShader(){
+ return `
+struct Params{count:u32,pad0:u32,pad1:u32,pad2:u32};
+@group(0) @binding(0) var<storage,read> a:array<f32>;
+@group(0) @binding(1) var<storage,read> b:array<f32>;
+@group(0) @binding(2) var<storage,read_write> o:array<f32>;
+@group(0) @binding(3) var<uniform> p:Params;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid:vec3<u32>){
+ let i=gid.x;if(i<p.count){o[i]=a[i]+b[i];}
+}`;
+}
+
+function makeBuffer(device,data,usage){
+ const size=align4(data.byteLength);
+ const b=device.createBuffer({size,usage,mappedAtCreation:true});
+ new Uint8Array(b.getMappedRange()).set(
+  new Uint8Array(data.buffer,data.byteOffset,data.byteLength)
+ );
+ b.unmap();
+ return b;
+}
+
+function makeZeroBuffer(device,count){
+ return makeBuffer(device,new Float32Array(count),
+  GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+}
+
+function makeUniform(device,values){
+ const data=new ArrayBuffer(32);
+ const u=new DataView(data);
+ values.forEach((v,i)=>{
+  if(typeof v==="number"&&Number.isInteger(v))u.setUint32(i*4,v,true);
+  else u.setFloat32(i*4,v,true);
+ });
+ return makeBuffer(device,new Uint8Array(data),
+  GPUBufferUsage.UNIFORM);
+}
+
+async function gpuRead(device,buffer,count){
+ const read=device.createBuffer({
+  size:align4(count*4),
+  usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+ });
+ const enc=device.createCommandEncoder();
+ enc.copyBufferToBuffer(buffer,0,read,0,count*4);
+ device.queue.submit([enc.finish()]);
+ await read.mapAsync(GPUMapMode.READ);
+ const result=new Float32Array(read.getMappedRange().slice(0));
+ read.unmap();read.destroy();
+ return result;
+}
+
+async function gpuConv(device,x,w,b,Cin,Cout,H,W,KH,KW,groups){
+ const outCount=Cout*H*W;
+ const ib=makeBuffer(device,x,GPUBufferUsage.STORAGE);
+ const wb=makeBuffer(device,w,GPUBufferUsage.STORAGE);
+ const bb=makeBuffer(device,b||new Float32Array(Cout),GPUBufferUsage.STORAGE);
+ const ob=makeZeroBuffer(device,outCount);
+ const ub=makeUniform(device,[Cin,Cout,H,W,KH,KW,groups,outCount]);
+ const pipeline=createGPU(device,makeConvShader());
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:ib}},
+   {binding:1,resource:{buffer:wb}},
+   {binding:2,resource:{buffer:bb}},
+   {binding:3,resource:{buffer:ob}},
+   {binding:4,resource:{buffer:ub}}
+  ]
+ });
+ const enc=device.createCommandEncoder();
+ const c=enc.beginComputePass();
+ c.setPipeline(pipeline);c.setBindGroup(0,bind);
+ c.dispatchWorkgroups(Math.ceil(outCount/64));
+ c.end();device.queue.submit([enc.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ const result=await gpuRead(device,ob,outCount);
+ [ib,wb,bb,ob,ub].forEach(v=>v.destroy());
+ return result;
+}
+
+async function gpuNorm(device,x,scale,bias,C,H,W,G){
+ const count=x.length;
+ const ib=makeBuffer(device,x,GPUBufferUsage.STORAGE);
+ const sb=makeBuffer(device,scale,GPUBufferUsage.STORAGE);
+ const bb=makeBuffer(device,bias,GPUBufferUsage.STORAGE);
+ const ob=makeZeroBuffer(device,count);
+ const ub=makeUniform(device,[C,H,W,G,count,1e-5,0,0]);
+ const pipeline=createGPU(device,makeNormShader());
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:ib}},
+   {binding:1,resource:{buffer:sb}},
+   {binding:2,resource:{buffer:bb}},
+   {binding:3,resource:{buffer:ob}},
+   {binding:4,resource:{buffer:ub}}
+  ]
+ });
+ const enc=device.createCommandEncoder();
+ const c=enc.beginComputePass();
+ c.setPipeline(pipeline);c.setBindGroup(0,bind);
+ c.dispatchWorkgroups(Math.ceil(count/64));
+ c.end();device.queue.submit([enc.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ const result=await gpuRead(device,ob,count);
+ [ib,sb,bb,ob,ub].forEach(v=>v.destroy());
+ return result;
+}
+
+async function gpuAdd(device,a,b){
+ const count=a.length;
+ const ab=makeBuffer(device,a,GPUBufferUsage.STORAGE);
+ const bb=makeBuffer(device,b,GPUBufferUsage.STORAGE);
+ const ob=makeZeroBuffer(device,count);
+ const ub=makeUniform(device,[count,0,0,0]);
+ const pipeline=createGPU(device,makeAddShader());
+ const bind=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:ab}},
+   {binding:1,resource:{buffer:bb}},
+   {binding:2,resource:{buffer:ob}},
+   {binding:3,resource:{buffer:ub}}
+  ]
+ });
+ const enc=device.createCommandEncoder();
+ const c=enc.beginComputePass();
+ c.setPipeline(pipeline);c.setBindGroup(0,bind);
+ c.dispatchWorkgroups(Math.ceil(count/64));
+ c.end();device.queue.submit([enc.finish()]);
+ await device.queue.onSubmittedWorkDone();
+ const result=await gpuRead(device,ob,count);
+ [ab,bb,ob,ub].forEach(v=>v.destroy());
+ return result;
+}
+
+function compare(a,b,label){
+ assert(a.length===b.length,label+" 长度不一致");
+ let max=0,sum=0,mismatch=0;
+ for(let i=0;i<a.length;i++){
+  const d=Math.abs(a[i]-b[i]);
+  max=Math.max(max,d);sum+=d*d;
+  if(d>1e-4)mismatch++;
+ }
+ const rmse=Math.sqrt(sum/a.length);
+ log(label+" | Max Error="+max.toExponential(6)+
+  " | RMSE="+rmse.toExponential(6)+
+  " | Mismatch="+mismatch+"/"+a.length);
+ return {max,rmse,mismatch};
+}
+
+async function main(){
+ $("run").disabled=true;
+ logs=[];
+ try{
+  status("开始检查浏览器、数据库和 WebGPU");
+
+  assert(window.isSecureContext,"当前不是安全上下文");
+  assert(navigator.gpu,"当前浏览器没有 WebGPU");
+  pass("Secure Context");
+  pass("navigator.gpu");
+
+  const adapter=await navigator.gpu.requestAdapter();
+  assert(adapter,"无法取得 GPU Adapter");
+  const limits=adapter.limits;
+  log("GPU maxBufferSize: "+limits.maxBufferSize);
+  log("GPU maxStorageBufferBindingSize: "+limits.maxStorageBufferBindingSize);
+
+  const device=await adapter.requestDevice();
+  let gpuErrors=[];
+  device.addEventListener("uncapturederror",e=>{
+   gpuErrors.push(String(e.error.message||e.error));
+   fail("GPU Uncaptured Error: "+e.error.message);
+  });
+  pass("WebGPU Device 创建成功");
+
+  const db=await openDB();
+  log("IndexedDB stores: "+Array.from(db.objectStoreNames).join(", "));
+  assert(db.objectStoreNames.contains("files"),"数据库缺少 files Store");
+  assert(db.objectStoreNames.contains("chunks"),"数据库缺少 chunks Store");
+
+  const [files,chunks]=await Promise.all([
+   getAll(db,"files"),getAll(db,"chunks")
+  ]);
+  log("Files records: "+files.length);
+  log("Chunks records: "+chunks.length);
+
+  const file=findFile(files);
+  assert(file,"找不到 UNet safetensors 文件记录");
+  log("UNet File: "+pathOf(file));
+  log("File record keys: "+keysOf(file));
+
+  const fileSize=Number(file.size??file.fileSize??file.totalSize);
+  assert(fileSize===780074688,
+   "UNet 文件大小与已知值不符: "+fileSize);
+
+  const matched=findMatchingChunks(chunks,file);
+  log("Matched chunks: "+matched.length);
+  assert(matched.length===93,
+   "UNet 分块数量异常，当前匹配到 "+matched.length);
+
+  log("Chunk 0 size: "+matched[0].blob.size);
+  const reader=new ChunkReader(matched,fileSize);
+  assert(reader.chunkSize>0,"无法确定分块大小");
+  pass("IndexedDB UNet 93/93 chunks");
+
+  status("读取 Safetensors Header");
+  const first=await reader.read(0,8);
+  const hv=new DataView(first.buffer,first.byteOffset,first.byteLength);
+  const headerLength=Number(hv.getBigUint64(0,true));
+  const headerBytes=await reader.read(0,8+headerLength);
+  const parsed=parseHeader(headerBytes);
+  const header=parsed.header;
+  const headerEnd=parsed.headerEnd;
+  const tensorKeys=Object.keys(header).filter(k=>k!=="__metadata__");
+  log("Safetensors Header bytes: "+headerLength);
+  log("Tensor count: "+tensorKeys.length);
+  assert(tensorKeys.length===1075,"Tensor 数量异常");
+  pass("Safetensors Header 1075 Tensor");
+
+  const prefix=TARGET;
+  const keys={
+   n1w:pick(header,prefix,["norm1.weight"]),
+   n1b:pick(header,prefix,["norm1.bias"]),
+   d1:pick(header,prefix,["conv1.depthwise.weight","conv1.dwconv.weight"]),
+   p1:pick(header,prefix,["conv1.pointwise.weight","conv1.pwconv.weight"]),
+   n2w:pick(header,prefix,["norm2.weight"]),
+   n2b:pick(header,prefix,["norm2.bias"]),
+   d2:pick(header,prefix,["conv2.depthwise.weight","conv2.dwconv.weight"]),
+   p2:pick(header,prefix,["conv2.pointwise.weight","conv2.pwconv.weight"]),
+   b1d:pick(header,prefix,["conv1.depthwise.bias"]),
+   b1p:pick(header,prefix,["conv1.pointwise.bias"]),
+   b2d:pick(header,prefix,["conv2.depthwise.bias"]),
+   b2p:pick(header,prefix,["conv2.pointwise.bias"])
+  };
+
+  for(const [name,key] of Object.entries(keys)){
+   if(name[0]==="b"&&!key)continue;
+   assert(key,"找不到真实权重: "+name);
+   log(name+" => "+key+" "+JSON.stringify(header[key].shape));
+  }
+
+  status("读取真实 ResNet 权重数据");
+  const T={};
+  for(const [name,key] of Object.entries(keys)){
+   if(key)T[name]=await readTensor(reader,header,headerEnd,key);
+  }
+
+  for(const [name,t] of Object.entries(T)){
+   checkFinite(t.values,name);
+   log("Loaded "+name+" | "+t.dtype+" | shape="+
+    JSON.stringify(t.shape)+" | values="+t.values.length);
+  }
+  pass("真实 ResNet Tensor 数据读取成功");
+
+  const n1=T.n1w.shape[0];
+  const d1=T.d1.shape;
+  const p1=T.p1.shape;
+  const n2=T.n2w.shape[0];
+  const d2=T.d2.shape;
+  const p2=T.p2.shape;
+
+  assert(d1.length===4&&p1.length===4&&d2.length===4&&p2.length===4,
+   "卷积 Tensor 不是 OIHW 四维格式");
+
+  const C=d1[0];
+  assert(d1[1]===1,"conv1 depthwise 输入通道不是1");
+  assert(p1[1]===C,"conv1 pointwise 输入通道不匹配");
+  assert(d2[0]===p1[0]&&d2[1]===1,"conv2 depthwise 通道不匹配");
+  assert(p2[1]===d2[0],"conv2 pointwise 输入通道不匹配");
+  assert(n1===C&&n2===C,"Norm 通道与 ResNet 通道不匹配");
+
+  const Cout=p2[0];
+  log("ResNet channels: "+C+" -> "+Cout);
+
+  const configRecord=files.find(f=>
+   /unet\/config\.json$/.test(pathOf(f).replace(/\\/g,"/"))
+  );
+  if(configRecord)log("UNet config record found: "+pathOf(configRecord));
+
+  const groupCount=32;
+  assert(C%groupCount===0,"通道数不能被32整除，需读取模型真实norm配置");
+  assert(Cout===C,"当前测试块不是等通道残差结构，暂不自动假设 shortcut");
+
+  const H=4,W=4;
+  const input=seeded(C*H*W,20261229);
+  pass("固定种子模拟输入创建 | shape=["+C+","+H+","+W+"]");
+
+  const zeroC=new Float32Array(C);
+  const b1d=T.b1d?.values||new Float32Array(d1[0]);
+  const b1p=T.b1p?.values||new Float32Array(p1[0]);
+  const b2d=T.b2d?.values||new Float32Array(d2[0]);
+  const b2p=T.b2p?.values||new Float32Array(p2[0]);
+
+  const norm1CPU=groupNormCPU(input,T.n1w.values,T.n1b.values,
+   C,H,W,groupCount);
+  const act1CPU=siluCPU(norm1CPU);
+  const depth1CPU=convCPU(act1CPU,T.d1.values,b1d,
+   C,C,H,W,d1[2],d1[3],C);
+  const point1CPU=convCPU(depth1CPU,T.p1.values,b1p,
+   C,p1[0],H,W,p1[2],p1[3],1);
+  const norm2CPU=groupNormCPU(point1CPU,T.n2w.values,T.n2b.values,
+   C,H,W,groupCount);
+  const act2CPU=siluCPU(norm2CPU);
+  const depth2CPU=convCPU(act2CPU,T.d2.values,b2d,
+   C,C,H,W,d2[2],d2[3],C);
+  const point2CPU=convCPU(depth2CPU,T.p2.values,b2p,
+   C,Cout,H,W,p2[2],p2[3],1);
+  const outputCPU=addCPU(point2CPU,input);
+
+  for(const [name,a] of Object.entries({
+   norm1CPU,depth1CPU,point1CPU,norm2CPU,depth2CPU,point2CPU,outputCPU
+  }))checkFinite(a,name);
+  pass("CPU 参考运算链完成");
+
+  status("开始真实权重 WebGPU 运算");
+
+  const norm1GPU=await gpuNorm(device,input,T.n1w.values,T.n1b.values,
+   C,H,W,groupCount);
+  const norm1Check=compare(norm1CPU,norm1GPU,"Norm1 + SiLU");
+
+  const depth1GPU=await gpuConv(device,norm1GPU,T.d1.values,b1d,
+   C,C,H,W,d1[2],d1[3],C);
+  const depth1Check=compare(depth1CPU,depth1GPU,"Depthwise Conv1");
+
+  const point1GPU=await gpuConv(device,depth1GPU,T.p1.values,b1p,
+   C,p1[0],H,W,p1[2],p1[3],1);
+  const point1Check=compare(point1CPU,point1GPU,"Pointwise Conv1");
+
+  const norm2GPU=await gpuNorm(device,point1GPU,T.n2w.values,T.n2b.values,
+   C,H,W,groupCount);
+  const norm2Check=compare(norm2CPU,norm2GPU,"Norm2 + SiLU");
+
+  const depth2GPU=await gpuConv(device,norm2GPU,T.d2.values,b2d,
+   C,C,H,W,d2[2],d2[3],C);
+  const depth2Check=compare(depth2CPU,depth2GPU,"Depthwise Conv2");
+
+  const point2GPU=await gpuConv(device,depth2GPU,T.p2.values,b2p,
+   C,Cout,H,W,p2[2],p2[3],1);
+  const point2Check=compare(point2CPU,point2GPU,"Pointwise Conv2");
+
+  const outputGPU=await gpuAdd(device,point2GPU,input);
+  const finalCheck=compare(outputCPU,outputGPU,"Residual Output");
+
+  const checks=[
+   norm1Check,depth1Check,point1Check,norm2Check,
+   depth2Check,point2Check,finalCheck
+  ];
+  const bad=checks.filter(c=>c.mismatch>0||c.max>1e-3);
+  await device.queue.onSubmittedWorkDone();
+  await sleep();
+
+  assert(gpuErrors.length===0,"GPU Uncaptured Errors: "+gpuErrors.length);
+  assert(bad.length===0,"GPU/CPU 对照存在误差超限");
+
+  pass("真实 ResNet 权重 GPU 上传与计算");
+  pass("GPU / CPU 数值对照");
+  pass("Residual 输出");
+  pass("GPU Uncaptured Errors = 0");
+
+  log("");
+  log("========== FINAL REPORT ==========");
+  log("VERSION: "+VERSION);
+  log("MODEL: DreamLiteUNetModel");
+  log("BLOCK: "+TARGET);
+  log("REAL WEIGHTS: YES");
+  log("SYNTHETIC INPUT ACTIVATION: YES");
+  log("GPU COMPUTE: YES");
+  log("CPU REFERENCE: YES");
+  log("GPU/CPU CHECKS: "+checks.length);
+  log("FAILED CHECKS: "+bad.length);
+  log("GPU ERRORS: "+gpuErrors.length);
+  log("OUTPUT SHAPE: ["+Cout+","+H+","+W+"]");
+  log("RESULT: PASS");
+  log("NOTE: 当前没有执行真实 timestep embedding、完整 UNet skip graph、Scheduler、VAE。");
+
+  status("V16.5.0 完成：PASS");
+  db.close();
+  device.destroy();
+
+ }catch(e){
+  fail((e&&e.stack)||String(e));
+  status("V16.5.0 未通过，请把完整诊断日志发给我。");
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",main);
+</script>
+</body>
+</html>
