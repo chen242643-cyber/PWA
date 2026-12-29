@@ -1,0 +1,538 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V26.1 Attention0 LayerNorm Fix</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;
+ background:#100f18;color:#eee;
+ font:15px -apple-system,BlinkMacSystemFont,Arial;
+ line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.panel{
+ background:#211e2d;padding:16px;
+ border-radius:12px;margin:14px 0
+}
+button{
+ display:block;width:100%;padding:14px;
+ margin:12px 0;border-radius:9px;
+ background:#ff83bd;color:#241321;
+ border:0;font-weight:bold;font-size:16px
+}
+button:disabled{opacity:.5}
+textarea{
+ width:100%;height:520px;
+ background:#171521;color:#eee;
+ border:1px solid #555;padding:12px;
+ font:12px/1.5 monospace
+}
+#status{color:#71e0ad;overflow-wrap:anywhere}
+.small{font-size:13px;color:#c8b9e9}
+</style>
+</head>
+<body>
+<main>
+
+<h2>DreamLite V26.1 · Attention0 LayerNorm 修复</h2>
+
+<div class="panel">
+ <p>
+ 读取已导入 IndexedDB 的 UNet 权重。
+ 不重新导入 ZIP，不重新下载模型。
+ </p>
+ <p class="small">
+ 测试位置：down_blocks.0.attentions.0.transformer_blocks.0.norm1<br>
+ 输入：[64,256]<br>
+ 权重：真实 BF16<br>
+ CPU/GPU 独立计算与对照
+ </p>
+ <button id="run">开始 V26.1 GPU 修复测试</button>
+ <div id="status">等待开始</div>
+</div>
+
+<div class="panel">
+ <h3>诊断报告</h3>
+ <textarea id="report" readonly>等待测试</textarea>
+ <button id="copy">复制报告</button>
+</div>
+
+</main>
+
+<script type="module">
+import {WebGPURuntime} from "./engine/webgpu-runtime.js";
+
+"use strict";
+
+const $=id=>document.getElementById(id);
+const UNET="unet/diffusion_pytorch_model.safetensors";
+const C=256;
+const ROWS=64;
+const EPS=1e-5;
+const LIMIT=0.0001;
+
+let runtime=null;
+let device=null;
+
+const logs=[];
+
+function log(s){
+ logs.push(s);
+ $("report").value=logs.join("\n");
+}
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function synth(n,seed){
+ const x=new Float32Array(n);
+ for(let i=0;i<n;i++){
+  x[i]=(
+   Math.sin((i+1)*seed)+
+   Math.cos((i+7)*seed)*.37
+  )*.12;
+ }
+ return x;
+}
+
+function same(a,b){
+ return JSON.stringify(a)===JSON.stringify(b);
+}
+
+function prod(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+async function readTensor(name,shape){
+ const t=await runtime.readTensor(UNET,name);
+
+ assert(t,"IndexedDB 缺少 Tensor："+name);
+ assert(t.dtype==="BF16","Tensor dtype 错误："+t.dtype);
+
+ const actual=Array.from(t.shape||[]);
+ const norm=a=>a.filter(v=>v!==1);
+
+ assert(
+  same(norm(actual),norm(shape)),
+  "Tensor Shape 错误："+name+
+  " actual="+JSON.stringify(actual)+
+  " expected="+JSON.stringify(shape)
+ );
+
+ assert(
+  t.data.length===prod(shape),
+  "Tensor 元素数量错误："+name
+ );
+
+ for(let i=0;i<t.data.length;i++){
+  if(!Number.isFinite(t.data[i])){
+   throw new Error("权重包含 NaN/Inf："+name);
+  }
+ }
+
+ return t.data;
+}
+
+function cpuLayerNorm(x,w,b){
+ const y=new Float32Array(x.length);
+
+ for(let r=0;r<ROWS;r++){
+  const base=r*C;
+  let mean=0;
+
+  for(let i=0;i<C;i++){
+   mean+=x[base+i];
+  }
+
+  mean/=C;
+
+  let variance=0;
+
+  for(let i=0;i<C;i++){
+   const d=x[base+i]-mean;
+   variance+=d*d;
+  }
+
+  variance/=C;
+
+  const inv=1/Math.sqrt(variance+EPS);
+
+  for(let i=0;i<C;i++){
+   y[base+i]=
+    (x[base+i]-mean)*inv*w[i]+b[i];
+  }
+ }
+
+ return y;
+}
+
+function compare(a,b){
+ let max=0;
+ let fail=0;
+ let nan=0;
+ let sum=0;
+
+ for(let i=0;i<a.length;i++){
+  if(!Number.isFinite(a[i])||
+     !Number.isFinite(b[i])){
+   nan++;
+   fail++;
+   continue;
+  }
+
+  const d=Math.abs(a[i]-b[i]);
+
+  max=Math.max(max,d);
+  sum+=d*d;
+
+  if(d>LIMIT)fail++;
+ }
+
+ return {
+  max,
+  fail,
+  nan,
+  rmse:Math.sqrt(sum/a.length)
+ };
+}
+
+function createBuffer(data){
+ const size=Math.max(
+  4,
+  Math.ceil(data.byteLength/4)*4
+ );
+
+ const b=device.createBuffer({
+  size,
+  usage:GPUBufferUsage.STORAGE,
+  mappedAtCreation:true
+ });
+
+ new Uint8Array(b.getMappedRange()).set(
+  new Uint8Array(
+   data.buffer,
+   data.byteOffset,
+   data.byteLength
+  )
+ );
+
+ b.unmap();
+ return b;
+}
+
+async function gpuLayerNorm(x,w,b){
+ const n=x.length;
+
+ const shader=`
+@group(0) @binding(0)
+var<storage,read> X:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> W:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> B:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> Y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(
+ @builtin(global_invocation_id) gid:vec3<u32>
+){
+ let index=gid.x;
+
+ if(index>=${n}u){
+  return;
+ }
+
+ let row=index/${C}u;
+ let col=index%${C}u;
+ let base=row*${C}u;
+
+ var mean=0.0;
+
+ for(var j=0u;j<${C}u;j++){
+  mean+=X[base+j];
+ }
+
+ mean=mean/f32(${C}u);
+
+ var variance=0.0;
+
+ for(var j=0u;j<${C}u;j++){
+  let d=X[base+j]-mean;
+  variance+=d*d;
+ }
+
+ variance=variance/f32(${C}u);
+
+ let inv=inverseSqrt(variance+${EPS});
+
+ Y[index]=
+  (X[index]-mean)*inv*W[col]+B[col];
+}`;
+
+ const module=device.createShaderModule({
+  code:shader
+ });
+
+ const info=await module.getCompilationInfo();
+ const errors=info.messages.filter(
+  m=>m.type==="error"
+ );
+
+ if(errors.length){
+  throw new Error(
+   "WGSL 编译失败："+errors.map(
+    x=>x.message
+   ).join(" | ")
+  );
+ }
+
+ const xb=createBuffer(x);
+ const wb=createBuffer(w);
+ const bb=createBuffer(b);
+
+ let output=null;
+ let readback=null;
+
+ try{
+  output=device.createBuffer({
+   size:n*4,
+   usage:
+    GPUBufferUsage.STORAGE|
+    GPUBufferUsage.COPY_SRC
+  });
+
+  readback=device.createBuffer({
+   size:n*4,
+   usage:
+    GPUBufferUsage.COPY_DST|
+    GPUBufferUsage.MAP_READ
+  });
+
+  const pipeline=
+   await device.createComputePipelineAsync({
+    layout:"auto",
+    compute:{
+     module,
+     entryPoint:"main"
+    }
+   });
+
+  const group=device.createBindGroup({
+   layout:pipeline.getBindGroupLayout(0),
+   entries:[
+    {binding:0,resource:{buffer:xb}},
+    {binding:1,resource:{buffer:wb}},
+    {binding:2,resource:{buffer:bb}},
+    {binding:3,resource:{buffer:output}}
+   ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,group);
+  pass.dispatchWorkgroups(Math.ceil(n/64));
+  pass.end();
+
+  encoder.copyBufferToBuffer(
+   output,0,readback,0,n*4
+  );
+
+  device.queue.submit([encoder.finish()]);
+
+  await device.queue.onSubmittedWorkDone();
+
+  await readback.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(
+   readback.getMappedRange().slice(0)
+  );
+
+  readback.unmap();
+
+  return result;
+
+ }finally{
+  xb.destroy();
+  wb.destroy();
+  bb.destroy();
+
+  if(output)output.destroy();
+  if(readback)readback.destroy();
+ }
+}
+
+async function run(){
+ $("run").disabled=true;
+ logs.length=0;
+
+ try{
+  log("========== DREAMLITE V26.1 ==========");
+
+  assert(isSecureContext,
+   "必须使用 HTTPS 安全上下文");
+
+  assert(navigator.gpu,
+   "浏览器不支持 WebGPU");
+
+  log("PASS | Secure Context");
+  log("PASS | WebGPU API");
+
+  $("status").textContent=
+   "初始化 IndexedDB Runtime...";
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  assert(init&&init.success,
+   "IndexedDB Runtime 初始化失败");
+
+  log("PASS | IndexedDB Runtime");
+
+  const model=runtime.findFile(UNET);
+
+  assert(model,"找不到 UNet 模型");
+  assert(
+   model.status==="complete",
+   "UNet 文件尚未完整导入"
+  );
+
+  log("PASS | UNet 文件完整");
+  log("模型文件数："+runtime.files.length);
+  log("模型分块数："+runtime.chunks.length);
+  log(
+   "UNet 大小："+
+   (model.actualSize||model.size)+" bytes"
+  );
+
+  $("status").textContent="读取 Attention0 权重...";
+
+  const prefix=
+   "down_blocks.0.attentions.0.transformer_blocks.0.";
+
+  const w=await readTensor(
+   prefix+"norm1.weight",
+   [C]
+  );
+
+  const b=await readTensor(
+   prefix+"norm1.bias",
+   [C]
+  );
+
+  log("PASS | norm1.weight 真实 BF16");
+  log("PASS | norm1.bias 真实 BF16");
+
+  $("status").textContent="申请 GPU Device...";
+
+  const adapter=await navigator.gpu.requestAdapter({
+   powerPreference:"high-performance"
+  });
+
+  assert(adapter,"GPU Adapter 不可用");
+
+  device=await adapter.requestDevice();
+
+  log("PASS | GPU Device");
+  log("GPU maxBufferSize："+device.limits.maxBufferSize);
+  log(
+   "GPU maxStorageBufferBindingSize："+
+   device.limits.maxStorageBufferBindingSize
+  );
+
+  const x=synth(ROWS*C,.031);
+
+  log("");
+  log("输入 Shape：[64,256]");
+  log("CPU/GPU 独立输入：开启");
+
+  $("status").textContent="CPU LayerNorm 计算...";
+
+  const cpu=cpuLayerNorm(x,w,b);
+
+  log("PASS | CPU LayerNorm");
+
+  $("status").textContent="GPU LayerNorm Pipeline...";
+
+  const gpu=await gpuLayerNorm(x,w,b);
+
+  log("PASS | GPU LayerNorm Pipeline");
+  log("PASS | GPU LayerNorm 计算");
+
+  const result=compare(cpu,gpu);
+
+  log("");
+  log("========== CPU / GPU 对照 ==========");
+  log("最大误差："+result.max.toExponential(6));
+  log("RMSE："+result.rmse.toExponential(6));
+  log("超限元素："+result.fail);
+  log("NaN/Inf："+result.nan);
+
+  const ok=
+   result.fail===0&&
+   result.nan===0;
+
+  log("");
+  log("========== FINAL ==========");
+
+  log(
+   ok?
+   "PASS | V26.1 Attention0 LayerNorm GPU":
+   "FAIL | V26.1 Attention0 LayerNorm GPU"
+  );
+
+  log("PASS="+(ok?1:0)+" FAIL="+(ok?0:1));
+
+  $("status").textContent=ok?
+   "V26.1 LayerNorm GPU 测试通过":
+   "V26.1 LayerNorm 对照失败";
+
+ }catch(e){
+  log("");
+  log("========== ERROR ==========");
+  log("错误类型："+(e.name||"Error"));
+  log("错误信息："+(e.message||String(e)));
+  log("完整堆栈："+(e.stack||"无"));
+
+  $("status").textContent=
+   "测试失败："+(e.message||String(e));
+
+ }finally{
+  try{device?.destroy()}catch(e){}
+  device=null;
+
+  try{runtime?.destroy()}catch(e){}
+  runtime=null;
+
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   $("report").value
+  );
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  $("report").select();
+  document.execCommand("copy");
+  $("status").textContent="请长按报告复制";
+ }
+});
+</script>
+</body>
+</html>
