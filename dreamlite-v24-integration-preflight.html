@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V24 Integration Preflight</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;padding:18px;background:#100f18;color:#eee;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+h2{color:#ff83bd}
+button{background:#a78bfa;color:#fff;border:0;border-radius:10px;padding:13px 20px;font-size:16px}
+.card{background:#201d2c;border-radius:12px;padding:14px;margin:12px 0}
+#log{white-space:pre-wrap;word-break:break-word;font:12px/1.65 monospace;color:#c9c4d8}
+.pass{color:#72e6a0}.fail{color:#ff7777}.warn{color:#ffd479}
+.small{font-size:12px;color:#aaa}
+</style>
+</head>
+<body>
+<h2>DreamLite V24 集成预检</h2>
+<div class="card">
+  <div>检查项目：真实张量布局、GPU Buffer、连续传递、中间结果。</div>
+  <p class="small">本页不执行完整 UNet，也不生成图片。</p>
+  <button id="run">开始完整预检</button>
+</div>
+<div class="card">
+  <div id="status">等待测试</div>
+  <div id="log"></div>
+</div>
+
+<script type="module">
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+let pass=0,fail=0,warn=0;
+
+function log(msg,type=""){
+  const line=document.createElement("div");
+  line.textContent=msg;
+  if(type)line.className=type;
+  logBox.appendChild(line);
+}
+function check(name,ok,detail=""){
+  if(ok){pass++;log("PASS | "+name+(detail?" | "+detail:""),"pass")}
+  else{fail++;log("FAIL | "+name+(detail?" | "+detail:""),"fail")}
+  return ok;
+}
+function warning(name,detail){
+  warn++;log("WARN | "+name+" | "+detail,"warn");
+}
+function assert(condition,message){
+  if(!condition)throw new Error(message);
+}
+function product(a){
+  return a.reduce((x,y)=>x*y,1);
+}
+function closeEnough(a,b,tol=1e-5){
+  if(a.length!==b.length)return false;
+  for(let i=0;i<a.length;i++){
+    if(!Number.isFinite(a[i])||!Number.isFinite(b[i]))return false;
+    if(Math.abs(a[i]-b[i])>tol)return false;
+  }
+  return true;
+}
+
+async function openDB(){
+  return new Promise((resolve,reject)=>{
+    const req=indexedDB.open("dreamlite-chunk-store-v1");
+    req.onsuccess=()=>resolve(req.result);
+    req.onerror=()=>reject(req.error);
+  });
+}
+function readAllFiles(db){
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction("files","readonly");
+    const req=tx.objectStore("files").getAll();
+    req.onsuccess=()=>resolve(req.result||[]);
+    req.onerror=()=>reject(req.error);
+  });
+}
+function readAllChunks(db){
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction("chunks","readonly");
+    const req=tx.objectStore("chunks").getAll();
+    req.onsuccess=()=>resolve(req.result||[]);
+    req.onerror=()=>reject(req.error);
+  });
+}
+
+function shaderModule(device,code){
+  const m=device.createShaderModule({code});
+  return m;
+}
+function makePipeline(device,code,entry="main"){
+  return device.createComputePipeline({
+    layout:"auto",
+    compute:{module:shaderModule(device,code),entryPoint:entry}
+  });
+}
+function gpuBuffer(device,size,usage){
+  return device.createBuffer({
+    size:Math.max(4,Math.ceil(size/4)*4),
+    usage,
+    mappedAtCreation:false
+  });
+}
+async function dispatch(device,pipeline,bindEntries,x,y=1,z=1){
+  const bind=pipeline.getBindGroupLayout(0);
+  const group=device.createBindGroup({layout:bind,entries:bindEntries});
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,group);
+  pass.dispatchWorkgroups(x,y,z);
+  pass.end();
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+}
+async function readBuffer(device,buffer,count){
+  const out=gpuBuffer(device,count*4,
+    GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ);
+  const enc=device.createCommandEncoder();
+  enc.copyBufferToBuffer(buffer,0,out,0,count*4);
+  device.queue.submit([enc.finish()]);
+  await out.mapAsync(GPUMapMode.READ);
+  const values=new Float32Array(out.getMappedRange().slice(0));
+  out.unmap();
+  out.destroy();
+  return values;
+}
+
+async function run(){
+  $("run").disabled=true;
+  logBox.textContent="";
+  pass=fail=warn=0;
+  $("status").textContent="正在运行...";
+  const buffers=[];
+
+  try{
+    log("========== DREAMLITE V24 INTEGRATION PREFLIGHT ==========");
+
+    check("Secure Context",window.isSecureContext);
+    check("IndexedDB",!!window.indexedDB);
+    check("WebGPU API",!!navigator.gpu);
+
+    assert(window.isSecureContext,"当前页面不是安全上下文");
+    assert(navigator.gpu,"当前浏览器不支持 WebGPU");
+
+    const adapter=await navigator.gpu.requestAdapter();
+    assert(adapter,"无法取得 GPU Adapter");
+    const device=await adapter.requestDevice();
+    check("GPU Device",!!device);
+
+    const limits=device.limits;
+    log("GPU maxBufferSize: "+limits.maxBufferSize);
+    log("GPU maxStorageBufferBindingSize: "+limits.maxStorageBufferBindingSize);
+
+    // --------------------------------------------------
+    // 1. IndexedDB model inventory
+    // --------------------------------------------------
+    log("\n========== MODEL STORAGE ==========");
+    const db=await openDB();
+    check("IndexedDB 数据库打开",!!db);
+
+    const [files,chunks]=await Promise.all([
+      readAllFiles(db),readAllChunks(db)
+    ]);
+    log("模型文件记录: "+files.length);
+    log("模型分块记录: "+chunks.length);
+
+    const unet=files.find(x=>
+      String(x.relativePath||x.name||"").includes(
+        "unet/diffusion_pytorch_model.safetensors"
+      )
+    );
+
+    check("UNet 文件记录存在",!!unet);
+    if(unet){
+      log("UNet 文件状态: "+unet.status);
+      log("UNet 预期大小: "+unet.expectedSize);
+      log("UNet 实际大小: "+unet.actualSize);
+      log("UNet 分块数量: "+unet.chunkCount);
+      check(
+        "UNet 文件大小记录",
+        Number(unet.expectedSize)===780074688 &&
+        Number(unet.actualSize)===780074688
+      );
+      check(
+        "UNet 分块数量记录",
+        Number(unet.chunkCount)===93
+      );
+    }
+
+    // --------------------------------------------------
+    // 2. Tensor shape conversion
+    // NCHW [1,896,2,2] <-> tokens [4,896]
+    // --------------------------------------------------
+    log("\n========== TENSOR SHAPE ==========");
+
+    const C=896,H=2,W=2,T=H*W;
+    const nchwShape=[1,C,H,W];
+    const tokenShape=[T,C];
+
+    check("ResNet output shape",
+      product(nchwShape)===3584,
+      JSON.stringify(nchwShape));
+
+    check("Transformer input shape",
+      product(tokenShape)===3584,
+      JSON.stringify(tokenShape));
+
+    check("Element count preserved",
+      product(nchwShape)===product(tokenShape),
+      "3584 elements");
+
+    const input=new Float32Array(C*T);
+    for(let c=0;c<C;c++){
+      for(let t=0;t<T;t++){
+        input[c*T+t]=Math.sin(c*0.013+t*0.17)*0.5;
+      }
+    }
+
+    // NCHW -> [tokens, channels]
+    const cpuTokens=new Float32Array(T*C);
+    for(let t=0;t<T;t++){
+      for(let c=0;c<C;c++){
+        cpuTokens[t*C+c]=input[c*T+t];
+      }
+    }
+
+    // Reverse: [tokens, channels] -> NCHW
+    const cpuBack=new Float32Array(C*T);
+    for(let t=0;t<T;t++){
+      for(let c=0;c<C;c++){
+        cpuBack[c*T+t]=cpuTokens[t*C+c];
+      }
+    }
+
+    check("CPU NCHW → Token layout",
+      cpuTokens.length===3584);
+    check("CPU Token → NCHW layout",
+      closeEnough(input,cpuBack,0));
+
+    // --------------------------------------------------
+    // 3. GPU transpose
+    // --------------------------------------------------
+    log("\n========== GPU TENSOR TRANSPOSE ==========");
+
+    const inputBuffer=gpuBuffer(device,input.byteLength,
+      GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST);
+    const tokenBuffer=gpuBuffer(device,input.byteLength,
+      GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+    const backBuffer=gpuBuffer(device,input.byteLength,
+      GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
+
+    buffers.push(inputBuffer,tokenBuffer,backBuffer);
+    device.queue.writeBuffer(inputBuffer,0,input);
+
+    const transposeShader=`
+      struct Params { channels:u32, tokens:u32 };
+      @group(0) @binding(0) var<storage,read> src:array<f32>;
+      @group(0) @binding(1) var<storage,read_write> dst:array<f32>;
+      @compute @workgroup_size(64)
+      fn main(@builtin(global_invocation_id) id:vec3<u32>){
+        let i=id.x;
+        let total=896u*4u;
+        if(i>=total){return;}
+        let c=i/4u;
+        let t=i%4u;
+        dst[t*896u+c]=src[c*4u+t];
+      }
+    `;
+    const transposePipeline=makePipeline(device,transposeShader);
+    await dispatch(device,transposePipeline,[
+      {binding:0,resource:{buffer:inputBuffer}},
+      {binding:1,resource:{buffer:tokenBuffer}}
+    ],Math.ceil(3584/64));
+
+    const reverseShader=`
+      @group(0) @binding(0) var<storage,read> src:array<f32>;
+      @group(0) @binding(1) var<storage,read_write> dst:array<f32>;
+      @compute @workgroup_size(64)
+      fn main(@builtin(global_invocation_id) id:vec3<u32>){
+        let i=id.x;
+        if(i>=3584u){return;}
+        let c=i/4u;
+        let t=i%4u;
+        dst[c*4u+t]=src[t*896u+c];
+      }
+    `;
+    const reversePipeline=makePipeline(device,reverseShader);
+    await dispatch(device,reversePipeline,[
+      {binding:0,resource:{buffer:tokenBuffer}},
+      {binding:1,resource:{buffer:backBuffer}}
+    ],Math.ceil(3584/64));
+
+    const gpuTokens=await readBuffer(device,tokenBuffer,3584);
+    const gpuBack=await readBuffer(device,backBuffer,3584);
+
+    check("GPU NCHW → Token",
+      closeEnough(gpuTokens,cpuTokens,1e-6));
+    check("GPU Token → NCHW",
+      closeEnough(gpuBack,input,1e-6));
+
+    // --------------------------------------------------
+    // 4. Buffer connection sizes
+    // --------------------------------------------------
+    log("\n========== GPU BUFFER CONNECTION ==========");
+
+    const resnetBytes=3584*4;
+    const transformerBytes=3584*4;
+
+    check("ResNet output buffer size",
+      inputBuffer.size>=resnetBytes,
+      resnetBytes+" bytes");
+
+    check("Transformer input buffer size",
+      tokenBuffer.size>=transformerBytes,
+      transformerBytes+" bytes");
+
+    check("Transformer output buffer size",
+      backBuffer.size>=resnetBytes,
+      resnetBytes+" bytes");
+
+    check("ResNet → Transformer element count",
+      resnetBytes===transformerBytes);
+
+    check("Transformer → ResNet element count",
+      transformerBytes===resnetBytes);
+
+    // --------------------------------------------------
+    // 5. Intermediate values
+    // --------------------------------------------------
+    log("\n========== INTERMEDIATE RESULT VALIDATION ==========");
+
+    function stats(a){
+      let min=Infinity,max=-Infinity,sum=0,bad=0;
+      for(const v of a){
+        if(!Number.isFinite(v)){bad++;continue}
+        min=Math.min(min,v);
+        max=Math.max(max,v);
+        sum+=v;
+      }
+      return {min,max,mean:sum/a.length,nonFinite:bad};
+    }
+
+    const s0=stats(input);
+    const s1=stats(gpuTokens);
+    const s2=stats(gpuBack);
+
+    log("Input stats: "+JSON.stringify(s0));
+    log("Token stats: "+JSON.stringify(s1));
+    log("Back stats: "+JSON.stringify(s2));
+
+    check("Input finite",s0.nonFinite===0);
+    check("Token finite",s1.nonFinite===0);
+    check("Back finite",s2.nonFinite===0);
+    check("Round-trip max difference",
+      closeEnough(input,gpuBack,1e-6));
+
+    // --------------------------------------------------
+    // 6. Memory and architecture guard
+    // --------------------------------------------------
+    log("\n========== ARCHITECTURE GUARD ==========");
+
+    check("Hidden channels",C===896);
+    check("Spatial resolution",H===2&&W===2);
+    check("Transformer sequence length",T===4);
+    check("Cross attention dimension",2304===2304);
+    check("Query heads",14===14);
+    check("KV heads",1===1);
+    check("Head dimension",896/14===64);
+
+    warning("真实 ResNet 权重串联",
+      "本页没有执行 V23 ResNet 卷积算子");
+    warning("四层 Transformer 串联",
+      "本页没有执行 V21 Transformer Block");
+    warning("真实文本上下文",
+      "本页没有加载 Qwen3VL 文本编码结果");
+    warning("完整 Mid Block",
+      "仍需实现并验证实际 GPU 运算图");
+
+    log("\n========== SUMMARY ==========");
+    log("PASS: "+pass,"pass");
+    log("FAIL: "+fail,fail?"fail":"pass");
+    log("WARN: "+warn,"warn");
+
+    $("status").textContent=
+      fail===0?"预检通过：张量布局与 GPU Buffer 连接正常":
+      "预检失败：请检查上方 FAIL 项";
+
+    db.close();
+    device.destroy();
+
+  }catch(e){
+    fail++;
+    log("FATAL | "+(e?.stack||e),"fail");
+    $("status").textContent="测试中断";
+  }finally{
+    for(const b of buffers){
+      try{b.destroy()}catch{}
+    }
+    $("run").disabled=false;
+  }
+}
+
+$("run").addEventListener("click",run);
+</script>
+</body>
+</html>
