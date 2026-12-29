@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V27 Real Weight Audit</title>
+<style>
+:root{
+  --bg:#100f18;
+  --panel:#1b1926;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#67e8a5;
+  --red:#ff7777;
+  --text:#eeeaf5;
+  --muted:#aaa3b8;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:18px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h1{font-size:23px;color:var(--pink)}
+h2{font-size:16px;color:var(--violet)}
+.panel{
+  background:var(--panel);
+  border:1px solid #393247;
+  border-radius:13px;
+  padding:15px;
+  margin:13px 0;
+}
+button{
+  width:100%;
+  border:0;
+  border-radius:10px;
+  padding:15px;
+  background:var(--pink);
+  color:#241421;
+  font-weight:800;
+  font-size:16px;
+}
+.status{color:var(--green);font-weight:bold}
+.error{color:var(--red)}
+.muted{color:var(--muted);font-size:13px}
+pre{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  background:#0b0a10;
+  padding:12px;
+  border-radius:9px;
+  font-size:12px;
+  line-height:1.6;
+  max-height:65vh;
+  overflow:auto;
+}
+.badge{
+  display:inline-block;
+  padding:4px 8px;
+  margin:3px;
+  border-radius:6px;
+  background:#30283d;
+  color:var(--violet);
+  font-size:12px;
+}
+</style>
+</head>
+
+<body>
+
+<h1>DreamLite V27</h1>
+<p>真实模型权重结构审计</p>
+
+<div class="panel">
+  <div>检查内容</div>
+  <p>
+    <span class="badge">Conv In</span>
+    <span class="badge">Time Embedding</span>
+    <span class="badge">Text Projection</span>
+    <span class="badge">Down Block0</span>
+    <span class="badge">Sep Conv</span>
+  </p>
+  <p class="muted">
+    只读取本地 IndexedDB 中已导入的模型 Header。
+    不重新下载、不重新导入、不修改模型数据。
+  </p>
+  <button id="run">开始 V27 真实权重审计</button>
+</div>
+
+<div class="panel">
+  <h2>审计结果</h2>
+  <div id="status">等待开始</div>
+  <pre id="log">等待运行……</pre>
+</div>
+
+<script type="module">
+import {WebGPURuntime}
+from "./engine/webgpu-runtime.js";
+
+const $ = id => document.getElementById(id);
+
+const logBox = $("log");
+const statusBox = $("status");
+const button = $("run");
+
+let runtime = null;
+
+function log(message){
+  logBox.textContent += message + "\n";
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+function pass(message){
+  log("PASS | " + message);
+}
+
+function fail(message){
+  log("FAIL | " + message);
+}
+
+function section(message){
+  log("\n========== " + message + " ==========");
+}
+
+function assert(condition,message){
+  if(!condition) throw new Error(message);
+}
+
+function shapeText(shape){
+  return "[" + shape.join(",") + "]";
+}
+
+function getTensorEntries(header){
+  return Object.entries(header)
+    .filter(([name])=>name!=="__metadata__")
+    .map(([name,item])=>({
+      name,
+      dtype:item.dtype,
+      shape:item.shape,
+      offsets:item.data_offsets
+    }));
+}
+
+function findMatches(entries,patterns){
+  return entries.filter(item=>
+    patterns.some(pattern=>pattern.test(item.name))
+  );
+}
+
+function printEntries(title,entries){
+  section(title);
+  log("Tensor 数量：" + entries.length);
+
+  if(!entries.length){
+    log("未找到匹配 Tensor");
+    return;
+  }
+
+  for(const item of entries){
+    log(
+      item.name+
+      " | "+item.dtype+
+      " | "+shapeText(item.shape)
+    );
+  }
+}
+
+function checkExpected(entries,name,expectedShape){
+  const found=entries.find(item=>item.name===name);
+
+  if(!found){
+    fail("缺少 Tensor：" + name);
+    return false;
+  }
+
+  const actual=shapeText(found.shape);
+  const expected=shapeText(expectedShape);
+
+  if(actual!==expected){
+    fail(
+      name+
+      " | 实际 "+actual+
+      " | 预期 "+expected
+    );
+    return false;
+  }
+
+  pass(name+" "+actual);
+  return true;
+}
+
+async function main(){
+  button.disabled=true;
+  button.textContent="正在审计……";
+  logBox.textContent="";
+  statusBox.textContent="正在初始化";
+
+  let failures=0;
+
+  try{
+    section("DREAMLITE V27 REAL WEIGHT AUDIT");
+
+    assert(window.isSecureContext,
+      "当前不是 HTTPS 安全上下文");
+
+    pass("Secure Context");
+
+    assert(navigator.gpu,
+      "浏览器不支持 WebGPU");
+
+    pass("WebGPU API");
+
+    runtime=new WebGPURuntime();
+
+    const initialized=await runtime.init();
+
+    assert(initialized.success,
+      "Runtime 初始化失败");
+
+    pass("WebGPU Runtime 初始化");
+
+    log("IndexedDB 文件数量："+runtime.files.length);
+    log("IndexedDB 分块数量："+runtime.chunks.length);
+
+    const path="unet/diffusion_pytorch_model.safetensors";
+
+    const file=runtime.findFile(path);
+
+    assert(file,"找不到本地 UNet 文件");
+
+    pass("找到本地 UNet");
+
+    const model=await runtime.readHeader(path);
+
+    const entries=getTensorEntries(model.header);
+
+    log("UNet Tensor 总数："+entries.length);
+    log("UNet 文件大小："+file.actualSize);
+    log("Header 长度："+model.headerLength);
+
+    assert(entries.length>0,
+      "UNet Header 没有 Tensor");
+
+    pass("Safetensors Header 解析成功");
+
+    // Conv In
+    const convIn=findMatches(entries,[
+      /(^|\.)conv_in\./i
+    ]);
+
+    printEntries("01 CONV IN",convIn);
+
+    // Timestep embedding
+    const timeEmbedding=findMatches(entries,[
+      /time_embedding/i,
+      /time_emb_proj/i,
+      /time_proj/i
+    ]);
+
+    printEntries("02 TIME EMBEDDING",timeEmbedding);
+
+    // Text projection
+    const textProjection=findMatches(entries,[
+      /encoder_hid_proj/i,
+      /text_proj/i,
+      /text_projection/i
+    ]);
+
+    printEntries("03 TEXT PROJECTION",textProjection);
+
+    // Down Block 0
+    const down0=findMatches(entries,[
+      /down_blocks\.0\./i
+    ]);
+
+    printEntries("04 DOWN BLOCK 0",down0);
+
+    // Separable convolution
+    const separable=findMatches(entries,[
+      /sep_conv/i,
+      /depthwise/i,
+      /pointwise/i,
+      /conv1\.0/i,
+      /conv2\.0/i
+    ]);
+
+    printEntries("05 SEPARABLE CONV CANDIDATES",separable);
+
+    // ResNet and attention structure
+    const resnet=findMatches(entries,[
+      /down_blocks\.0\.resnets/i
+    ]);
+
+    printEntries("06 DOWN BLOCK 0 RESNET",resnet);
+
+    const attention=findMatches(entries,[
+      /down_blocks\.0\.attentions/i
+    ]);
+
+    printEntries("07 DOWN BLOCK 0 ATTENTION",attention);
+
+    // Required structure checks
+    section("STRUCTURE CHECK");
+
+    const required=[
+      {
+        label:"Conv In weight",
+        regex:/^conv_in\.weight$/,
+        shape:[256,4,3,3]
+      },
+      {
+        label:"Conv In bias",
+        regex:/^conv_in\.bias$/,
+        shape:[256]
+      }
+    ];
+
+    for(const item of required){
+      const found=entries.find(x=>item.regex.test(x.name));
+
+      if(!found){
+        failures++;
+        fail(item.label+" 不存在");
+        continue;
+      }
+
+      if(shapeText(found.shape)!==shapeText(item.shape)){
+        failures++;
+        fail(
+          item.label+
+          " shape="+shapeText(found.shape)+
+          " expected="+shapeText(item.shape)
+        );
+      }else{
+        pass(item.label+" "+shapeText(found.shape));
+      }
+    }
+
+    const hasTime=timeEmbedding.length>0;
+    const hasText=textProjection.length>0;
+    const hasDown=down0.length>0;
+
+    log("");
+    log("Time Embedding Tensor：" + timeEmbedding.length);
+    log("Text Projection Tensor：" + textProjection.length);
+    log("Down Block0 Tensor：" + down0.length);
+
+    if(!hasTime){
+      failures++;
+      fail("没有找到时间嵌入权重");
+    }
+
+    if(!hasText){
+      failures++;
+      fail("没有找到文本投影权重");
+    }
+
+    if(!hasDown){
+      failures++;
+      fail("没有找到 Down Block0 权重");
+    }
+
+    section("FINAL SUMMARY");
+
+    log("UNet Tensor："+entries.length);
+    log("Conv In："+convIn.length);
+    log("Time Embedding："+timeEmbedding.length);
+    log("Text Projection："+textProjection.length);
+    log("Down Block0："+down0.length);
+    log("Sep Conv Candidates："+separable.length);
+    log("结构检查失败："+failures);
+
+    if(failures===0){
+      pass("V27 基础结构检查完成");
+      statusBox.innerHTML=
+        '<span class="status">PASS | 基础结构检查通过</span>';
+    }else{
+      statusBox.innerHTML=
+        '<span class="error">检查发现 '+failures+
+        ' 项需要核对</span>';
+    }
+
+    log("");
+    log("注意：本版本只审计真实权重名称和形状。");
+    log("尚未执行真实 Timestep、文本投影或 UNet 前向计算。");
+
+  }catch(error){
+    statusBox.innerHTML=
+      '<span class="error">ERROR | '+error.message+'</span>';
+
+    log("");
+    log("ERROR | "+error.message);
+    log(error.stack||"");
+  }finally{
+    button.disabled=false;
+    button.textContent="重新执行审计";
+  }
+}
+
+button.addEventListener("click",main);
+</script>
+
+</body>
+</html>
