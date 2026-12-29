@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.2 Asset Inspector</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#201d2c;padding:16px;border-radius:13px;margin:14px 0}
+button{border:0;border-radius:9px;padding:13px;margin:5px 3px;background:#a78bfa;color:#171321;font-weight:bold}
+pre{white-space:pre-wrap;word-break:break-word;background:#11101a;padding:13px;border-radius:8px;font-size:12px;line-height:1.6}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V10.2 · Assets 深度检查</h2>
+
+<div class="card">
+<h3>检查模型存储结构</h3>
+<p class="small">
+只读取 studio-ai-model-library-v1 数据库中的 assets 表，
+不修改、不删除任何数据。
+</p>
+<button id="scan">开始深度检查</button>
+</div>
+
+<div class="card">
+<h3>检查报告</h3>
+<pre id="report">等待检查</pre>
+<button id="copy">复制报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const DB_NAME="studio-ai-model-library-v1";
+const STORE_NAME="assets";
+
+const $=id=>document.getElementById(id);
+const lines=[];
+
+function log(s){
+ lines.push(String(s));
+ $("report").textContent=lines.join("\n");
+}
+
+function sizeText(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(3)+" GiB";
+ if(n>=1024**2)return (n/1024**2).toFixed(2)+" MiB";
+ if(n>=1024)return (n/1024).toFixed(2)+" KiB";
+ return n+" bytes";
+}
+
+function typeName(v){
+ if(v===null)return "null";
+ if(v instanceof File)return "File";
+ if(v instanceof Blob)return "Blob";
+ if(v instanceof ArrayBuffer)return "ArrayBuffer";
+ if(ArrayBuffer.isView(v))return v.constructor.name;
+ if(Array.isArray(v))return "Array";
+ if(v instanceof Date)return "Date";
+ return typeof v==="object"?
+  (v.constructor?.name||"Object"):typeof v;
+}
+
+async function inspectBlob(blob,path){
+ let signature="无法读取";
+
+ try{
+  const a=new Uint8Array(
+   await blob.slice(0,16).arrayBuffer()
+  );
+
+  signature=Array.from(a)
+   .map(x=>x.toString(16).padStart(2,"0"))
+   .join(" ");
+
+  const zip=
+   a.length>=4&&
+   a[0]===0x50&&
+   a[1]===0x4b&&
+   (
+    (a[2]===0x03&&a[3]===0x04)||
+    (a[2]===0x05&&a[3]===0x06)||
+    (a[2]===0x07&&a[3]===0x08)
+   );
+
+  log("  二进制文件："+path);
+  log("  文件名："+(blob.name||"(无名称)"));
+  log("  MIME："+(blob.type||"(无类型)"));
+  log("  大小："+blob.size+" bytes ("+sizeText(blob.size)+")");
+  log("  文件头："+signature);
+  log("  ZIP签名："+(zip?"PASS":"NO"));
+
+ }catch(e){
+  log("  Blob读取错误："+e.message);
+ }
+}
+
+const visited=new WeakSet();
+let blobCount=0;
+let nodeCount=0;
+
+async function walk(value,path,depth){
+ if(depth>12){
+  log("  达到递归深度限制："+path);
+  return;
+ }
+
+ if(value===null||value===undefined){
+  log(path+" = "+String(value));
+  return;
+ }
+
+ nodeCount++;
+
+ if(value instanceof Blob){
+  blobCount++;
+  await inspectBlob(value,path);
+  return;
+ }
+
+ if(value instanceof ArrayBuffer){
+  blobCount++;
+  await inspectBlob(new Blob([value]),path);
+  return;
+ }
+
+ if(ArrayBuffer.isView(value)){
+  blobCount++;
+  await inspectBlob(
+   new Blob([value.buffer.slice(
+    value.byteOffset,
+    value.byteOffset+value.byteLength
+   )]),
+   path
+  );
+  return;
+ }
+
+ if(typeof value!=="object"){
+  let text=String(value);
+  if(text.length>180)text=text.slice(0,180)+"...";
+  log(path+" = "+text);
+  return;
+ }
+
+ if(visited.has(value)){
+  log(path+" = [循环引用]");
+  return;
+ }
+
+ visited.add(value);
+
+ if(Array.isArray(value)){
+  log(path+" = Array["+value.length+"]");
+  for(let i=0;i<value.length;i++){
+   await walk(value[i],path+"["+i+"]",depth+1);
+  }
+  return;
+ }
+
+ let keys;
+
+ try{
+  keys=Object.keys(value);
+ }catch(e){
+  log(path+" = [无法读取属性]");
+  return;
+ }
+
+ log(path+" = "+typeName(value)+
+     " {"+keys.join(", ")+"}");
+
+ for(const key of keys){
+  let child;
+
+  try{
+   child=value[key];
+  }catch(e){
+   log(path+"."+key+" = [读取失败]");
+   continue;
+  }
+
+  await walk(child,path+"."+key,depth+1);
+ }
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(DB_NAME);
+
+  req.onupgradeneeded=()=>{
+   req.transaction.abort();
+   reject(new Error("数据库不存在，已阻止新建"));
+  };
+
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+  req.onblocked=()=>reject(new Error("数据库被占用"));
+ });
+}
+
+function getAll(db){
+ return new Promise((resolve,reject)=>{
+  if(!db.objectStoreNames.contains(STORE_NAME)){
+   reject(new Error("找不到 assets 数据表"));
+   return;
+  }
+
+  const tx=db.transaction(STORE_NAME,"readonly");
+  const req=tx.objectStore(STORE_NAME).getAll();
+
+  req.onsuccess=()=>resolve(req.result||[]);
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+async function scan(){
+ lines.length=0;
+ blobCount=0;
+ nodeCount=0;
+
+ $("report").textContent="正在检查……";
+
+ log("========== DREAMLITE V10.2 ==========");
+ log("Origin："+location.origin);
+ log("Database："+DB_NAME);
+ log("Object Store："+STORE_NAME);
+ log("");
+
+ let db;
+
+ try{
+  db=await openDB();
+ }catch(e){
+  log("数据库打开失败："+e.message);
+  return;
+ }
+
+ try{
+  log("数据表："+[...db.objectStoreNames].join(", "));
+  log("");
+
+  const records=await getAll(db);
+
+  log("记录总数："+records.length);
+  log("");
+
+  for(let i=0;i<records.length;i++){
+   log("========== RECORD "+i+" ==========");
+   await walk(records[i],"record["+i+"]",0);
+   log("");
+  }
+
+  log("========== SUMMARY ==========");
+  log("记录数："+records.length);
+  log("扫描节点："+nodeCount);
+  log("发现二进制对象："+blobCount);
+  log("检查完成");
+
+ }catch(e){
+  log("扫描异常："+e.message);
+ }finally{
+  db.close();
+ }
+}
+
+$("scan").onclick=async()=>{
+ $("scan").disabled=true;
+ try{
+  await scan();
+ }finally{
+  $("scan").disabled=false;
+ }
+};
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   $("report").textContent
+  );
+  alert("报告已复制");
+ }catch(e){
+  alert("请长按报告手动复制");
+ }
+};
+</script>
+</body>
+</html>
