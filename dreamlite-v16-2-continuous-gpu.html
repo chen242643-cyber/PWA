@@ -1,0 +1,957 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V16.2 Continuous GPU</title>
+<style>
+:root{
+--bg:#100f18;--panel:#1d1a29;--pink:#ff83bd;
+--violet:#a78bfa;--green:#63e6a5;--red:#ff687d;
+--yellow:#ffd479;--muted:#aaa2b8
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:16px;background:var(--bg);color:#f5f1fa;
+font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:900px;margin:auto}
+h1{color:var(--pink);font-size:23px}
+.card{
+background:var(--panel);border:1px solid #393447;
+border-radius:14px;padding:15px;margin:13px 0
+}
+button{
+width:100%;padding:15px;border:0;border-radius:10px;
+background:linear-gradient(100deg,var(--pink),var(--violet));
+font-weight:800;font-size:15px;color:#17121f
+}
+button:disabled{opacity:.45}
+.grid{display:grid;grid-template-columns:repeat(2,1fr);gap:9px}
+.stat{background:#292536;padding:12px;border-radius:9px;font-size:12px}
+.stat b{display:block;color:var(--pink);font-size:15px;margin-top:5px}
+.progress{height:9px;background:#393447;border-radius:10px;overflow:hidden;margin:12px 0}
+.bar{height:100%;width:0%;background:linear-gradient(90deg,var(--pink),var(--violet))}
+.log{
+height:600px;overflow:auto;background:#0b0a10;padding:12px;
+border-radius:9px;font:11px/1.7 monospace;
+white-space:pre-wrap;overflow-wrap:anywhere
+}
+.green{color:var(--green)}
+.red{color:var(--red)}
+.yellow{color:var(--yellow)}
+.muted{color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+<h1>DreamLite V16.2</h1>
+<div class="muted">CONTINUOUS GPU COMPUTE · SINGLE PASS · CPU REFERENCE</div>
+
+<div class="card">
+<div class="grid">
+<div class="stat">模型<b id="model">等待检测</b></div>
+<div class="stat">GPU<b id="gpu">等待检测</b></div>
+<div class="stat">IndexedDB<b id="db">等待检测</b></div>
+<div class="stat">连续运算<b id="chain">等待测试</b></div>
+</div>
+</div>
+
+<div class="card">
+<div id="status">初始化完成</div>
+<div class="progress"><div id="bar" class="bar"></div></div>
+<div id="percent" class="muted">0%</div>
+</div>
+
+<div class="card">
+<button id="start">开始 V16.2 连续 GPU 验证</button>
+</div>
+
+<div class="card">
+<b>V16.2 连续 GPU 运算报告</b>
+<div id="log" class="log"></div>
+</div>
+</main>
+
+<script>
+"use strict";
+
+/* ================= CONFIG ================= */
+
+const DB_NAME="dreamlite-chunk-store-v1";
+const JOB="b534cec0e6ffe71d2f9787175293a12a4757318a0eb96acd2bfcc2aceb3f9236";
+const FILE_PATH="unet/diffusion_pytorch_model.safetensors";
+
+const FILE_SIZE=780074688;
+const HEADER_SIZE=137904;
+const CHUNK_SIZE=8*1024*1024;
+
+const PREFIX="down_blocks.0.resnets.0.";
+
+const H=8,W=8,N=64,C=256,M=512,G=32;
+const TIME_DIM=1024,EPS=1e-5;
+
+const $=id=>document.getElementById(id);
+
+let db=null,device=null,chunks=[],tensors=new Map();
+let dataStart=0;
+let resources=[];
+let passed=0,failed=0;
+let uncapturedErrors=[];
+
+/* ================= UI ================= */
+
+function log(s,type=""){
+const e=document.createElement("div");
+e.textContent=new Date().toLocaleTimeString()+" | "+s;
+e.className=type;
+$("log").appendChild(e);
+$("log").scrollTop=$("log").scrollHeight;
+}
+
+function status(s){$("status").textContent=s}
+
+function progress(v,s){
+$("bar").style.width=v+"%";
+$("percent").textContent=v.toFixed(1)+"% · "+s;
+}
+
+function pass(name,detail){
+passed++;
+log("PASS | "+name+" | "+detail,"green");
+}
+
+function fail(name,detail){
+failed++;
+log("FAIL | "+name+" | "+detail,"red");
+}
+
+function assert(v,s){
+if(!v)throw Error(s);
+}
+
+/* ================= INDEXED DB ================= */
+
+function openDB(){
+return new Promise((resolve,reject)=>{
+const r=indexedDB.open(DB_NAME);
+r.onsuccess=()=>resolve(r.result);
+r.onerror=()=>reject(r.error);
+r.onupgradeneeded=()=>{
+try{r.transaction.abort()}catch(e){}
+reject(Error("数据库不存在"));
+};
+});
+}
+
+function getAll(store){
+return new Promise((resolve,reject)=>{
+assert(db.objectStoreNames.contains(store),"缺少仓库："+store);
+const tx=db.transaction(store,"readonly");
+const r=tx.objectStore(store).getAll();
+r.onsuccess=()=>resolve(r.result||[]);
+r.onerror=()=>reject(r.error);
+tx.onerror=()=>reject(tx.error);
+});
+}
+
+function prepareChunks(records,file){
+const a=records.filter(x=>x.fileId===file.id)
+.sort((x,y)=>Number(x.index)-Number(y.index));
+
+assert(a.length===93,"UNet 分块数量错误："+a.length);
+
+let total=0;
+for(let i=0;i<a.length;i++){
+assert(Number(a[i].index)===i,"分块索引错误："+i);
+assert(a[i].blob instanceof Blob,"分块不是 Blob："+i);
+
+const expected=i===92
+?FILE_SIZE-92*CHUNK_SIZE:CHUNK_SIZE;
+
+assert(a[i].blob.size===expected,"分块大小错误："+i);
+total+=a[i].blob.size;
+}
+assert(total===FILE_SIZE,"文件总大小错误");
+return a;
+}
+
+async function readRange(start,length){
+assert(start>=0&&length>=0&&start+length<=FILE_SIZE,"读取范围错误");
+
+const end=start+length;
+const out=new Uint8Array(length);
+let copied=0;
+
+for(let i=0;i<chunks.length;i++){
+const base=i*CHUNK_SIZE;
+const limit=base+chunks[i].blob.size;
+if(limit<=start)continue;
+if(base>=end)break;
+
+const a=Math.max(start,base);
+const b=Math.min(limit,end);
+
+const raw=await chunks[i].blob.slice(
+a-base,b-base
+).arrayBuffer();
+
+out.set(new Uint8Array(raw),a-start);
+copied+=b-a;
+}
+
+assert(copied===length,"分块读取不完整");
+return out;
+}
+
+/* ================= SAFETENSORS ================= */
+
+async function parseHeader(){
+const first=await readRange(0,8);
+const len=Number(new DataView(first.buffer).getBigUint64(0,true));
+
+assert(len===HEADER_SIZE,"Header 长度错误");
+
+const raw=await readRange(8,len);
+return JSON.parse(new TextDecoder().decode(raw));
+}
+
+function parseTensors(header){
+let count=0,params=0n;
+
+for(const [name,t] of Object.entries(header)){
+if(name==="__metadata__")continue;
+
+assert(Array.isArray(t.shape),"Shape 错误："+name);
+assert(Array.isArray(t.data_offsets),"Offset 错误："+name);
+
+const elements=t.shape.reduce((a,b)=>a*BigInt(b),1n);
+const bytes=Number(t.data_offsets[1])-Number(t.data_offsets[0]);
+
+assert(t.dtype==="BF16","非 BF16 Tensor："+name);
+assert(BigInt(bytes)===elements*2n,"Tensor 长度错误："+name);
+
+tensors.set(name,{...t,elements,bytes});
+count++;
+params+=elements;
+}
+
+assert(count===1075,"Tensor 数量错误："+count);
+assert(params===389968388n,"参数总量错误："+params);
+
+return{count,params};
+}
+
+function getTensor(name,shape){
+const full=PREFIX+name;
+const t=tensors.get(full);
+assert(t,"缺少权重："+full);
+assert(JSON.stringify(t.shape)===JSON.stringify(shape),
+"Shape 不匹配："+full);
+return t;
+}
+
+async function readWeight(t){
+const raw=await readRange(
+dataStart+Number(t.data_offsets[0]),t.bytes
+);
+
+const dv=new DataView(raw.buffer,raw.byteOffset,raw.byteLength);
+const out=new Float32Array(Number(t.elements));
+const f=new DataView(new ArrayBuffer(4));
+
+for(let i=0;i<out.length;i++){
+const bits=dv.getUint16(i*2,true);
+f.setUint32(0,bits<<16,true);
+out[i]=f.getFloat32(0,true);
+assert(Number.isFinite(out[i]),"权重数值异常");
+}
+return out;
+}
+
+/* ================= CPU REFERENCE ================= */
+
+function seeded(length,seed){
+const a=new Float32Array(length);
+let s=seed>>>0;
+for(let i=0;i<length;i++){
+s=(Math.imul(1664525,s)+1013904223)>>>0;
+a[i]=(s/4294967296-.5)*.1;
+}
+return a;
+}
+
+function silu(x){
+const y=new Float32Array(x.length);
+for(let i=0;i<x.length;i++)y[i]=x[i]/(1+Math.exp(-x[i]));
+return y;
+}
+
+function normCPU(x,w,b,ch){
+const y=new Float32Array(x.length);
+const per=ch/G,count=N*per;
+
+for(let g=0;g<G;g++){
+let sum=0,sq=0;
+
+for(let n=0;n<N;n++){
+for(let j=0;j<per;j++){
+const v=x[n*ch+g*per+j];
+sum+=v;sq+=v*v;
+}
+}
+
+const mean=sum/count;
+const variance=Math.max(0,sq/count-mean*mean);
+const inv=1/Math.sqrt(variance+EPS);
+
+for(let n=0;n<N;n++){
+for(let j=0;j<per;j++){
+const c=g*per+j,i=n*ch+c;
+const z=(x[i]-mean)*inv*w[c]+b[c];
+y[i]=z/(1+Math.exp(-z));
+}
+}
+}
+return y;
+}
+
+function depthCPU(x,k,ch){
+const y=new Float32Array(x.length);
+
+for(let py=0;py<H;py++){
+for(let px=0;px<W;px++){
+for(let c=0;c<ch;c++){
+let sum=0;
+for(let ky=0;ky<3;ky++){
+for(let kx=0;kx<3;kx++){
+const iy=py+ky-1,ix=px+kx-1;
+if(iy>=0&&iy<H&&ix>=0&&ix<W){
+sum+=x[(iy*W+ix)*ch+c]*k[c*9+ky*3+kx];
+}
+}
+}
+y[(py*W+px)*ch+c]=sum;
+}
+}
+}
+return y;
+}
+
+function pointCPU(x,k,ic,oc){
+const y=new Float32Array(N*oc);
+for(let n=0;n<N;n++){
+for(let o=0;o<oc;o++){
+let sum=0;
+for(let c=0;c<ic;c++)sum+=x[n*ic+c]*k[o*ic+c];
+y[n*oc+o]=sum;
+}
+}
+return y;
+}
+
+function linearCPU(x,w,b,ic,oc){
+const y=new Float32Array(oc);
+for(let o=0;o<oc;o++){
+let sum=b[o];
+for(let i=0;i<ic;i++)sum+=x[i]*w[o*ic+i];
+y[o]=sum;
+}
+return y;
+}
+
+function addCPU(x,t,ch){
+const y=new Float32Array(x.length);
+for(let i=0;i<x.length;i++)y[i]=x[i]+t[i%ch];
+return y;
+}
+
+function residualCPU(x,z){
+const y=new Float32Array(x.length);
+for(let i=0;i<x.length;i++)y[i]=x[i]+z[i];
+return y;
+}
+
+function compare(a,b){
+let max=0,sq=0,mismatch=0,first=-1;
+
+if(a.length!==b.length){
+return{max:Infinity,rmse:Infinity,mismatch:Math.max(a.length,b.length),first:-1};
+}
+
+for(let i=0;i<a.length;i++){
+const e=Math.abs(a[i]-b[i]);
+if(e>max)max=e;
+sq+=e*e;
+if(e>0.0001+Math.abs(a[i])*0.001){
+mismatch++;
+if(first<0)first=i;
+}
+}
+return{max,rmse:Math.sqrt(sq/a.length),mismatch,first};
+}
+
+/* ================= GPU RESOURCES ================= */
+
+function keep(b){resources.push(b);return b}
+
+function upload(x){
+const b=keep(device.createBuffer({
+size:Math.max(4,Math.ceil(x.byteLength/4)*4),
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST
+}));
+device.queue.writeBuffer(b,0,x);
+return b;
+}
+
+function makeOutput(count){
+return keep(device.createBuffer({
+size:count*4,
+usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+}));
+}
+
+function makeUniform(v){
+const b=keep(device.createBuffer({
+size:16,
+usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST
+}));
+device.queue.writeBuffer(b,0,new Uint32Array(v));
+return b;
+}
+
+function makePipeline(code,buffers){
+const module=device.createShaderModule({code});
+const p=device.createComputePipeline({
+layout:"auto",
+compute:{module,entryPoint:"main"}
+});
+const bg=device.createBindGroup({
+layout:p.getBindGroupLayout(0),
+entries:buffers.map((b,i)=>({
+binding:i,resource:{buffer:b}
+}))
+});
+return{p,bg};
+}
+
+function operation(code,buffers,count,groups,uniformValues){
+const out=makeOutput(count);
+const list=[...buffers,out];
+if(uniformValues)list.push(makeUniform(uniformValues));
+const q=makePipeline(code,list);
+return{out,p:q.p,bg:q.bg,groups,count};
+}
+
+/* ================= WGSL ================= */
+
+const SH={
+
+norm:`
+struct P{h:u32,w:u32,c:u32,g:u32};
+@group(0)@binding(0)var<storage,read>X:array<f32>;
+@group(0)@binding(1)var<storage,read>W:array<f32>;
+@group(0)@binding(2)var<storage,read>B:array<f32>;
+@group(0)@binding(3)var<storage,read_write>Y:array<f32>;
+@group(0)@binding(4)var<uniform>U:P;
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id)id:vec3<u32>){
+let g=id.x;if(g>=U.g){return;}
+let per=U.c/U.g;let count=U.h*U.w*per;
+var sum=0.0;var sq=0.0;
+for(var n=0u;n<U.h*U.w;n++){
+for(var j=0u;j<per;j++){
+let v=X[n*U.c+g*per+j];sum+=v;sq+=v*v;
+}}
+let mean=sum/f32(count);
+let variance=max(0.0,sq/f32(count)-mean*mean);
+let inv=inverseSqrt(variance+0.00001);
+for(var n=0u;n<U.h*U.w;n++){
+for(var j=0u;j<per;j++){
+let c=g*per+j;let i=n*U.c+c;
+let z=(X[i]-mean)*inv*W[c]+B[c];
+Y[i]=z/(1.0+exp(-z));
+}}
+}`,
+
+depth:`
+struct P{h:u32,w:u32,c:u32,z:u32};
+@group(0)@binding(0)var<storage,read>X:array<f32>;
+@group(0)@binding(1)var<storage,read>K:array<f32>;
+@group(0)@binding(2)var<storage,read_write>Y:array<f32>;
+@group(0)@binding(3)var<uniform>U:P;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id)id:vec3<u32>){
+let i=id.x;if(i>=U.h*U.w*U.c){return;}
+let c=i%U.c;let p=i/U.c;let x=p%U.w;let y=p/U.w;
+var sum=0.0;
+for(var ky=0u;ky<3u;ky++){
+for(var kx=0u;kx<3u;kx++){
+let ix=i32(x)+i32(kx)-1;
+let iy=i32(y)+i32(ky)-1;
+if(ix>=0&&iy>=0&&ix<i32(U.w)&&iy<i32(U.h)){
+let q=(u32(iy)*U.w+u32(ix))*U.c+c;
+sum+=X[q]*K[c*9u+ky*3u+kx];
+}}
+}
+Y[i]=sum;
+}`,
+
+point:`
+struct P{n:u32,ic:u32,oc:u32,z:u32};
+@group(0)@binding(0)var<storage,read>X:array<f32>;
+@group(0)@binding(1)var<storage,read>K:array<f32>;
+@group(0)@binding(2)var<storage,read_write>Y:array<f32>;
+@group(0)@binding(3)var<uniform>U:P;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id)id:vec3<u32>){
+let i=id.x;if(i>=U.n*U.oc){return;}
+let n=i/U.oc;let o=i%U.oc;var sum=0.0;
+for(var c=0u;c<U.ic;c++){sum+=X[n*U.ic+c]*K[o*U.ic+c];}
+Y[i]=sum;
+}`,
+
+silu:`
+@group(0)@binding(0)var<storage,read>X:array<f32>;
+@group(0)@binding(1)var<storage,read_write>Y:array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id)id:vec3<u32>){
+let i=id.x;if(i<1024u){Y[i]=X[i]/(1.0+exp(-X[i]));}
+}`,
+
+linear:`
+struct P{i:u32,o:u32,a:u32,b:u32};
+@group(0)@binding(0)var<storage,read>X:array<f32>;
+@group(0)@binding(1)var<storage,read>W:array<f32>;
+@group(0)@binding(2)var<storage,read>B:array<f32>;
+@group(0)@binding(3)var<storage,read_write>Y:array<f32>;
+@group(0)@binding(4)var<uniform>U:P;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id)id:vec3<u32>){
+let o=id.x;if(o>=U.o){return;}
+var sum=B[o];
+for(var i=0u;i<U.i;i++){sum+=X[i]*W[o*U.i+i];}
+Y[o]=sum;
+}`,
+
+add:`
+struct P{n:u32,c:u32,a:u32,b:u32};
+@group(0)@binding(0)var<storage,read>X:array<f32>;
+@group(0)@binding(1)var<storage,read>T:array<f32>;
+@group(0)@binding(2)var<storage,read_write>Y:array<f32>;
+@group(0)@binding(3)var<uniform>U:P;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id)id:vec3<u32>){
+let i=id.x;if(i<U.n*U.c){Y[i]=X[i]+T[i%U.c];}
+}`,
+
+residual:`
+struct P{n:u32,c:u32,a:u32,b:u32};
+@group(0)@binding(0)var<storage,read>X:array<f32>;
+@group(0)@binding(1)var<storage,read>Z:array<f32>;
+@group(0)@binding(2)var<storage,read_write>Y:array<f32>;
+@group(0)@binding(3)var<uniform>U:P;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id)id:vec3<u32>){
+let i=id.x;if(i<U.n*U.c){Y[i]=X[i]+Z[i];}
+}`
+};
+
+/* ================= SINGLE PASS ================= */
+
+function runSinglePass(ops){
+const encoder=device.createCommandEncoder({
+label:"DreamLite V16.2 continuous compute"
+});
+
+const pass=encoder.beginComputePass({
+label:"All 10 ResNet operations in one pass"
+});
+
+for(let i=0;i<ops.length;i++){
+const op=ops[i];
+pass.setPipeline(op.p);
+pass.setBindGroup(0,op.bg);
+pass.dispatchWorkgroups(op.groups);
+}
+
+pass.end();
+
+device.queue.submit([encoder.finish()]);
+return device.queue.onSubmittedWorkDone();
+}
+
+async function readFinal(buf,count){
+const size=count*4;
+
+const read=keep(device.createBuffer({
+size,
+usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+}));
+
+const enc=device.createCommandEncoder();
+enc.copyBufferToBuffer(buf,0,read,0,size);
+device.queue.submit([enc.finish()]);
+
+await read.mapAsync(GPUMapMode.READ);
+const result=new Float32Array(read.getMappedRange().slice(0));
+read.unmap();
+
+return result;
+}
+
+/* ================= MAIN ================= */
+
+async function execute(){
+$("log").textContent="";
+passed=0;failed=0;resources=[];
+uncapturedErrors=[];
+
+try{
+log("========== DREAMLITE V16.2 ==========");
+log("连续 GPU 运算验证开始");
+
+assert(window.isSecureContext,"不是安全上下文");
+assert(navigator.gpu,"浏览器没有 WebGPU");
+
+status("连接现有模型数据库");
+db=await openDB();
+
+const files=await getAll("files");
+const records=await getAll("chunks");
+
+const file=files.find(f=>{
+const p=String(f.relativePath||f.name||"").replace(/^\/+/,"");
+return f.jobId===JOB&&(p===FILE_PATH||p.endsWith("/"+FILE_PATH));
+});
+
+assert(file,"找不到 UNet 文件");
+
+chunks=prepareChunks(records,file);
+pass("IndexedDB","数据库打开成功");
+pass("UNet 分块","93/93");
+$("db").textContent="连接成功";
+
+status("解析模型 Header");
+const header=await parseHeader();
+dataStart=8+HEADER_SIZE;
+
+const info=parseTensors(header);
+pass("Safetensors Header",info.count+" Tensor");
+pass("模型参数量",info.params.toLocaleString());
+
+/* Load real weights */
+
+const specs={
+n1w:["norm1.weight",[256]],
+n1b:["norm1.bias",[256]],
+d1:["conv1.depthwise.weight",[256,1,3,3]],
+p1:["conv1.pointwise.weight",[512,256,1,1]],
+tw:["time_emb_proj.weight",[512,1024]],
+tb:["time_emb_proj.bias",[512]],
+n2w:["norm2.weight",[512]],
+n2b:["norm2.bias",[512]],
+d2:["conv2.depthwise.weight",[512,1,3,3]],
+p2:["conv2.pointwise.weight",[256,512,1,1]]
+};
+
+const weights={};
+let wi=0;
+
+for(const [key,[name,shape]] of Object.entries(specs)){
+const t=getTensor(name,shape);
+t.name=PREFIX+name;
+weights[key]=await readWeight(t);
+wi++;
+progress(5+wi*2,"加载真实权重 "+wi+"/10");
+}
+
+pass("真实 ResNet BF16 权重","10/10");
+pass("BF16 → FP32","转换完成");
+
+/* CPU reference chain */
+
+status("计算 CPU 参考链");
+
+const input=seeded(N*C,12345);
+const time=seeded(TIME_DIM,9876);
+
+const cpu={};
+
+cpu.norm1=normCPU(input,weights.n1w,weights.n1b,C);
+cpu.depth1=depthCPU(cpu.norm1,weights.d1,C);
+cpu.point1=pointCPU(cpu.depth1,weights.p1,C,M);
+
+cpu.timeSilu=silu(time);
+cpu.timeLinear=linearCPU(cpu.timeSilu,weights.tw,weights.tb,TIME_DIM,M);
+
+cpu.timeAdd=addCPU(cpu.point1,cpu.timeLinear,M);
+cpu.norm2=normCPU(cpu.timeAdd,weights.n2w,weights.n2b,M);
+cpu.depth2=depthCPU(cpu.norm2,weights.d2,M);
+cpu.point2=pointCPU(cpu.depth2,weights.p2,M,C);
+cpu.residual=residualCPU(input,cpu.point2);
+
+pass("CPU 参考链","10 个阶段完成");
+
+/* WebGPU device */
+
+status("创建 GPU Device");
+
+const adapter=await navigator.gpu.requestAdapter({
+powerPreference:"high-performance"
+});
+
+assert(adapter,"无法创建 GPU Adapter");
+
+device=await adapter.requestDevice();
+
+device.addEventListener("uncapturederror",e=>{
+uncapturedErrors.push(String(e.error?.message||e.error));
+});
+
+device.lost.then(info=>{
+log("GPU DEVICE LOST | "+info.reason+" | "+info.message,"red");
+});
+
+$("gpu").textContent="已连接";
+pass("WebGPU Device","创建成功");
+
+/* Upload all inputs and weights */
+
+status("上传 GPU Buffer");
+
+const X=upload(input);
+const T=upload(time);
+
+const N1W=upload(weights.n1w);
+const N1B=upload(weights.n1b);
+const D1W=upload(weights.d1);
+const P1W=upload(weights.p1);
+
+const TW=upload(weights.tw);
+const TB=upload(weights.tb);
+
+const N2W=upload(weights.n2w);
+const N2B=upload(weights.n2b);
+const D2W=upload(weights.d2);
+const P2W=upload(weights.p2);
+
+pass("GPU 权重上传","全部 10 组权重");
+
+/* Build 10 operations.
+   GPU output of each operation is passed directly
+   into the next operation. No intermediate CPU readback.
+*/
+
+status("构建连续 GPU 运算链");
+
+const ops=[];
+
+/* 01 Norm1 */
+const op1=operation(
+SH.norm,[X,N1W,N1B],N*C,G,[H,W,C,G]
+);
+ops.push(op1);
+
+/* 02 Depthwise Conv1 */
+const op2=operation(
+SH.depth,[op1.out,D1W],N*C,Math.ceil(N*C/64),[H,W,C,0]
+);
+ops.push(op2);
+
+/* 03 Pointwise Conv1 */
+const op3=operation(
+SH.point,[op2.out,P1W],N*M,Math.ceil(N*M/64),[N,C,M,0]
+);
+ops.push(op3);
+
+/* 04 Time SiLU */
+const opT=operation(
+SH.silu,[T],TIME_DIM,Math.ceil(TIME_DIM/64),null
+);
+ops.push(opT);
+
+/* 05 Time Linear */
+const opTL=operation(
+SH.linear,[opT.out,TW,TB],M,Math.ceil(M/64),[TIME_DIM,M,0,0]
+);
+ops.push(opTL);
+
+/* 06 Time Add */
+const op4=operation(
+SH.add,[op3.out,opTL.out],N*M,Math.ceil(N*M/64),[N,M,0,0]
+);
+ops.push(op4);
+
+/* 07 Norm2 */
+const op5=operation(
+SH.norm,[op4.out,N2W,N2B],N*M,G,[H,W,M,G]
+);
+ops.push(op5);
+
+/* 08 Depthwise Conv2 */
+const op6=operation(
+SH.depth,[op5.out,D2W],N*M,Math.ceil(N*M/64),[H,W,M,0]
+);
+ops.push(op6);
+
+/* 09 Pointwise Conv2 */
+const op7=operation(
+SH.point,[op6.out,P2W],N*C,Math.ceil(N*C/64),[N,M,C,0]
+);
+ops.push(op7);
+
+/* 10 Residual */
+const op8=operation(
+SH.residual,[X,op7.out],N*C,Math.ceil(N*C/64),[N,C,0,0]
+);
+ops.push(op8);
+
+pass("GPU 连续运算链","10 个 Compute Pipeline 已构建");
+progress(55,"连续运算链准备完成");
+
+/* Execute one single compute pass */
+
+status("执行单个 Compute Pass：10 个算子连续运算");
+
+log("========== SINGLE COMPUTE PASS ==========");
+log("Dispatch count: "+ops.length);
+log("中间结果：GPU Buffer 直接传递");
+log("中间 CPU Readback：0");
+log("最终 GPU Readback：1");
+
+await runSinglePass(ops);
+
+pass("GPU Queue Submission","单次提交完成");
+progress(75,"GPU 连续计算已完成");
+
+/* Only read final result */
+
+status("读取最终 GPU 输出");
+
+const gpuFinal=await readFinal(op8.out,N*C);
+
+pass("最终 GPU Readback","16384 elements");
+progress(85,"最终结果读取完成");
+
+/* Compare */
+
+status("CPU / GPU 完整链对照");
+
+const result=compare(cpu.residual,gpuFinal);
+
+log("========== FINAL NUMERIC COMPARISON ==========");
+
+log("Max Error: "+result.max.toExponential(8));
+log("RMSE: "+result.rmse.toExponential(8));
+log("Mismatch: "+result.mismatch);
+log("First Mismatch Index: "+result.first);
+
+if(result.first>=0){
+log("CPU Value: "+cpu.residual[result.first]);
+log("GPU Value: "+gpuFinal[result.first]);
+}
+
+const numericPass=result.mismatch===0;
+if(numericPass){
+pass("连续 GPU / CPU 数值对照","Mismatch=0");
+}else{
+fail("连续 GPU / CPU 数值对照",
+"Mismatch="+result.mismatch+" Max Error="+result.max);
+}
+
+/* Device error checks */
+
+if(uncapturedErrors.length===0){
+pass("GPU Uncaptured Errors","0");
+}else{
+fail("GPU Uncaptured Errors",uncapturedErrors.join(" | "));
+}
+
+const deviceLost=await Promise.race([
+device.lost.then(()=>true),
+new Promise(resolve=>setTimeout(()=>resolve(false),100))
+]);
+
+if(!deviceLost){
+pass("GPU Device Lost","NO");
+}else{
+fail("GPU Device Lost","设备已丢失");
+}
+
+/* Final report */
+
+log("========== V16.2 FINAL REPORT ==========");
+
+log("PASS: "+passed);
+log("FAIL: "+failed);
+
+if(numericPass&&uncapturedErrors.length===0&&!deviceLost){
+log("RESULT: CONTINUOUS GPU COMPUTE PASSED","green");
+$("chain").textContent="连续计算通过";
+$("model").textContent="算子链通过";
+status("V16.2 连续 GPU 验证通过");
+}else{
+log("RESULT: CONTINUOUS GPU COMPUTE FAILED","red");
+$("chain").textContent="发现问题";
+$("model").textContent="需要诊断";
+status("V16.2 连续 GPU 验证发现异常");
+}
+
+log("真实 UNet 激活输入：尚未接入","yellow");
+log("Down Block Attention：尚未接入","yellow");
+log("完整 Down Block：尚未完成","yellow");
+log("Qwen3VL 文本编码：尚未接通","yellow");
+log("FlowMatch Scheduler：尚未接通","yellow");
+log("VAE 图像解码：尚未完成","yellow");
+
+progress(100,"诊断结束");
+
+}catch(e){
+failed++;
+log("FATAL | "+(e.stack||e.message),"red");
+log("========== V16.2 FINAL REPORT ==========");
+log("PASS: "+passed);
+log("FAIL: "+failed);
+status("测试失败："+e.message);
+$("chain").textContent="测试失败";
+$("model").textContent="异常";
+
+}finally{
+for(const b of resources){
+try{b.destroy()}catch(e){}
+}
+resources=[];
+
+if(device){
+try{device.destroy()}catch(e){}
+device=null;
+}
+log("GPU buffers released");
+}
+}
+
+/* ================= START ================= */
+
+$("start").addEventListener("click",async()=>{
+$("start").disabled=true;
+$("start").textContent="正在执行 V16.2……";
+
+try{
+await execute();
+}finally{
+$("start").disabled=false;
+$("start").textContent="重新运行 V16.2";
+}
+});
+
+log("DreamLite V16.2 JavaScript 初始化成功","green");
+log("Single Compute Pass 模式已启用","green");
+
+</script>
+</body>
+</html>
