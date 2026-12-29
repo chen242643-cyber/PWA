@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>DreamLite V17 Runtime Integration</title>
+<style>
+*{box-sizing:border-box}
+body{
+  margin:0;padding:18px;
+  background:#10131c;color:#e8edf7;
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h2{font-size:20px}
+button{
+  width:100%;padding:15px;margin:12px 0;
+  border:0;border-radius:12px;
+  background:#8b5cf6;color:white;
+  font-size:16px;font-weight:bold;
+}
+#log{
+  white-space:pre-wrap;word-break:break-word;
+  background:#080b12;border:1px solid #293247;
+  border-radius:12px;padding:14px;
+  font-size:12px;line-height:1.7;
+  min-height:260px;
+}
+.pass{color:#4ade80}
+.fail{color:#fb7185}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V17 · Runtime Integration</h2>
+<p>真实模型权重读取、GPU上传、GPU计算和CPU对照。</p>
+
+<button id="start">开始完整检测</button>
+<div id="log">等待开始……</div>
+
+<script type="module">
+import {WebGPURuntime}
+from "./engine/webgpu-runtime.js";
+
+const logBox=document.getElementById("log");
+const startButton=document.getElementById("start");
+
+let runtime=null;
+let pass=0;
+let fail=0;
+
+function log(message,type=""){
+  const line=document.createElement("div");
+  line.textContent=message;
+  if(type)line.className=type;
+  logBox.appendChild(line);
+  console.log(message);
+}
+
+function check(name,condition,detail=""){
+  if(condition){
+    pass++;
+    log("PASS | "+name+(detail?" | "+detail:""),"pass");
+  }else{
+    fail++;
+    log("FAIL | "+name+(detail?" | "+detail:""),"fail");
+  }
+}
+
+function assert(condition,message){
+  if(!condition)throw new Error(message);
+}
+
+async function gpuRealWeightTest(device,data){
+  const input=new Float32Array(data.length);
+  input.set(data);
+
+  const inputBuffer=device.createBuffer({
+    size:input.byteLength,
+    usage:GPUBufferUsage.STORAGE|
+          GPUBufferUsage.COPY_DST
+  });
+
+  const outputBuffer=device.createBuffer({
+    size:input.byteLength,
+    usage:GPUBufferUsage.STORAGE|
+          GPUBufferUsage.COPY_SRC
+  });
+
+  const readBuffer=device.createBuffer({
+    size:input.byteLength,
+    usage:GPUBufferUsage.COPY_DST|
+          GPUBufferUsage.MAP_READ
+  });
+
+  try{
+    device.queue.writeBuffer(inputBuffer,0,input);
+
+    const shader=`
+      @group(0) @binding(0)
+      var<storage,read> input:array<f32>;
+
+      @group(0) @binding(1)
+      var<storage,read_write> output:array<f32>;
+
+      @compute @workgroup_size(64)
+      fn main(
+        @builtin(global_invocation_id) id:vec3<u32>
+      ){
+        let i=id.x;
+        if(i>=${input.length}u){return;}
+        output[i]=input[i]*2.0;
+      }
+    `;
+
+    const module=device.createShaderModule({code:shader});
+
+    const pipeline=await device.createComputePipelineAsync({
+      layout:"auto",
+      compute:{module,entryPoint:"main"}
+    });
+
+    const bindGroup=device.createBindGroup({
+      layout:pipeline.getBindGroupLayout(0),
+      entries:[
+        {binding:0,resource:{buffer:inputBuffer}},
+        {binding:1,resource:{buffer:outputBuffer}}
+      ]
+    });
+
+    const encoder=device.createCommandEncoder();
+    const pass=encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0,bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(input.length/64));
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+      outputBuffer,0,
+      readBuffer,0,
+      input.byteLength
+    );
+
+    device.queue.submit([encoder.finish()]);
+    await device.queue.onSubmittedWorkDone();
+
+    await readBuffer.mapAsync(GPUMapMode.READ);
+
+    const result=new Float32Array(
+      readBuffer.getMappedRange().slice(0)
+    );
+
+    readBuffer.unmap();
+
+    let maxError=0;
+    let mismatch=0;
+
+    for(let i=0;i<input.length;i++){
+      const expected=input[i]*2;
+      const error=Math.abs(result[i]-expected);
+
+      maxError=Math.max(maxError,error);
+
+      if(!Number.isFinite(result[i])||error>1e-5){
+        mismatch++;
+      }
+    }
+
+    return{
+      success:mismatch===0,
+      count:input.length,
+      maxError,
+      mismatch,
+      sample:Array.from(result.slice(0,8))
+    };
+
+  }finally{
+    inputBuffer.destroy();
+    outputBuffer.destroy();
+    readBuffer.destroy();
+  }
+}
+
+async function run(){
+  startButton.disabled=true;
+  startButton.textContent="正在检测……";
+  logBox.textContent="";
+  pass=0;
+  fail=0;
+
+  try{
+    log("========== DREAMLITE V17 ==========");
+
+    check("Secure Context",window.isSecureContext);
+    check("IndexedDB",typeof indexedDB!=="undefined");
+    check("WebGPU",!!navigator.gpu);
+
+    assert(window.isSecureContext,"不是安全上下文");
+    assert(navigator.gpu,"浏览器不支持WebGPU");
+
+    log("初始化 DreamLite Runtime……");
+
+    runtime=new WebGPURuntime();
+
+    const initialized=await runtime.init();
+
+    check("Runtime 初始化",initialized.success);
+    check("数据库连接",!!runtime.db);
+    check("GPU Device",!!runtime.device);
+    check("模型文件清单",runtime.files.length>0,
+      runtime.files.length+" files");
+    check("模型分块清单",runtime.chunks.length>0,
+      runtime.chunks.length+" chunks");
+
+    log("");
+    log("========== UNET INSPECTION ==========");
+
+    const unet=await runtime.inspectUNet();
+
+    check("UNet 文件",unet.success,unet.file);
+    check("UNet 文件大小",
+      unet.size===780074688,
+      unet.size+" bytes");
+    check("Safetensors Tensor数量",
+      unet.tensorCount===1075,
+      unet.tensorCount+" tensors");
+
+    log("");
+    log("========== REAL BF16 WEIGHT ==========");
+
+    const tensorName=
+      "down_blocks.0.resnets.0.norm1.weight";
+
+    const tensor=await runtime.readTensor(
+      "unet/diffusion_pytorch_model.safetensors",
+      tensorName
+    );
+
+    check("真实Tensor读取",
+      tensor.data.length===256,
+      tensor.data.length+" values");
+
+    check("Tensor形状",
+      JSON.stringify(tensor.shape)==="[256]",
+      JSON.stringify(tensor.shape));
+
+    check("Tensor类型",
+      tensor.dtype==="BF16",
+      tensor.dtype);
+
+    const finite=tensor.data.every(Number.isFinite);
+
+    check("BF16转FP32",
+      finite,
+      "真实权重已转换为Float32");
+
+    let min=Infinity;
+    let max=-Infinity;
+    let sum=0;
+
+    for(const value of tensor.data){
+      min=Math.min(min,value);
+      max=Math.max(max,value);
+      sum+=value;
+    }
+
+    log("权重范围："+min+" ~ "+max);
+    log("权重平均值："+sum/tensor.data.length);
+
+    log("");
+    log("========== REAL WEIGHT GPU COMPUTE ==========");
+
+    const gpuResult=await gpuRealWeightTest(
+      runtime.device,
+      tensor.data
+    );
+
+    check("真实权重GPU计算",
+      gpuResult.success,
+      gpuResult.count+" values");
+
+    check("GPU/CPU数值对照",
+      gpuResult.mismatch===0,
+      "Max Error="+gpuResult.maxError+
+      " Mismatch="+gpuResult.mismatch);
+
+    log("GPU输出样本："+gpuResult.sample.join(", "));
+
+    log("");
+    log("========== RUNTIME GPU TEST ==========");
+
+    const runtimeTest=await runtime.runComputeTest();
+
+    check("Runtime GPU计算接口",
+      runtimeTest.success,
+      JSON.stringify(runtimeTest.result));
+
+    log("");
+    log("========== FINAL STATUS ==========");
+
+    const status=runtime.getStatus();
+
+    check("Runtime状态",
+      status.status==="ready",
+      status.status);
+
+    check("数据库仍连接",
+      status.databaseConnected);
+
+    check("GPU仍可用",
+      status.webgpuReady);
+
+    log("");
+    log("PASS："+pass);
+    log("FAIL："+fail);
+
+    if(fail===0){
+      log("V17 RUNTIME INTEGRATION：ALL PASS","pass");
+    }else{
+      log("V17 RUNTIME INTEGRATION：HAS FAILURES","fail");
+    }
+
+    log("");
+    log("注意：本测试验证真实权重读取和GPU计算，");
+    log("不代表完整UNet、文本编码器、Scheduler、VAE");
+    log("已经接通，也不代表完整生图已经实现。");
+
+  }catch(error){
+    fail++;
+    log("FATAL | "+(error.stack||error.message),"fail");
+    log("PASS："+pass+" FAIL："+fail);
+  }finally{
+    if(runtime){
+      runtime.destroy();
+      runtime=null;
+    }
+
+    startButton.disabled=false;
+    startButton.textContent="重新检测";
+  }
+}
+
+startButton.addEventListener("click",run);
+</script>
+
+</body>
+</html>
