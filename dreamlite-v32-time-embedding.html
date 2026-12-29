@@ -1,0 +1,689 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V32 Dual Time Embedding</title>
+<style>
+:root{
+ color-scheme:dark;
+ --bg:#100f18;
+ --panel:#1b1927;
+ --pink:#ff83bd;
+ --green:#66e6a3;
+ --red:#ff7272;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:var(--bg);color:#eeeaf5;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h1{color:var(--pink);font-size:22px}
+.panel{
+ background:var(--panel);
+ border:1px solid #393448;
+ border-radius:14px;
+ padding:15px;margin:14px 0
+}
+button{
+ width:100%;padding:15px;border:0;
+ border-radius:12px;background:var(--pink);
+ color:#241321;font-size:16px;font-weight:700
+}
+button:disabled{opacity:.5}
+input{
+ width:90px;padding:8px;border-radius:7px;
+ background:#100f18;color:white;
+ border:1px solid #51485f
+}
+#log{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ font:11px/1.65 ui-monospace,monospace
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+p{font-size:13px;line-height:1.6;color:#aaa4b8}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V32</h1>
+
+<p>
+真实 timestep + time_ids 双分支时间嵌入<br>
+8个真实 BF16 权重 · GPU Linear · GPU SiLU · 双分支合并
+</p>
+
+<div class="panel">
+ <b>测试参数</b>
+ <p>
+  扩散 timestep：
+  <input id="timestep" type="number" value="999" min="0" max="10000">
+  <br><br>
+  图片宽度：
+  <input id="width" type="number" value="1024" min="256" max="2048" step="64">
+  图片高度：
+  <input id="height" type="number" value="1024" min="256" max="2048" step="64">
+  <br><br>
+  timestep 投影：256维<br>
+  time_ids 投影：512维<br>
+  两条分支输出：各1024维<br>
+  最终 emb：1024维
+ </p>
+ <button id="run">开始 V32 双分支 GPU 测试</button>
+</div>
+
+<div class="panel">
+ <div id="status">等待运行</div>
+ <hr style="border-color:#393448">
+ <div id="log">等待运行……</div>
+</div>
+
+<script type="module">
+
+import {WebGPURuntime} from "./engine/webgpu-runtime.js";
+
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+
+const PATH="unet/diffusion_pytorch_model.safetensors";
+
+const H=1024;
+const WG=64;
+
+let runtime=null;
+let device=null;
+
+function log(s,type=""){
+ const el=document.createElement("div");
+ el.textContent=s;
+ if(type)el.className=type;
+ logBox.appendChild(el);
+}
+
+function section(s){
+ log("");
+ log("========== "+s+" ==========");
+}
+
+function assert(ok,msg){
+ if(!ok)throw new Error(msg);
+}
+
+function projection(value,dim){
+ const out=new Float32Array(dim);
+ const half=dim/2;
+
+ for(let i=0;i<half;i++){
+  const freq=Math.exp(-Math.log(10000)*i/half);
+  const angle=value*freq;
+
+  out[i]=Math.cos(angle);
+  out[i+half]=Math.sin(angle);
+ }
+
+ return out;
+}
+
+function createTimeIds(width,height){
+ const a=projection(width,256);
+ const b=projection(height,256);
+ const out=new Float32Array(512);
+ out.set(a,0);
+ out.set(b,256);
+ return out;
+}
+
+function cpuLinear(x,w,b,outSize,inSize){
+ const out=new Float32Array(outSize);
+
+ for(let o=0;o<outSize;o++){
+  let sum=b[o];
+  const base=o*inSize;
+
+  for(let i=0;i<inSize;i++){
+   sum+=w[base+i]*x[i];
+  }
+
+  out[o]=sum;
+ }
+
+ return out;
+}
+
+function cpuSiLU(x){
+ const out=new Float32Array(x.length);
+
+ for(let i=0;i<x.length;i++){
+  out[i]=x[i]/(1+Math.exp(-x[i]));
+ }
+
+ return out;
+}
+
+function cpuAdd(a,b){
+ const out=new Float32Array(a.length);
+
+ for(let i=0;i<a.length;i++){
+  out[i]=a[i]+b[i];
+ }
+
+ return out;
+}
+
+function compare(a,b,label){
+ assert(a.length===b.length,label+" 长度不一致");
+
+ let maxAbs=0;
+ let maxRel=0;
+ let failed=0;
+ let invalid=0;
+
+ for(let i=0;i<a.length;i++){
+  if(!Number.isFinite(a[i])||!Number.isFinite(b[i])){
+   invalid++;
+   continue;
+  }
+
+  const d=Math.abs(a[i]-b[i]);
+  const r=d/Math.max(0.00001,Math.abs(b[i]));
+
+  maxAbs=Math.max(maxAbs,d);
+  maxRel=Math.max(maxRel,r);
+
+  if(d>0.002+Math.abs(b[i])*0.002)failed++;
+ }
+
+ log(
+  label+
+  " | count="+a.length+
+  " | maxAbs="+maxAbs+
+  " | maxRel="+maxRel+
+  " | failed="+failed+
+  " | NaN/Inf="+invalid
+ );
+
+ return failed===0&&invalid===0;
+}
+
+function buffer(data,usage){
+ const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+
+ const b=device.createBuffer({
+  size,
+  usage:usage|GPUBufferUsage.COPY_DST
+ });
+
+ device.queue.writeBuffer(b,0,data);
+
+ return b;
+}
+
+async function readTensor(name,shape){
+ const t=await runtime.readTensor(PATH,name);
+
+ assert(t.dtype==="BF16",name+" dtype不是BF16");
+
+ assert(
+  JSON.stringify(t.shape)===JSON.stringify(shape),
+  name+" shape错误："+JSON.stringify(t.shape)
+ );
+
+ assert(
+  t.data instanceof Float32Array,
+  name+" 数据类型错误"
+ );
+
+ for(let i=0;i<t.data.length;i++){
+  if(!Number.isFinite(t.data[i])){
+   throw new Error(name+" 出现NaN/Inf");
+  }
+ }
+
+ log("PASS | "+name+" | BF16 "+JSON.stringify(shape),"pass");
+
+ return t.data;
+}
+
+async function gpuLinear(x,w,b,outSize,inSize,label){
+ const resources=[];
+ let scope=false;
+
+ try{
+  device.pushErrorScope("validation");
+  scope=true;
+
+  const outBytes=outSize*4;
+
+  const wb=buffer(w,GPUBufferUsage.STORAGE);
+  const bb=buffer(b,GPUBufferUsage.STORAGE);
+  const xb=buffer(x,GPUBufferUsage.STORAGE);
+
+  resources.push(wb,bb,xb);
+
+  const ob=device.createBuffer({
+   size:outBytes,
+   usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+  });
+
+  const rb=device.createBuffer({
+   size:outBytes,
+   usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+  });
+
+  resources.push(ob,rb);
+
+  const params=buffer(
+   new Uint32Array([inSize,outSize,0,0]),
+   GPUBufferUsage.UNIFORM
+  );
+
+  resources.push(params);
+
+  const shader=`
+struct Params {
+ inputSize:u32,
+ outputSize:u32,
+ r0:u32,
+ r1:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> weights:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> bias:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> input:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> output:array<f32>;
+
+@group(0) @binding(4)
+var<uniform> p:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let o=id.x;
+ if(o>=p.outputSize){return;}
+
+ var sum=bias[o];
+ let base=o*p.inputSize;
+
+ for(var i:u32=0u;i<p.inputSize;i=i+1u){
+  sum=sum+weights[base+i]*input[i];
+ }
+
+ output[o]=sum;
+}
+`;
+
+  const module=device.createShaderModule({code:shader});
+
+  const info=await module.getCompilationInfo();
+  const errors=info.messages.filter(m=>m.type==="error");
+
+  assert(errors.length===0,
+   label+" WGSL错误："+errors.map(e=>e.message).join(";"));
+
+  const pipeline=await device.createComputePipelineAsync({
+   layout:"auto",
+   compute:{module,entryPoint:"main"}
+  });
+
+  const bind=device.createBindGroup({
+   layout:pipeline.getBindGroupLayout(0),
+   entries:[
+    {binding:0,resource:{buffer:wb}},
+    {binding:1,resource:{buffer:bb}},
+    {binding:2,resource:{buffer:xb}},
+    {binding:3,resource:{buffer:ob}},
+    {binding:4,resource:{buffer:params}}
+   ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bind);
+  pass.dispatchWorkgroups(Math.ceil(outSize/WG));
+  pass.end();
+
+  encoder.copyBufferToBuffer(ob,0,rb,0,outBytes);
+
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+
+  const error=await device.popErrorScope();
+  scope=false;
+
+  assert(!error,label+" GPU错误："+(error?.message||""));
+
+  await rb.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(rb.getMappedRange().slice(0));
+
+  rb.unmap();
+
+  log("PASS | "+label+" GPU | "+inSize+" → "+outSize,"pass");
+
+  return result;
+
+ }finally{
+  if(scope){
+   try{await device.popErrorScope()}catch(e){}
+  }
+
+  for(const b of resources){
+   try{b.destroy()}catch(e){}
+  }
+ }
+}
+
+async function gpuSiLU(x,label){
+ const resources=[];
+ let scope=false;
+
+ try{
+  device.pushErrorScope("validation");
+  scope=true;
+
+  const bytes=x.length*4;
+
+  const xb=buffer(x,GPUBufferUsage.STORAGE);
+
+  const ob=device.createBuffer({
+   size:bytes,
+   usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC
+  });
+
+  const rb=device.createBuffer({
+   size:bytes,
+   usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ
+  });
+
+  const p=buffer(
+   new Uint32Array([x.length,0,0,0]),
+   GPUBufferUsage.UNIFORM
+  );
+
+  resources.push(xb,ob,rb,p);
+
+  const shader=`
+struct Params {
+ count:u32,
+ r0:u32,
+ r1:u32,
+ r2:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> input:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read_write> output:array<f32>;
+
+@group(0) @binding(2)
+var<uniform> p:Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let i=id.x;
+ if(i>=p.count){return;}
+
+ let x=input[i];
+ output[i]=x/(1.0+exp(-x));
+}
+`;
+
+  const module=device.createShaderModule({code:shader});
+  const info=await module.getCompilationInfo();
+
+  const errors=info.messages.filter(m=>m.type==="error");
+
+  assert(errors.length===0,
+   label+" SiLU shader错误");
+
+  const pipeline=await device.createComputePipelineAsync({
+   layout:"auto",
+   compute:{module,entryPoint:"main"}
+  });
+
+  const bind=device.createBindGroup({
+   layout:pipeline.getBindGroupLayout(0),
+   entries:[
+    {binding:0,resource:{buffer:xb}},
+    {binding:1,resource:{buffer:ob}},
+    {binding:2,resource:{buffer:p}}
+   ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bind);
+  pass.dispatchWorkgroups(Math.ceil(x.length/WG));
+  pass.end();
+
+  encoder.copyBufferToBuffer(ob,0,rb,0,bytes);
+
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+
+  const error=await device.popErrorScope();
+  scope=false;
+
+  assert(!error,label+" SiLU GPU错误");
+
+  await rb.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(rb.getMappedRange().slice(0));
+
+  rb.unmap();
+
+  log("PASS | "+label+" GPU SiLU","pass");
+
+  return result;
+
+ }finally{
+  if(scope){
+   try{await device.popErrorScope()}catch(e){}
+  }
+
+  for(const b of resources){
+   try{b.destroy()}catch(e){}
+  }
+ }
+}
+
+async function linearStage(x,prefix,inputSize){
+ const w=await readTensor(
+  prefix+".linear_1.weight",[1024,inputSize]
+ );
+
+ const b=await readTensor(
+  prefix+".linear_1.bias",[1024]
+ );
+
+ const w2=await readTensor(
+  prefix+".linear_2.weight",[1024,1024]
+ );
+
+ const b2=await readTensor(
+  prefix+".linear_2.bias",[1024]
+ );
+
+ const g1=await gpuLinear(
+  x,w,b,1024,inputSize,prefix+" Linear1"
+ );
+
+ const c1=cpuLinear(x,w,b,1024,inputSize);
+
+ assert(compare(g1,c1,prefix+" Linear1 对照"),
+  prefix+" Linear1 数值失败");
+
+ const gs=await gpuSiLU(g1,prefix);
+
+ const cs=cpuSiLU(c1);
+
+ assert(compare(gs,cs,prefix+" SiLU 对照"),
+  prefix+" SiLU 数值失败");
+
+ const g2=await gpuLinear(
+  gs,w2,b2,1024,1024,prefix+" Linear2"
+ );
+
+ const c2=cpuLinear(cs,w2,b2,1024,1024);
+
+ assert(compare(g2,c2,prefix+" Linear2 对照"),
+  prefix+" Linear2 数值失败");
+
+ return {gpu:g2,cpu:c2};
+}
+
+async function main(){
+ $("run").disabled=true;
+ $("status").textContent="正在运行 V32";
+ logBox.textContent="";
+
+ try{
+  section("DREAMLITE V32 DUAL TIME EMBEDDING");
+
+  assert(window.isSecureContext,"非安全上下文");
+  assert(navigator.gpu,"WebGPU不可用");
+
+  log("PASS | Secure Context","pass");
+  log("PASS | WebGPU API","pass");
+
+  section("RUNTIME");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  assert(init.success,"Runtime初始化失败");
+
+  device=runtime.device;
+
+  log("PASS | IndexedDB","pass");
+  log("PASS | GPU Device","pass");
+  log("模型文件："+runtime.files.length);
+  log("模型分块："+runtime.chunks.length);
+
+  const timestep=Number($("timestep").value);
+  const width=Number($("width").value);
+  const height=Number($("height").value);
+
+  assert(Number.isFinite(timestep)&&timestep>=0,
+   "timestep参数无效");
+
+  assert(Number.isInteger(width)&&width>=256&&width<=2048,
+   "宽度必须为256至2048整数");
+
+  assert(Number.isInteger(height)&&height>=256&&height<=2048,
+   "高度必须为256至2048整数");
+
+  assert(width%64===0&&height%64===0,
+   "宽高必须是64倍数");
+
+  section("REAL DIFFUSION TIMESTEP PROJECTION");
+
+  const timestepInput=projection(timestep,256);
+
+  log("扩散 timestep："+timestep);
+  log("Time projection：[1,256]");
+  log("PASS | 256维正弦投影","pass");
+
+  section("REAL TIME_IDS PROJECTION");
+
+  const timeIdsInput=createTimeIds(width,height);
+
+  log("time_ids：[ "+width+", "+height+" ]");
+  log("Add projection：[1,512]");
+  log("PASS | 真实尺寸嵌入","pass");
+
+  section("TIME EMBEDDING BRANCH");
+
+  const timeResult=await linearStage(
+   timestepInput,
+   "time_embedding",
+   256
+  );
+
+  section("ADD EMBEDDING BRANCH");
+
+  const addResult=await linearStage(
+   timeIdsInput,
+   "add_embedding",
+   512
+  );
+
+  section("MERGE TWO BRANCHES");
+
+  const mergedGPU=cpuAdd(
+   timeResult.gpu,
+   addResult.gpu
+  );
+
+  const mergedCPU=cpuAdd(
+   timeResult.cpu,
+   addResult.cpu
+  );
+
+  assert(
+   compare(mergedGPU,mergedCPU,"双分支合并"),
+   "双分支合并对照失败"
+  );
+
+  log("PASS | 两个1024维分支合并","pass");
+
+  assert(mergedGPU.length===1024,"最终 emb 长度错误");
+
+  for(let i=0;i<mergedGPU.length;i++){
+   assert(Number.isFinite(mergedGPU[i]),
+    "最终 emb 出现 NaN/Inf");
+  }
+
+  section("FINAL SUMMARY");
+
+  log("timestep："+timestep);
+  log("time_ids：[ "+width+", "+height+" ]");
+  log("time_embedding 输出：1024");
+  log("add_embedding 输出：1024");
+  log("合并 emb 输出：1024");
+  log("两条分支 Linear1 / SiLU / Linear2：GPU");
+  log("双分支 CPU / GPU 数值对照：PASS");
+
+  log("");
+  log("PASS | DREAMLITE V32 DUAL TIME EMBEDDING","pass");
+
+  $("status").innerHTML=
+   '<span class="pass">V32 双分支时间嵌入通过</span>';
+
+  log("");
+  log("说明：timestep 使用页面输入的测试值。");
+  log("本次没有调用真实 Scheduler 产生 timestep。");
+  log("两条分支之间的合并在 CPU 执行。");
+  log("尚未接入完整 UNet、Text Encoder、Scheduler 和 VAE。");
+
+ }catch(e){
+  log("");
+  log("FAIL | "+(e.stack||e),"fail");
+
+  $("status").innerHTML=
+   '<span class="fail">V32 测试失败</span>';
+
+ }finally{
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",main);
+
+</script>
+</body>
+</html>
