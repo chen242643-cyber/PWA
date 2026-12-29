@@ -1,0 +1,1030 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V10.8 GPU Full Stream Verification</title>
+
+<style>
+:root{
+  --bg:#100f18;
+  --panel:#1b1927;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#63e6a5;
+  --red:#ff657a;
+  --text:#f5f1fa;
+  --muted:#aaa2b8;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:18px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+.container{max-width:850px;margin:auto}
+h1{
+  font-size:23px;
+  color:var(--pink);
+  margin:8px 0;
+}
+.subtitle{
+  color:var(--muted);
+  font-size:13px;
+  line-height:1.6;
+}
+.panel{
+  background:var(--panel);
+  border:1px solid #393346;
+  border-radius:14px;
+  padding:15px;
+  margin-top:14px;
+}
+.status{
+  font-size:14px;
+  line-height:1.8;
+  overflow-wrap:anywhere;
+}
+.progress{
+  width:100%;
+  height:12px;
+  background:#373044;
+  border-radius:20px;
+  overflow:hidden;
+  margin:12px 0;
+}
+.bar{
+  height:100%;
+  width:0%;
+  background:linear-gradient(90deg,var(--pink),var(--violet));
+  transition:width .15s;
+}
+button{
+  width:100%;
+  padding:15px;
+  border:0;
+  border-radius:12px;
+  background:linear-gradient(100deg,var(--pink),var(--violet));
+  color:#17121f;
+  font-weight:800;
+  font-size:16px;
+  margin-top:12px;
+}
+button:disabled{opacity:.45}
+.log{
+  background:#0b0a10;
+  border-radius:10px;
+  padding:12px;
+  height:340px;
+  overflow:auto;
+  font-family:monospace;
+  font-size:11px;
+  line-height:1.65;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+.green{color:var(--green)}
+.red{color:var(--red)}
+.pink{color:var(--pink)}
+.muted{color:var(--muted)}
+.small{font-size:12px;line-height:1.7}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h1>DreamLite V10.8</h1>
+<div class="subtitle">
+FULL STREAMING GPU VERIFICATION<br>
+UNet + VAE · IndexedDB · WebGPU · CRC32
+</div>
+
+<div class="panel">
+  <div class="status" id="mainStatus">
+    等待开始
+  </div>
+  <div class="progress">
+    <div class="bar" id="mainBar"></div>
+  </div>
+  <div class="small" id="progressText">0%</div>
+</div>
+
+<div class="panel">
+  <div class="status">
+    <b>模型信息</b><br><br>
+    UNet：780,074,688 bytes<br>
+    UNet 分块：93<br>
+    UNet CRC32：4EE14501<br><br>
+    VAE：4,903,270 bytes<br>
+    VAE 分块：1<br>
+    VAE CRC32：5F741784<br><br>
+    每次 GPU 测试：16 MiB<br>
+    模式：上传 → GPU Copy → 回读 → 逐字节比较 → 释放
+  </div>
+</div>
+
+<div class="panel">
+  <button id="startButton">开始 V10.8 全量 GPU 验证</button>
+  <div class="small muted">
+    只读访问现有 IndexedDB，不删除、不修改模型文件。
+    测试期间请保持页面打开。
+  </div>
+</div>
+
+<div class="panel">
+  <b>实时检测日志</b>
+  <div class="log" id="log"></div>
+</div>
+
+</div>
+
+<script>
+"use strict";
+
+/* ================================
+   DREAMLITE V10.8 CONFIGURATION
+================================ */
+
+const DB_NAME = "dreamlite-chunk-store-v1";
+
+const JOB_ID =
+"b534cec0e6ffe71d2f9787175293a12a4757318a0eb96acd2bfcc2aceb3f9236";
+
+const CHUNK_SIZE = 8 * 1024 * 1024;
+const SEGMENT_SIZE = 16 * 1024 * 1024;
+
+const MODELS = [
+  {
+    key:"unet",
+    path:"unet/diffusion_pytorch_model.safetensors",
+    expectedSize:780074688,
+    expectedChunks:93,
+    expectedCRC:"4ee14501"
+  },
+  {
+    key:"vae",
+    path:"vae/diffusion_pytorch_model.safetensors",
+    expectedSize:4903270,
+    expectedChunks:1,
+    expectedCRC:"5f741784"
+  }
+];
+
+let db = null;
+let device = null;
+let deviceLost = false;
+let deviceLostReason = "";
+let running = false;
+
+const $ = id => document.getElementById(id);
+
+function log(message,type=""){
+  const box=$("log");
+  const line=document.createElement("div");
+  line.textContent=
+    new Date().toLocaleTimeString()+" | "+message;
+
+  if(type==="pass") line.className="green";
+  if(type==="fail") line.className="red";
+  if(type==="pink") line.className="pink";
+
+  box.appendChild(line);
+  box.scrollTop=box.scrollHeight;
+}
+
+function status(message){
+  $("mainStatus").textContent=message;
+}
+
+function progress(percent,message){
+  percent=Math.max(0,Math.min(100,percent));
+  $("mainBar").style.width=percent+"%";
+  $("progressText").textContent=
+    percent.toFixed(2)+"% · "+message;
+}
+
+function sleep(){
+  return new Promise(resolve=>setTimeout(resolve,0));
+}
+
+function align4(value){
+  return Math.ceil(value/4)*4;
+}
+
+function assert(condition,message){
+  if(!condition) throw new Error(message);
+}
+
+function checkDevice(){
+  if(deviceLost){
+    throw new Error(
+      "GPU DEVICE LOST: "+deviceLostReason
+    );
+  }
+}
+
+/* ================================
+   CRC32
+================================ */
+
+const CRC_TABLE=(()=>{
+  const table=new Uint32Array(256);
+
+  for(let n=0;n<256;n++){
+    let c=n;
+
+    for(let k=0;k<8;k++){
+      c=(c&1)?(0xedb88320^(c>>>1)):(c>>>1);
+    }
+
+    table[n]=c>>>0;
+  }
+
+  return table;
+})();
+
+function crcUpdate(crc,data){
+  let c=crc>>>0;
+
+  for(let i=0;i<data.length;i++){
+    c=CRC_TABLE[(c^data[i])&255]^(c>>>8);
+  }
+
+  return c>>>0;
+}
+
+function crcFinish(crc){
+  return ((crc^0xffffffff)>>>0)
+    .toString(16)
+    .padStart(8,"0");
+}
+
+/* ================================
+   INDEXEDDB
+================================ */
+
+function openDatabase(){
+  return new Promise((resolve,reject)=>{
+    const request=indexedDB.open(DB_NAME);
+
+    request.onerror=()=>{
+      reject(request.error||new Error("IndexedDB 打开失败"));
+    };
+
+    request.onsuccess=()=>{
+      resolve(request.result);
+    };
+
+    request.onblocked=()=>{
+      reject(new Error("IndexedDB 被其他连接阻塞"));
+    };
+  });
+}
+
+function transactionRequest(storeName,method,arg){
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(storeName,"readonly");
+    const store=tx.objectStore(storeName);
+
+    const request=store[method](arg);
+
+    request.onsuccess=()=>resolve(request.result);
+    request.onerror=()=>reject(request.error);
+
+    tx.onerror=()=>reject(tx.error);
+  });
+}
+
+async function getAllFiles(){
+  assert(
+    db.objectStoreNames.contains("files"),
+    "找不到 IndexedDB files Store"
+  );
+
+  return await transactionRequest(
+    "files","getAll"
+  );
+}
+
+function scanChunks(targetFileIds){
+  return new Promise((resolve,reject)=>{
+    assert(
+      db.objectStoreNames.contains("chunks"),
+      "找不到 IndexedDB chunks Store"
+    );
+
+    const tx=db.transaction("chunks","readonly");
+    const store=tx.objectStore("chunks");
+
+    const result=new Map();
+
+    const request=store.openCursor();
+
+    request.onsuccess=()=>{
+      const cursor=request.result;
+
+      if(!cursor){
+        resolve(result);
+        return;
+      }
+
+      const record=cursor.value;
+
+      if(
+        record &&
+        targetFileIds.has(record.fileId)
+      ){
+        if(!result.has(record.fileId)){
+          result.set(record.fileId,[]);
+        }
+
+        result.get(record.fileId).push(record);
+      }
+
+      cursor.continue();
+    };
+
+    request.onerror=()=>{
+      reject(request.error);
+    };
+
+    tx.onerror=()=>{
+      reject(tx.error);
+    };
+  });
+}
+
+/* ================================
+   FILE DISCOVERY
+================================ */
+
+function findModelFile(files,model){
+  const matches=files.filter(file=>{
+    if(!file) return false;
+
+    const path=String(file.relativePath||"")
+      .replace(/^\/+/,"");
+
+    const name=String(file.name||"")
+      .replace(/^\/+/,"");
+
+    const fullPath=path||name;
+
+    return (
+      file.jobId===JOB_ID &&
+      (
+        fullPath===model.path ||
+        fullPath.endsWith("/"+model.path) ||
+        fullPath===model.path.split("/").pop()
+      )
+    );
+  });
+
+  if(matches.length===0){
+    throw new Error(
+      "files Store 找不到模型："+model.path
+    );
+  }
+
+  if(matches.length>1){
+    const exact=matches.find(file=>
+      file.relativePath===model.path ||
+      file.name===model.path
+    );
+
+    if(exact) return exact;
+  }
+
+  return matches[0];
+}
+
+function getFileId(file,model){
+  if(file.id) return file.id;
+
+  if(file.fileId) return file.fileId;
+
+  return JOB_ID+"::"+model.path;
+}
+
+/* ================================
+   CHUNK VALIDATION
+================================ */
+
+function prepareChunks(records,fileId,model){
+  assert(records,"没有找到分块记录");
+
+  const chunks=records
+    .filter(record=>record.fileId===fileId)
+    .sort((a,b)=>Number(a.index)-Number(b.index));
+
+  assert(
+    chunks.length===model.expectedChunks,
+    model.key+" 分块数量错误："+
+    chunks.length+" / "+model.expectedChunks
+  );
+
+  let total=0;
+
+  for(let i=0;i<chunks.length;i++){
+    const chunk=chunks[i];
+
+    assert(
+      Number(chunk.index)===i,
+      model.key+" 分块索引缺失或重复："+i
+    );
+
+    assert(
+      chunk.blob instanceof Blob,
+      model.key+" 第 "+i+" 块不是 Blob"
+    );
+
+    assert(
+      chunk.size===undefined ||
+      Number(chunk.size)===chunk.blob.size,
+      model.key+" 第 "+i+" 块大小不匹配"
+    );
+
+    const expectedSize=
+      i===chunks.length-1
+      ? model.expectedSize-i*CHUNK_SIZE
+      : CHUNK_SIZE;
+
+    assert(
+      chunk.blob.size===expectedSize,
+      model.key+" 第 "+i+" 块实际大小异常："+ 
+      chunk.blob.size+" / "+expectedSize
+    );
+
+    total+=chunk.blob.size;
+  }
+
+  assert(
+    total===model.expectedSize,
+    model.key+" 分块总字节数错误："+total
+  );
+
+  return chunks;
+}
+
+/* ================================
+   RANGE READER
+================================ */
+
+async function readModelRange(
+  chunks,
+  start,
+  length
+){
+  const end=start+length;
+
+  const output=new Uint8Array(length);
+
+  let written=0;
+
+  for(let i=0;i<chunks.length;i++){
+    const chunkStart=i*CHUNK_SIZE;
+    const chunkEnd=chunkStart+chunks[i].blob.size;
+
+    if(chunkEnd<=start) continue;
+    if(chunkStart>=end) break;
+
+    const overlapStart=Math.max(start,chunkStart);
+    const overlapEnd=Math.min(end,chunkEnd);
+
+    const localStart=overlapStart-chunkStart;
+    const localEnd=overlapEnd-chunkStart;
+
+    const buffer=await chunks[i].blob
+      .slice(localStart,localEnd)
+      .arrayBuffer();
+
+    const bytes=new Uint8Array(buffer);
+
+    const targetOffset=overlapStart-start;
+
+    output.set(bytes,targetOffset);
+
+    written+=bytes.length;
+  }
+
+  assert(
+    written===length,
+    "读取范围不完整："+written+" / "+length
+  );
+
+  return output;
+}
+
+/* ================================
+   GPU INITIALIZATION
+================================ */
+
+async function initializeGPU(){
+  assert(
+    window.isSecureContext,
+    "当前不是 Secure Context"
+  );
+
+  assert(
+    navigator.gpu,
+    "当前 Safari 没有 navigator.gpu"
+  );
+
+  log("Secure Context: PASS","pass");
+  log("navigator.gpu: PASS","pass");
+
+  const adapter=await navigator.gpu.requestAdapter({
+    powerPreference:"high-performance"
+  });
+
+  assert(adapter,"无法取得 WebGPU Adapter");
+
+  log("GPU Adapter: PASS","pass");
+
+  const limits=adapter.limits;
+
+  log(
+    "maxBufferSize: "+limits.maxBufferSize
+  );
+
+  log(
+    "maxStorageBufferBindingSize: "+
+    limits.maxStorageBufferBindingSize
+  );
+
+  assert(
+    limits.maxBufferSize>=SEGMENT_SIZE,
+    "GPU maxBufferSize 小于 16 MiB"
+  );
+
+  device=await adapter.requestDevice();
+
+  assert(device,"GPU Device 创建失败");
+
+  device.lost.then(info=>{
+    deviceLost=true;
+
+    deviceLostReason=
+      (info.reason||"unknown")+" "+
+      (info.message||"");
+
+    log(
+      "GPU DEVICE LOST: "+deviceLostReason,
+      "fail"
+    );
+  });
+
+  log("GPU Device: PASS","pass");
+}
+
+/* ================================
+   GPU ONE SEGMENT
+================================ */
+
+async function verifyGPUSegment(source){
+  checkDevice();
+
+  const actualLength=source.length;
+  const paddedLength=align4(actualLength);
+
+  const padded=new Uint8Array(paddedLength);
+  padded.set(source);
+
+  let upload=null;
+  let readback=null;
+  let mapped=false;
+
+  try{
+    checkDevice();
+
+    upload=device.createBuffer({
+      label:"DreamLite V10.8 Upload",
+      size:paddedLength,
+      usage:
+        GPUBufferUsage.COPY_SRC |
+        GPUBufferUsage.COPY_DST
+    });
+
+    readback=device.createBuffer({
+      label:"DreamLite V10.8 Readback",
+      size:paddedLength,
+      usage:
+        GPUBufferUsage.COPY_DST |
+        GPUBufferUsage.MAP_READ
+    });
+
+    checkDevice();
+
+    device.queue.writeBuffer(
+      upload,
+      0,
+      padded.buffer,
+      0,
+      paddedLength
+    );
+
+    const encoder=device.createCommandEncoder();
+
+    encoder.copyBufferToBuffer(
+      upload,
+      0,
+      readback,
+      0,
+      paddedLength
+    );
+
+    device.queue.submit([
+      encoder.finish()
+    ]);
+
+    await device.queue.onSubmittedWorkDone();
+
+    checkDevice();
+
+    await readback.mapAsync(
+      GPUMapMode.READ,
+      0,
+      paddedLength
+    );
+
+    mapped=true;
+
+    checkDevice();
+
+    const gpuData=new Uint8Array(
+      readback.getMappedRange(0,paddedLength)
+    );
+
+    let mismatch=-1;
+
+    for(let i=0;i<actualLength;i++){
+      if(gpuData[i]!==source[i]){
+        mismatch=i;
+        break;
+      }
+    }
+
+    if(mismatch!==-1){
+      throw new Error(
+        "GPU 数据不匹配，偏移："+mismatch+
+        "，CPU="+source[mismatch]+
+        "，GPU="+gpuData[mismatch]
+      );
+    }
+
+    return true;
+
+  }finally{
+    if(readback){
+      if(mapped){
+        try{readback.unmap()}catch(e){}
+      }
+
+      try{readback.destroy()}catch(e){}
+    }
+
+    if(upload){
+      try{upload.destroy()}catch(e){}
+    }
+
+    checkDevice();
+  }
+}
+
+/* ================================
+   MODEL FULL STREAM TEST
+================================ */
+
+async function verifyModel(
+  model,
+  chunks,
+  globalStart,
+  globalTotal
+){
+  log("");
+  log("========== "+model.key.toUpperCase()+" ==========","pink");
+
+  log("文件大小："+model.expectedSize);
+  log("分块数量："+chunks.length);
+  log("GPU 分段大小："+SEGMENT_SIZE);
+
+  let offset=0;
+  let segmentIndex=0;
+  let crc=0xffffffff;
+
+  const totalSegments=Math.ceil(
+    model.expectedSize/SEGMENT_SIZE
+  );
+
+  while(offset<model.expectedSize){
+    checkDevice();
+
+    const length=Math.min(
+      SEGMENT_SIZE,
+      model.expectedSize-offset
+    );
+
+    const source=await readModelRange(
+      chunks,
+      offset,
+      length
+    );
+
+    crc=crcUpdate(crc,source);
+
+    await verifyGPUSegment(source);
+
+    segmentIndex++;
+    offset+=length;
+
+    const globalDone=globalStart+offset;
+
+    const percentage=
+      globalDone/globalTotal*100;
+
+    progress(
+      percentage,
+      model.key+
+      " · "+segmentIndex+"/"+totalSegments+
+      " · "+offset.toLocaleString()+
+      " / "+model.expectedSize.toLocaleString()
+    );
+
+    log(
+      "PASS | "+model.key+
+      " | Segment "+segmentIndex+
+      "/"+totalSegments+
+      " | "+length.toLocaleString()+
+      " bytes"+
+      " | 100% MATCH",
+      "pass"
+    );
+
+    await sleep();
+  }
+
+  const actualCRC=crcFinish(crc);
+
+  log(
+    model.key+" CRC32 实测：0x"+actualCRC,
+    "pink"
+  );
+
+  assert(
+    actualCRC===model.expectedCRC,
+    model.key+
+    " CRC32 不匹配，期望 "+
+    model.expectedCRC+
+    "，实际 "+actualCRC
+  );
+
+  log(
+    model.key+" CRC32: PASS",
+    "pass"
+  );
+
+  log(
+    model.key+" 全文件 GPU 回读：PASS",
+    "pass"
+  );
+
+  return {
+    bytes:offset,
+    segments:segmentIndex,
+    crc:actualCRC
+  };
+}
+
+/* ================================
+   MAIN
+================================ */
+
+async function run(){
+  if(running) return;
+
+  running=true;
+  $("startButton").disabled=true;
+
+  $("log").textContent="";
+  progress(0,"初始化");
+
+  let finalResult=false;
+
+  try{
+    status("正在检查浏览器环境");
+
+    log("========== DREAMLITE V10.8 ==========","pink");
+    log("模式：FULL STREAMING GPU VERIFICATION");
+    log("数据库："+DB_NAME);
+    log("Job ID："+JOB_ID);
+
+    assert(
+      indexedDB,
+      "浏览器不支持 IndexedDB"
+    );
+
+    db=await openDatabase();
+
+    log("IndexedDB OPEN: PASS","pass");
+
+    log(
+      "Object Stores: "+
+      Array.from(db.objectStoreNames).join(", ")
+    );
+
+    const files=await getAllFiles();
+
+    log(
+      "文件元数据记录："+files.length
+    );
+
+    const selected=MODELS.map(model=>{
+      const file=findModelFile(files,model);
+
+      const fileId=getFileId(file,model);
+
+      log(
+        "MODEL FILE | "+model.key+
+        " | "+fileId
+      );
+
+      assert(
+        file.jobId===JOB_ID,
+        model.key+" Job ID 不匹配"
+      );
+
+      if(file.expectedSize!==undefined){
+        assert(
+          Number(file.expectedSize)===model.expectedSize,
+          model.key+" 元数据文件大小不匹配"
+        );
+      }
+
+      return {
+        model,
+        file,
+        fileId
+      };
+    });
+
+    const targetIds=new Set(
+      selected.map(item=>item.fileId)
+    );
+
+    status("正在扫描 IndexedDB 分块记录");
+
+    const chunkMap=await scanChunks(targetIds);
+
+    const prepared=selected.map(item=>{
+      const records=chunkMap.get(item.fileId)||[];
+
+      const chunks=prepareChunks(
+        records,
+        item.fileId,
+        item.model
+      );
+
+      log(
+        item.model.key+
+        " CHUNKS: "+chunks.length+
+        " | "+item.model.expectedSize+
+        " bytes",
+        "pass"
+      );
+
+      return {
+        model:item.model,
+        chunks
+      };
+    });
+
+    log("所有模型分块结构检查：PASS","pass");
+
+    status("正在初始化 WebGPU");
+
+    await initializeGPU();
+
+    const totalBytes=MODELS.reduce(
+      (sum,m)=>sum+m.expectedSize,
+      0
+    );
+
+    let completedBytes=0;
+
+    const results=[];
+
+    for(const item of prepared){
+      status(
+        "GPU 全量流式验证："+item.model.key
+      );
+
+      const result=await verifyModel(
+        item.model,
+        item.chunks,
+        completedBytes,
+        totalBytes
+      );
+
+      completedBytes+=result.bytes;
+
+      results.push({
+        model:item.model.key,
+        ...result
+      });
+    }
+
+    checkDevice();
+
+    assert(
+      completedBytes===totalBytes,
+      "最终总字节数不匹配"
+    );
+
+    log("");
+    log("========== FINAL REPORT ==========","pink");
+
+    for(const result of results){
+      log(
+        result.model.toUpperCase()+
+        " | BYTES "+result.bytes+
+        " | SEGMENTS "+result.segments+
+        " | CRC32 "+result.crc+
+        " | PASS",
+        "pass"
+      );
+    }
+
+    log(
+      "TOTAL VERIFIED: "+
+      completedBytes.toLocaleString()+" bytes",
+      "pass"
+    );
+
+    log(
+      "UNET + VAE FULL GPU STREAM: ALL PASS",
+      "pass"
+    );
+
+    log(
+      "GPU DEVICE LOST: NO",
+      "pass"
+    );
+
+    log(
+      "ALL GPU BUFFERS RELEASED: YES",
+      "pass"
+    );
+
+    progress(100,"ALL PASS");
+
+    status(
+      "V10.8 FINAL：UNET + VAE ALL PASS"
+    );
+
+    finalResult=true;
+
+  }catch(error){
+    console.error(error);
+
+    log("");
+    log("========== TEST FAILED ==========","fail");
+    log(
+      error.name+": "+error.message,
+      "fail"
+    );
+
+    status(
+      "验证未完成："+error.message
+    );
+
+  }finally{
+    if(db){
+      try{db.close()}catch(e){}
+      db=null;
+    }
+
+    if(device){
+      try{device.destroy()}catch(e){}
+      device=null;
+    }
+
+    running=false;
+    $("startButton").disabled=false;
+
+    if(finalResult){
+      log("测试结束。IndexedDB 模型数据未修改。","pass");
+    }
+  }
+}
+
+$("startButton").addEventListener("click",run);
+
+log("DreamLite V10.8 已就绪");
+log("等待开始全量 GPU 流式验证");
+</script>
+</body>
+</html>
