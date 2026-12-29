@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V22 Mid Block Audit</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font-family:-apple-system,BlinkMacSystemFont,sans-serif}
+h2{color:#ff83bd}
+.panel{background:#1d1a29;border:1px solid #393249;border-radius:12px;padding:14px;margin:12px 0}
+button{width:100%;padding:15px;border:0;border-radius:12px;background:#a78bfa;color:white;font-size:16px;font-weight:bold}
+button:disabled{opacity:.5}
+#status{color:#ffcf8b;white-space:pre-wrap;line-height:1.6}
+#log{white-space:pre-wrap;word-break:break-word;font:12px/1.55 monospace;color:#c8f5d2;max-height:70vh;overflow:auto}
+.small{color:#aaa;font-size:12px;line-height:1.6}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V22</h2>
+
+<div class="panel">
+<b>Mid Block 真实权重结构审计</b>
+<p class="small">
+读取已导入 IndexedDB 的 UNet 权重。<br>
+检查 Mid ResNet 0、Transformer、Mid ResNet 1。<br>
+不需要重新导入模型。
+</p>
+<button id="run">开始 V22 完整审计</button>
+</div>
+
+<div class="panel"><div id="status">等待开始</div></div>
+<div class="panel"><div id="log"></div></div>
+
+<script>
+"use strict";
+
+const DB_NAME="dreamlite-chunk-store-v1";
+const EXPECTED_SIZE=780074688;
+const EXPECTED_TENSORS=1075;
+const PREFIX="mid_block";
+
+const $=id=>document.getElementById(id);
+let logs=[];
+
+function log(s){
+  logs.push(new Date().toLocaleTimeString()+" | "+s);
+  $("log").textContent=logs.join("\n");
+}
+
+function status(s){
+  $("status").textContent=s;
+  log(s);
+}
+
+function pass(s){log("PASS | "+s)}
+function warn(s){log("WARN | "+s)}
+function fail(s){log("FAIL | "+s)}
+
+function assert(v,m){
+  if(!v)throw new Error(m);
+}
+
+function openDB(){
+  return new Promise((resolve,reject)=>{
+    const r=indexedDB.open(DB_NAME);
+    r.onsuccess=()=>resolve(r.result);
+    r.onerror=()=>reject(r.error);
+  });
+}
+
+function getAll(db,store){
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction(store,"readonly");
+    const r=tx.objectStore(store).getAll();
+    r.onsuccess=()=>resolve(r.result||[]);
+    r.onerror=()=>reject(r.error);
+  });
+}
+
+function pathOf(f){
+  return String(f.relativePath||f.path||f.name||"")
+    .replace(/\\/g,"/");
+}
+
+function toBlob(v){
+  if(v instanceof Blob)return v;
+  if(v instanceof ArrayBuffer)return new Blob([v]);
+  if(ArrayBuffer.isView(v)){
+    return new Blob([
+      v.buffer.slice(v.byteOffset,v.byteOffset+v.byteLength)
+    ]);
+  }
+  return null;
+}
+
+class ChunkReader{
+  constructor(chunks,size,chunkSize){
+    this.map=new Map();
+    this.size=size;
+    this.chunkSize=chunkSize;
+
+    for(const c of chunks){
+      this.map.set(Number(c.index),toBlob(c.blob));
+    }
+  }
+
+  async read(offset,length){
+    assert(offset>=0&&length>=0&&offset+length<=this.size,
+      "读取范围越界");
+
+    const out=new Uint8Array(length);
+    let done=0;
+
+    while(done<length){
+      const pos=offset+done;
+      const index=Math.floor(pos/this.chunkSize);
+      const inner=pos%this.chunkSize;
+      const blob=this.map.get(index);
+
+      assert(blob,"缺少分块 "+index);
+
+      const n=Math.min(length-done,blob.size-inner);
+      assert(n>0,"分块数据长度异常");
+
+      const part=new Uint8Array(
+        await blob.slice(inner,inner+n).arrayBuffer()
+      );
+
+      out.set(part,done);
+      done+=n;
+    }
+
+    return out;
+  }
+}
+
+function parseHeader(bytes){
+  const dv=new DataView(
+    bytes.buffer,bytes.byteOffset,bytes.byteLength
+  );
+
+  const n=Number(dv.getBigUint64(0,true));
+  assert(Number.isSafeInteger(n)&&n>0,"Header 长度异常");
+  assert(8+n<=bytes.length,"Header 不完整");
+
+  const text=new TextDecoder().decode(bytes.subarray(8,8+n));
+
+  return {
+    header:JSON.parse(text),
+    headerEnd:8+n,
+    headerLength:n
+  };
+}
+
+function dtypeBytes(dtype){
+  if(dtype==="BF16"||dtype==="F16")return 2;
+  if(dtype==="F32"||dtype==="I32")return 4;
+  if(dtype==="F64"||dtype==="I64")return 8;
+  if(dtype==="BOOL"||dtype==="I8"||dtype==="U8")return 1;
+  return 0;
+}
+
+function tensorCount(shape){
+  return shape.reduce((a,b)=>a*Number(b),1);
+}
+
+function shapeText(t){
+  return "["+t.shape.join(",")+"]";
+}
+
+function classify(key){
+  if(key.includes(".resnets.0."))return "MID_RESNET_0";
+  if(key.includes(".resnets.1."))return "MID_RESNET_1";
+  if(key.includes(".attentions."))return "MID_TRANSFORMER";
+  return "MID_OTHER";
+}
+
+function stats(){
+  return {
+    MID_RESNET_0:0,
+    MID_TRANSFORMER:0,
+    MID_RESNET_1:0,
+    MID_OTHER:0
+  };
+}
+
+function printTensor(key,t){
+  log(
+    "TENSOR | "+classify(key)+
+    " | "+key+
+    " | shape="+shapeText(t)+
+    " | dtype="+t.dtype
+  );
+}
+
+async function main(){
+  $("run").disabled=true;
+  logs=[];
+
+  let db=null;
+
+  try{
+    status("开始 DreamLite V22 Mid Block 审计");
+
+    assert(isSecureContext,"当前不是安全上下文");
+    assert(indexedDB,"IndexedDB 不可用");
+    assert(navigator.gpu,"当前浏览器没有 WebGPU");
+
+    pass("Secure Context");
+    pass("IndexedDB");
+    pass("WebGPU");
+
+    db=await openDB();
+    pass("IndexedDB 数据库打开成功");
+
+    const [files,chunks]=await Promise.all([
+      getAll(db,"files"),
+      getAll(db,"chunks")
+    ]);
+
+    log("Files: "+files.length);
+    log("Chunks: "+chunks.length);
+
+    const file=files.find(f=>
+      pathOf(f).endsWith("unet/diffusion_pytorch_model.safetensors")
+    );
+
+    assert(file,"找不到 UNet safetensors 文件");
+
+    const size=Number(file.actualSize||file.expectedSize);
+
+    assert(size===EXPECTED_SIZE,"UNet 文件大小不匹配");
+
+    log("UNet fileId: "+file.id);
+    log("UNet size: "+size);
+
+    const selected=chunks.filter(c=>
+      String(c.fileId)===String(file.id)
+    ).sort((a,b)=>Number(a.index)-Number(b.index));
+
+    assert(selected.length===93,
+      "UNet 分块数量异常: "+selected.length);
+
+    for(let i=0;i<selected.length;i++){
+      assert(Number(selected[i].index)===i,
+        "分块序号错误: "+i);
+
+      assert(toBlob(selected[i].blob),
+        "分块 Blob 无效: "+i);
+    }
+
+    const total=selected.reduce(
+      (s,c)=>s+toBlob(c.blob).size,0
+    );
+
+    assert(total===EXPECTED_SIZE,"分块总大小不匹配");
+
+    pass("UNet 分块 93/93");
+    pass("UNet 分块总字节数正确");
+
+    const chunkSize=Number(file.chunkSize||8388608);
+
+    const reader=new ChunkReader(
+      selected,size,chunkSize
+    );
+
+    status("读取 Safetensors Header");
+
+    const first=await reader.read(0,8);
+    const headerLength=Number(
+      new DataView(first.buffer).getBigUint64(0,true)
+    );
+
+    assert(headerLength>0&&headerLength<10000000,
+      "Header 长度不合理");
+
+    const headerBytes=await reader.read(
+      0,8+headerLength
+    );
+
+    const parsed=parseHeader(headerBytes);
+    const header=parsed.header;
+    const headerEnd=parsed.headerEnd;
+
+    const allKeys=Object.keys(header).filter(
+      k=>k!=="__metadata__"
+    );
+
+    assert(allKeys.length===EXPECTED_TENSORS,
+      "Tensor 数量错误: "+allKeys.length);
+
+    pass("Safetensors Header 解析成功");
+    pass("UNet Tensor 数量 1075");
+
+    const midKeys=allKeys.filter(k=>
+      k.startsWith("mid_block.")
+    ).sort();
+
+    assert(midKeys.length>0,"没有找到 Mid Block 权重");
+
+    log("");
+    log("========== MID BLOCK STRUCTURE ==========");
+    log("Mid Block Tensor 数量: "+midKeys.length);
+
+    const counts=stats();
+    const invalid=[];
+    const seen=new Set();
+
+    let totalParams=0;
+    let totalBytes=0;
+    let maxEnd=0;
+
+    for(const key of midKeys){
+      const t=header[key];
+
+      assert(t&&Array.isArray(t.shape),
+        "Tensor Shape 缺失: "+key);
+
+      assert(Array.isArray(t.data_offsets)&&
+        t.data_offsets.length===2,
+        "Tensor offsets 错误: "+key);
+
+      const count=tensorCount(t.shape);
+      const bytesPerElement=dtypeBytes(t.dtype);
+
+      assert(bytesPerElement>0,
+        "不支持的 dtype: "+key+" "+t.dtype);
+
+      const expectedBytes=count*bytesPerElement;
+      const start=Number(t.data_offsets[0]);
+      const end=Number(t.data_offsets[1]);
+      const actualBytes=end-start;
+
+      if(actualBytes!==expectedBytes){
+        invalid.push(key+" 字节长度不匹配");
+      }
+
+      if(start<0||end<start){
+        invalid.push(key+" offsets 非法");
+      }
+
+      if(end>size-headerEnd){
+        invalid.push(key+" 超出文件范围");
+      }
+
+      if(seen.has(key)){
+        invalid.push(key+" 重复");
+      }
+
+      seen.add(key);
+
+      counts[classify(key)]++;
+      totalParams+=count;
+      totalBytes+=actualBytes;
+      maxEnd=Math.max(maxEnd,end);
+
+      printTensor(key,t);
+    }
+
+    log("");
+    log("========== MODULE COUNTS ==========");
+    for(const [name,count] of Object.entries(counts)){
+      log(name+" = "+count);
+    }
+
+    assert(counts.MID_RESNET_0>0,
+      "Mid ResNet 0 没有权重");
+
+    assert(counts.MID_TRANSFORMER>0,
+      "Mid Transformer 没有权重");
+
+    assert(counts.MID_RESNET_1>0,
+      "Mid ResNet 1 没有权重");
+
+    pass("Mid ResNet 0 权重存在");
+    pass("Mid Transformer 权重存在");
+    pass("Mid ResNet 1 权重存在");
+
+    log("");
+    log("========== RESNET 0 ==========");
+
+    const r0=midKeys.filter(k=>
+      k.includes(".resnets.0.")
+    );
+
+    for(const k of r0){
+      const t=header[k];
+      log(k+" | "+shapeText(t)+" | "+t.dtype);
+    }
+
+    log("");
+    log("========== TRANSFORMER ==========");
+
+    const attn=midKeys.filter(k=>
+      k.includes(".attentions.")
+    );
+
+    for(const k of attn){
+      const t=header[k];
+      log(k+" | "+shapeText(t)+" | "+t.dtype);
+    }
+
+    log("");
+    log("========== RESNET 1 ==========");
+
+    const r1=midKeys.filter(k=>
+      k.includes(".resnets.1.")
+    );
+
+    for(const k of r1){
+      const t=header[k];
+      log(k+" | "+shapeText(t)+" | "+t.dtype);
+    }
+
+    log("");
+    log("========== CONFIG EXPECTATIONS ==========");
+
+    log("UNet channels: [256,512,896]");
+    log("Mid channels: 896");
+    log("Mid transformer layers: 1");
+    log("Attention heads: 14");
+    log("Head dimension: 64");
+    log("Cross attention dimension: 2304");
+    log("GroupNorm groups: 32");
+    log("Use separable convolution: true");
+    log("FFN multiplier: 3");
+    log("KV heads: 1");
+
+    const expectedTransformerPrefix=
+      "mid_block.attentions.0.transformer_blocks.0.";
+
+    const transformerKeys=midKeys.filter(k=>
+      k.startsWith(expectedTransformerPrefix)
+    );
+
+    assert(transformerKeys.length>0,
+      "没有找到预期 Transformer Block");
+
+    pass("Mid Transformer Block 0 权重路径正确");
+
+    const resnet0Prefixes=[
+      "mid_block.resnets.0.norm1.",
+      "mid_block.resnets.0.norm2.",
+      "mid_block.resnets.0.time_emb_proj."
+    ];
+
+    const resnet1Prefixes=[
+      "mid_block.resnets.1.norm1.",
+      "mid_block.resnets.1.norm2.",
+      "mid_block.resnets.1.time_emb_proj."
+    ];
+
+    for(const p of resnet0Prefixes){
+      const found=midKeys.some(k=>k.startsWith(p));
+      if(found)pass("ResNet0 component "+p);
+      else warn("ResNet0 component 未发现: "+p);
+    }
+
+    for(const p of resnet1Prefixes){
+      const found=midKeys.some(k=>k.startsWith(p));
+      if(found)pass("ResNet1 component "+p);
+      else warn("ResNet1 component 未发现: "+p);
+    }
+
+    log("");
+    log("========== DATA VALIDATION ==========");
+
+    log("Mid Tensor count: "+midKeys.length);
+    log("Mid parameters: "+totalParams);
+    log("Mid data bytes: "+totalBytes);
+    log("Mid max offset: "+maxEnd);
+    log("Invalid entries: "+invalid.length);
+
+    if(invalid.length){
+      for(const item of invalid)fail(item);
+      throw new Error("Mid Block Tensor 数据检查失败");
+    }
+
+    pass("Mid Block Tensor Shape / dtype / offsets 检查通过");
+    pass("Mid Block Tensor 字节长度检查通过");
+
+    log("");
+    log("========== EXECUTION ORDER ==========");
+    log("1. mid_block.resnets.0");
+    log("2. mid_block.attentions.0");
+    log("3. mid_block.resnets.1");
+
+    log("");
+    log("========== V22 FINAL REPORT ==========");
+    log("PASS | IndexedDB");
+    log("PASS | UNet Safetensors");
+    log("PASS | Mid ResNet 0");
+    log("PASS | Mid Transformer");
+    log("PASS | Mid ResNet 1");
+    log("PASS | Tensor metadata and offsets");
+
+    log("IMPORTANT | 本次只审计真实权重和结构。");
+    log("IMPORTANT | 尚未执行完整 Mid Block GPU Forward。");
+    log("IMPORTANT | 输入激活尚未连接真实 Down Block。");
+
+    status("V22 Mid Block 真实权重审计完成");
+
+  }catch(e){
+    fail("错误: "+String(e&&e.message||e));
+    if(e&&e.stack)log(e.stack);
+    status("V22 审计未通过，请发送完整日志");
+  }finally{
+    if(db)db.close();
+    $("run").disabled=false;
+  }
+}
+
+$("run").addEventListener("click",main);
+</script>
+
+</body>
+</html>
