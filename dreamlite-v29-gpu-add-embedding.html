@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V29 GPU Add Embedding</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#100f18;
+  --panel:#1b1927;
+  --pink:#ff83bd;
+  --green:#66e6a3;
+  --red:#ff7272;
+  --yellow:#ffd477;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;padding:18px;background:var(--bg);color:#eeeaf5;
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h1{color:var(--pink);font-size:22px}
+.panel{
+  background:var(--panel);border:1px solid #393448;
+  border-radius:14px;padding:15px;margin:14px 0;
+}
+button{
+  width:100%;padding:15px;border:0;border-radius:12px;
+  background:var(--pink);color:#241321;font-size:16px;font-weight:700;
+}
+button:disabled{opacity:.5}
+#log{
+  white-space:pre-wrap;overflow-wrap:anywhere;
+  font:11px/1.65 ui-monospace,monospace;
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.warn{color:var(--yellow)}
+p{font-size:13px;line-height:1.6;color:#aaa4b8}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V29</h1>
+<p>真实 add_embedding 权重 GPU 运算审计</p>
+
+<div class="panel">
+  <b>本次测试</b>
+  <p>
+    读取 IndexedDB 中的四个真实 BF16 权重。<br>
+    第一层：512 → 1024。<br>
+    SiLU 激活。<br>
+    第二层：1024 → 1024（GPU 计算前32个输出通道）。<br>
+    CPU 独立参考计算并比较结果。
+  </p>
+  <button id="run">开始 V29 GPU 测试</button>
+</div>
+
+<div class="panel">
+  <div id="status">等待运行</div>
+  <hr style="border-color:#393448">
+  <div id="log">等待运行……</div>
+</div>
+
+<script type="module">
+import {WebGPURuntime} from "./engine/webgpu-runtime.js";
+
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+
+const PATH="unet/diffusion_pytorch_model.safetensors";
+
+const INPUT=512;
+const HIDDEN=1024;
+const SECOND_OUTPUTS=32;
+const WORKGROUP=64;
+
+let runtime=null;
+
+function log(s,type=""){
+  const el=document.createElement("div");
+  el.textContent=s;
+  if(type)el.className=type;
+  logBox.appendChild(el);
+}
+
+function section(s){
+  log("");
+  log("========== "+s+" ==========");
+}
+
+function assert(ok,message){
+  if(!ok)throw new Error(message);
+}
+
+function silu(x){
+  return x/(1+Math.exp(-x));
+}
+
+function createInput(){
+  const a=new Float32Array(INPUT);
+  for(let i=0;i<INPUT;i++){
+    a[i]=Math.sin(i*0.017)*0.5+
+         Math.cos(i*0.031)*0.25;
+  }
+  return a;
+}
+
+function cpuLinear(input,weights,bias,outSize,inSize){
+  const out=new Float32Array(outSize);
+
+  for(let o=0;o<outSize;o++){
+    let sum=bias[o];
+    const base=o*inSize;
+
+    for(let i=0;i<inSize;i++){
+      sum+=weights[base+i]*input[i];
+    }
+
+    out[o]=sum;
+  }
+
+  return out;
+}
+
+function compare(a,b,label){
+  let maxAbs=0;
+  let maxRel=0;
+  let bad=0;
+  let nan=0;
+
+  for(let i=0;i<a.length;i++){
+    if(!Number.isFinite(a[i])||!Number.isFinite(b[i])){
+      nan++;
+      continue;
+    }
+
+    const diff=Math.abs(a[i]-b[i]);
+    const rel=diff/Math.max(0.00001,Math.abs(b[i]));
+
+    maxAbs=Math.max(maxAbs,diff);
+    maxRel=Math.max(maxRel,rel);
+
+    if(diff>0.002+Math.abs(b[i])*0.002)bad++;
+  }
+
+  log(
+    label+
+    " | count="+a.length+
+    " | maxAbs="+maxAbs+
+    " | maxRel="+maxRel+
+    " | failed="+bad+
+    " | NaN/Inf="+nan
+  );
+
+  return{
+    passed:bad===0&&nan===0,
+    maxAbs,
+    maxRel,
+    bad,
+    nan
+  };
+}
+
+function makeGPUBuffer(device,data,usage){
+  const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+
+  const buffer=device.createBuffer({
+    size,
+    usage,
+    mappedAtCreation:false
+  });
+
+  if(data.byteLength){
+    device.queue.writeBuffer(buffer,0,data);
+  }
+
+  return buffer;
+}
+
+async function gpuLinear(device,input,weights,bias,outSize,inSize){
+  const outputBytes=outSize*4;
+
+  const weightBuffer=makeGPUBuffer(
+    device,weights,
+    GPUBufferUsage.STORAGE
+  );
+
+  const biasBuffer=makeGPUBuffer(
+    device,bias,
+    GPUBufferUsage.STORAGE
+  );
+
+  const inputBuffer=makeGPUBuffer(
+    device,input,
+    GPUBufferUsage.STORAGE
+  );
+
+  const outputBuffer=device.createBuffer({
+    size:outputBytes,
+    usage:
+      GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_SRC
+  });
+
+  const readBuffer=device.createBuffer({
+    size:outputBytes,
+    usage:
+      GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.MAP_READ
+  });
+
+  const shader=`
+    struct Params {
+      inputSize:u32,
+      outputSize:u32,
+      reserved0:u32,
+      reserved1:u32
+    };
+
+    @group(0) @binding(0)
+    var<storage,read> weights:array<f32>;
+
+    @group(0) @binding(1)
+    var<storage,read> bias:array<f32>;
+
+    @group(0) @binding(2)
+    var<storage,read> input:array<f32>;
+
+    @group(0) @binding(3)
+    var<storage,read_write> output:array<f32>;
+
+    @group(0) @binding(4)
+    var<uniform> params:Params;
+
+    @compute @workgroup_size(64)
+    fn main(@builtin(global_invocation_id) id:vec3<u32>){
+      let o=id.x;
+
+      if(o>=params.outputSize){
+        return;
+      }
+
+      var sum=bias[o];
+      let base=o*params.inputSize;
+
+      for(var i:u32=0u;i<params.inputSize;i=i+1u){
+        sum=sum+weights[base+i]*input[i];
+      }
+
+      output[o]=sum;
+    }
+  `;
+
+  const module=device.createShaderModule({code:shader});
+
+  const info=await module.getCompilationInfo();
+
+  const errors=info.messages.filter(m=>m.type==="error");
+
+  if(errors.length){
+    throw new Error(
+      "WGSL 编译失败："+errors.map(e=>e.message).join("; ")
+    );
+  }
+
+  const pipeline=await device.createComputePipelineAsync({
+    layout:"auto",
+    compute:{
+      module,
+      entryPoint:"main"
+    }
+  });
+
+  const params=new Uint32Array([
+    inSize,outSize,0,0
+  ]);
+
+  const paramBuffer=makeGPUBuffer(
+    device,params,
+    GPUBufferUsage.UNIFORM
+  );
+
+  const bindGroup=device.createBindGroup({
+    layout:pipeline.getBindGroupLayout(0),
+    entries:[
+      {binding:0,resource:{buffer:weightBuffer}},
+      {binding:1,resource:{buffer:biasBuffer}},
+      {binding:2,resource:{buffer:inputBuffer}},
+      {binding:3,resource:{buffer:outputBuffer}},
+      {binding:4,resource:{buffer:paramBuffer}}
+    ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,bindGroup);
+  pass.dispatchWorkgroups(Math.ceil(outSize/WORKGROUP));
+  pass.end();
+
+  encoder.copyBufferToBuffer(
+    outputBuffer,0,
+    readBuffer,0,
+    outputBytes
+  );
+
+  device.queue.submit([encoder.finish()]);
+
+  await device.queue.onSubmittedWorkDone();
+
+  await readBuffer.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(
+    readBuffer.getMappedRange().slice(0)
+  );
+
+  readBuffer.unmap();
+
+  for(const b of [
+    weightBuffer,biasBuffer,inputBuffer,
+    outputBuffer,readBuffer,paramBuffer
+  ]){
+    b.destroy();
+  }
+
+  return result;
+}
+
+async function readWeight(name,shape){
+  const t=await runtime.readTensor(PATH,name);
+
+  assert(t.dtype==="BF16",name+" 不是 BF16");
+  assert(
+    JSON.stringify(t.shape)===JSON.stringify(shape),
+    name+" Shape 不正确："+JSON.stringify(t.shape)
+  );
+
+  assert(t.data instanceof Float32Array,name+" 数据类型错误");
+  assert(t.data.length===shape.reduce((a,b)=>a*b,1),
+    name+" 数据长度错误");
+
+  log(
+    "PASS | 读取真实权重 "+name+
+    " | BF16 "+JSON.stringify(t.shape),
+    "pass"
+  );
+
+  return t.data;
+}
+
+async function main(){
+  $("run").disabled=true;
+  $("status").textContent="正在运行";
+  logBox.textContent="";
+
+  const buffers=[];
+
+  try{
+    section("DREAMLITE V29 REAL GPU COMPUTE");
+
+    assert(window.isSecureContext,"非安全上下文");
+    assert(navigator.gpu,"WebGPU 不可用");
+
+    log("PASS | Secure Context","pass");
+    log("PASS | WebGPU API","pass");
+
+    section("RUNTIME");
+
+    runtime=new WebGPURuntime();
+    const init=await runtime.init();
+
+    assert(init.success,"Runtime 初始化失败");
+
+    const device=runtime.device;
+
+    log("PASS | IndexedDB 连接","pass");
+    log("PASS | GPU Device 初始化","pass");
+    log("模型文件："+runtime.files.length);
+    log("模型分块："+runtime.chunks.length);
+    log("maxBufferSize："+device.limits.maxBufferSize);
+    log("maxStorageBufferBindingSize："+device.limits.maxStorageBufferBindingSize);
+
+    section("LOAD REAL BF16 WEIGHTS");
+
+    const w1=await readWeight(
+      "add_embedding.linear_1.weight",
+      [HIDDEN,INPUT]
+    );
+
+    const b1=await readWeight(
+      "add_embedding.linear_1.bias",
+      [HIDDEN]
+    );
+
+    const w2=await readWeight(
+      "add_embedding.linear_2.weight",
+      [HIDDEN,HIDDEN]
+    );
+
+    const b2=await readWeight(
+      "add_embedding.linear_2.bias",
+      [HIDDEN]
+    );
+
+    log("PASS | 四个真实 BF16 Tensor 已读取","pass");
+
+    section("DETERMINISTIC INPUT");
+
+    const input=createInput();
+
+    log("Input shape: [1,512]");
+    log("Input sample: "+Array.from(input.slice(0,8)).join(", "));
+    log("说明：这是确定性探针输入，不是真实图片尺寸条件。");
+
+    section("GPU LINEAR 1");
+
+    const gpu1=await gpuLinear(
+      device,input,w1,b1,HIDDEN,INPUT
+    );
+
+    log("PASS | GPU Linear1 完成","pass");
+    log("GPU Linear1 Output: [1,1024]");
+
+    section("CPU LINEAR 1 REFERENCE");
+
+    const cpu1=cpuLinear(
+      input,w1,b1,HIDDEN,INPUT
+    );
+
+    const check1=compare(
+      gpu1,cpu1,
+      "Linear1 GPU / CPU"
+    );
+
+    assert(check1.passed,"Linear1 CPU/GPU 对照失败");
+
+    log("PASS | Linear1 数值对照","pass");
+
+    section("SILU");
+
+    const gpuHidden=new Float32Array(HIDDEN);
+    const cpuHidden=new Float32Array(HIDDEN);
+
+    for(let i=0;i<HIDDEN;i++){
+      gpuHidden[i]=silu(gpu1[i]);
+      cpuHidden[i]=silu(cpu1[i]);
+    }
+
+    const siluCheck=compare(
+      gpuHidden,cpuHidden,
+      "SiLU GPU 输入 / CPU 输入"
+    );
+
+    assert(siluCheck.passed,"SiLU 输入对照失败");
+
+    log("PASS | SiLU 激活完成","pass");
+
+    section("GPU LINEAR 2");
+
+    const gpu2=await gpuLinear(
+      device,
+      gpuHidden,
+      w2,
+      b2,
+      SECOND_OUTPUTS,
+      HIDDEN
+    );
+
+    log("PASS | GPU Linear2 部分输出完成","pass");
+    log("Linear2 GPU 输出通道："+SECOND_OUTPUTS+"/1024");
+
+    section("CPU LINEAR 2 REFERENCE");
+
+    const cpu2=cpuLinear(
+      cpuHidden,
+      w2,
+      b2,
+      SECOND_OUTPUTS,
+      HIDDEN
+    );
+
+    const check2=compare(
+      gpu2,cpu2,
+      "Linear2 GPU / CPU"
+    );
+
+    assert(check2.passed,"Linear2 CPU/GPU 对照失败");
+
+    log("PASS | Linear2 数值对照","pass");
+
+    section("FINAL SUMMARY");
+
+    log("真实权重：4 个 BF16 Tensor");
+    log("Linear1：512 → 1024");
+    log("SiLU：1024");
+    log("Linear2：1024 → 32 个已计算输出通道");
+    log("CPU/GPU 对照：通过");
+    log("Linear1 最大误差："+check1.maxAbs);
+    log("Linear2 最大误差："+check2.maxAbs);
+
+    log("");
+    log("PASS | V29 GPU add_embedding 探针通过","pass");
+
+    $("status").innerHTML=
+      '<span class="pass">V29 GPU 测试通过</span>';
+
+    log("");
+    log("限制：Linear2 本次只计算前32个输出通道。");
+    log("尚未计算完整1024个输出通道。");
+    log("尚未接入真实 time_ids 和完整 UNet。");
+
+  }catch(e){
+    log("");
+    log("FAIL | "+(e.stack||e),"fail");
+    $("status").innerHTML=
+      '<span class="fail">V29 测试失败</span>';
+  }finally{
+    $("run").disabled=false;
+  }
+}
+
+$("run").addEventListener("click",main);
+</script>
+</body>
+</html>
