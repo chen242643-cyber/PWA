@@ -371,8 +371,23 @@ view.setUint32(0,value<<16,true);
 return view.getFloat32(0,true);
 }
 
+/* 修复：BigInt 转 Number 后再创建 Float32Array */
+
 async function convertBF16(tensor){
+
 const bytes=await readTensor(tensor);
+
+const count=Number(tensor.elements);
+
+assert(
+Number.isSafeInteger(count),
+"Tensor 元素数量超出安全范围"
+);
+
+assert(
+bytes.byteLength===count*2,
+"BF16 权重字节数不匹配"
+);
 
 const view=new DataView(
 bytes.buffer,
@@ -380,10 +395,12 @@ bytes.byteOffset,
 bytes.byteLength
 );
 
-const result=new Float32Array(tensor.elements);
+const result=new Float32Array(count);
 
-for(let i=0;i<result.length;i++){
-result[i]=bf16ToFloat(view.getUint16(i*2,true));
+for(let i=0;i<count;i++){
+result[i]=bf16ToFloat(
+view.getUint16(i*2,true)
+);
 }
 
 return result;
@@ -674,7 +691,14 @@ const weight=await convertBF16(weightTensor);
 let bias=new Float32Array(OC);
 
 if(biasTensor){
-assert(biasTensor.elements===OC,"Conv Bias 维度错误");
+
+/* 修复：BigInt 与 Number 不直接比较 */
+
+assert(
+biasTensor.elements===BigInt(OC),
+"Conv Bias 维度错误"
+);
+
 bias=await convertBF16(biasTensor);
 }
 
