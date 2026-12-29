@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>DreamLite V19 Architecture Map</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px;
+ background:#10131c;color:#e8edf7;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+ line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h2{font-size:22px}
+.card{
+ background:#191f2d;border:1px solid #30394c;
+ border-radius:14px;padding:15px;margin:13px 0
+}
+button{
+ width:100%;padding:15px;border:0;border-radius:12px;
+ background:#8b5cf6;color:white;font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.5}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#080b12;border:1px solid #293247;
+ border-radius:12px;padding:12px;
+ font-size:12px;line-height:1.65;
+ max-height:75vh;overflow:auto
+}
+.small{font-size:12px;color:#9ca3af}
+.pass{color:#4ade80}
+.fail{color:#fb7185}
+.warn{color:#fbbf24}
+.info{color:#93c5fd}
+.progress{
+ height:8px;background:#30394c;border-radius:8px;overflow:hidden
+}
+#bar{height:100%;width:0%;background:#8b5cf6}
+</style>
+</head>
+<body>
+<main>
+
+<h2>DreamLite V19 · 真实架构映射</h2>
+
+<div class="card">
+ <p>修复 V18 嵌套模块分类错误</p>
+ <p class="small">
+ 直接读取本地 IndexedDB，不重新导入模型。<br>
+ 独立识别 ResNet、Attention、Transformer、FFN。<br>
+ 分析真实 Down / Mid / Up Block 和模块索引。<br>
+ 不会一次性读取 5GB 模型权重。
+ </p>
+ <div class="progress"><div id="bar"></div></div>
+ <p id="progressText" class="small">等待检测</p>
+ <button id="start">开始 V19 架构映射</button>
+</div>
+
+<div class="card">
+ <div id="summary">等待检测结果</div>
+</div>
+
+<pre id="log">等待开始……</pre>
+
+</main>
+
+<script type="module">
+import {WebGPURuntime}
+from "./engine/webgpu-runtime.js";
+
+const $=id=>document.getElementById(id);
+
+let runtime=null;
+let pass=0,fail=0,warn=0;
+let report=[];
+let logBox=$("log");
+
+function log(s,type=""){
+ const el=document.createElement("div");
+ el.textContent=s;
+ if(type)el.className=type;
+ logBox.appendChild(el);
+ console.log(s);
+}
+
+function check(name,ok,detail=""){
+ if(ok){
+  pass++;
+  log("PASS | "+name+(detail?" | "+detail:""),"pass");
+ }else{
+  fail++;
+  log("FAIL | "+name+(detail?" | "+detail:""),"fail");
+ }
+ report.push({name,ok,detail});
+}
+
+function warning(name,detail=""){
+ warn++;
+ log("WARN | "+name+(detail?" | "+detail:""),"warn");
+ report.push({name,warning:true,detail});
+}
+
+function info(name,detail=""){
+ log("INFO | "+name+(detail?" | "+detail:""),"info");
+}
+
+function progress(p,name){
+ $("bar").style.width=p+"%";
+ $("progressText").textContent=p+"% · "+name;
+}
+
+function assert(v,m){
+ if(!v)throw Error(m);
+}
+
+function countShape(shape){
+ assert(Array.isArray(shape),"Shape不是数组");
+ let n=1;
+ for(const d of shape){
+  assert(Number.isSafeInteger(d)&&d>=0,"非法Shape维度");
+  n*=d;
+  assert(Number.isSafeInteger(n),"参数数量超出安全范围");
+ }
+ return n;
+}
+
+function dtypeBytes(dtype){
+ const map={
+  BOOL:1,U8:1,I8:1,
+  F16:2,BF16:2,I16:2,U16:2,
+  F32:4,I32:4,U32:4,
+  F64:8,I64:8,U64:8
+ };
+ return map[dtype]||0;
+}
+
+function getBlock(name){
+ const m=name.match(
+  /^(down_blocks\.\d+|up_blocks\.\d+|mid_block)(?:\.|$)/
+ );
+ return m?m[1]:"OTHER";
+}
+
+function addSet(map,key,value){
+ if(!map.has(key))map.set(key,new Set());
+ map.get(key).add(value);
+}
+
+function addCount(map,key){
+ map.set(key,(map.get(key)||0)+1);
+}
+
+/*
+ * 独立标签分类：
+ * 一个 Tensor 可以同时属于 Attention、
+ * Transformer、FFN 等多个类别。
+ * 不再使用 V18 的互斥 return 分类。
+ */
+function classifyIndependent(name){
+ const tags=[];
+
+ if(/\.resnets\./.test(name))
+  tags.push("ResNet");
+
+ if(/\.attentions\./.test(name))
+  tags.push("Attention");
+
+ if(/transformer_blocks\.\d+/.test(name))
+  tags.push("Transformer");
+
+ if(/\.ff\.|feed_forward|\.ffn\./i.test(name))
+  tags.push("FFN");
+
+ if(/downsamplers\./.test(name))
+  tags.push("Downsample");
+
+ if(/upsamplers\./.test(name))
+  tags.push("Upsample");
+
+ if(/time_emb_proj|time_embedding|add_embedding/.test(name))
+  tags.push("TimeEmbedding");
+
+ if(/to_q\.|to_k\.|to_v\.|to_out\./.test(name))
+  tags.push("AttentionProjection");
+
+ if(/norm_q|norm_k/.test(name))
+  tags.push("QKNorm");
+
+ return tags;
+}
+
+function extractIndex(name,regex){
+ const m=name.match(regex);
+ return m?Number(m[1]):null;
+}
+
+function analyze(header){
+ const entries=Object.entries(header)
+  .filter(([k])=>k!=="__metadata__");
+
+ const result={
+  total:entries.length,
+  valid:0,
+  invalid:0,
+  parameters:0,
+  bytes:0,
+  types:{},
+  tags:{},
+  blocks:{},
+  blockNames:new Set(),
+  resnets:new Map(),
+  attentions:new Map(),
+  transformers:new Map(),
+  ffn:new Map(),
+  projections:new Map(),
+  downsample:new Map(),
+  upsample:new Map(),
+  errors:[],
+  samples:[]
+ };
+
+ for(const [name,item] of entries){
+  try{
+   assert(item&&typeof item==="object","Tensor记录无效");
+
+   const count=countShape(item.shape);
+   const unit=dtypeBytes(item.dtype);
+
+   assert(unit>0,"不支持的数据类型："+item.dtype);
+
+   const offsets=item.data_offsets;
+
+   assert(
+    Array.isArray(offsets)&&offsets.length===2,
+    "Offset格式错误"
+   );
+
+   const start=offsets[0];
+   const end=offsets[1];
+
+   assert(
+    Number.isSafeInteger(start)&&
+    Number.isSafeInteger(end)&&
+    start>=0&&end>=start,
+    "Offset非法"
+   );
+
+   const bytes=end-start;
+
+   assert(bytes===count*unit,"Tensor字节长度错误");
+
+   result.valid++;
+   result.parameters+=count;
+   result.bytes+=bytes;
+
+   addCount(result.types,item.dtype);
+
+   const block=getBlock(name);
+   result.blockNames.add(block);
+   addCount(result.blocks,block);
+
+   const tags=classifyIndependent(name);
+
+   for(const tag of tags){
+    addCount(result.tags,tag);
+   }
+
+   const down=extractIndex(name,/^down_blocks\.(\d+)/);
+   const up=extractIndex(name,/^up_blocks\.(\d+)/);
+   const attn=extractIndex(name,/\.attentions\.(\d+)/);
+   const transformer=extractIndex(
+    name,/\.transformer_blocks\.(\d+)/
+   );
+   const resnet=extractIndex(name,/\.resnets\.(\d+)/);
+
+   if(down!==null&&resnet!==null)
+    addSet(result.resnets,"down_blocks."+down,resnet);
+
+   if(up!==null&&resnet!==null)
+    addSet(result.resnets,"up_blocks."+up,resnet);
+
+   if(name.startsWith("mid_block.")&&resnet!==null)
+    addSet(result.resnets,"mid_block",resnet);
+
+   if(attn!==null){
+    if(down!==null)
+     addSet(result.attentions,"down_blocks."+down,attn);
+    if(up!==null)
+     addSet(result.attentions,"up_blocks."+up,attn);
+    if(name.startsWith("mid_block."))
+     addSet(result.attentions,"mid_block",attn);
+   }
+
+   if(transformer!==null){
+    const parent=name.match(
+     /^(down_blocks\.\d+\.attentions\.\d+|up_blocks\.\d+\.attentions\.\d+|mid_block\.attentions\.\d+)/
+    );
+    if(parent)
+     addSet(result.transformers,parent[1],transformer);
+   }
+
+   if(tags.includes("FFN")){
+    const parent=name.match(
+     /^(down_blocks\.\d+\.attentions\.\d+\.transformer_blocks\.\d+|up_blocks\.\d+\.attentions\.\d+\.transformer_blocks\.\d+|mid_block\.attentions\.\d+\.transformer_blocks\.\d+)/
+    );
+    if(parent)
+     addSet(result.ffn,parent[1],name);
+   }
+
+   if(tags.includes("AttentionProjection"))
+    addCount(result.projections,block);
+
+   if(tags.includes("Downsample"))
+    addCount(result.downsample,block);
+
+   if(tags.includes("Upsample"))
+    addCount(result.upsample,block);
+
+   if(result.samples.length<12){
+    result.samples.push({
+     name,shape:item.shape,dtype:item.dtype,tags
+    });
+   }
+
+  }catch(e){
+   result.invalid++;
+   if(result.errors.length<30)
+    result.errors.push(name+" | "+e.message);
+  }
+ }
+
+ return result;
+}
+
+function printMap(title,map){
+ log("");
+ log("【"+title+"】");
+
+ if(!map.size){
+  info(title,"没有匹配到模块");
+  return;
+ }
+
+ for(const [key,value] of map){
+  const v=value instanceof Set
+   ?Array.from(value).sort((a,b)=>a-b).join(",")
+   :value;
+
+  info(key,String(v));
+ }
+}
+
+async function readConfig(path){
+ const file=runtime.findFile(path);
+ if(!file)return null;
+
+ const reader=runtime.getReader(file);
+ const size=Number(file.actualSize||file.expectedSize||0);
+
+ if(!size||size>2*1024*1024)return null;
+
+ const bytes=await reader.read(0,size);
+
+ return JSON.parse(
+  new TextDecoder().decode(bytes)
+ );
+}
+
+async function run(){
+ $("start").disabled=true;
+ logBox.textContent="";
+ pass=0;fail=0;warn=0;report=[];
+
+ try{
+  progress(3,"初始化 Runtime");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  check("Runtime 初始化",init.success);
+  check("IndexedDB 文件清单",runtime.files.length>0,
+   runtime.files.length+" files");
+  check("IndexedDB 模型分块",runtime.chunks.length>0,
+   runtime.chunks.length+" chunks");
+
+  progress(12,"查找模型文件");
+
+  const unet=runtime.findFile(
+   "unet/diffusion_pytorch_model.safetensors"
+  );
+
+  assert(unet,"找不到 UNet 模型文件");
+
+  check("UNet 文件存在",true,
+   Number(unet.actualSize||unet.expectedSize).toLocaleString()+" bytes");
+
+  progress(20,"读取真实 UNet Header");
+
+  const model=await runtime.readHeader(
+   "unet/diffusion_pytorch_model.safetensors"
+  );
+
+  const stats=analyze(model.header);
+
+  log("");
+  log("========== DREAMLITE V19 ==========");
+  log("UNet Tensor 总数："+stats.total);
+  log("有效 Tensor："+stats.valid);
+  log("无效 Tensor："+stats.invalid);
+  log("参数数量："+stats.parameters.toLocaleString());
+  log("Tensor 数据字节："+stats.bytes.toLocaleString());
+  log("数据类型："+JSON.stringify(stats.types));
+
+  check("UNet Tensor 数量",stats.total===1075,stats.total);
+  check("全部 Tensor 结构有效",
+   stats.valid===stats.total&&stats.invalid===0,
+   stats.valid+"/"+stats.total);
+  check("UNet 参数数量",
+   stats.parameters===389968388,
+   stats.parameters.toLocaleString());
+
+  progress(35,"独立模块分类");
+
+  log("");
+  log("========== 独立模块标签 ==========");
+
+  for(const [tag,count] of Object.entries(stats.tags)){
+   info(tag,count+" tensors");
+  }
+
+  check("ResNet 标签存在",!!stats.tags.ResNet,
+   stats.tags.ResNet||0);
+
+  check("Attention 标签存在",!!stats.tags.Attention,
+   stats.tags.Attention||0);
+
+  check("Transformer 独立识别",
+   !!stats.tags.Transformer,
+   stats.tags.Transformer||0);
+
+  check("FFN 独立识别",
+   !!stats.tags.FFN,
+   stats.tags.FFN||0);
+
+  check("Attention Projection 识别",
+   !!stats.tags.AttentionProjection,
+   stats.tags.AttentionProjection||0);
+
+  progress(48,"Block 索引映射");
+
+  log("");
+  log("========== Block Tensor 分布 ==========");
+
+  for(const [key,count] of stats.blocks){
+   info(key,count+" tensors");
+  }
+
+  const downKeys=[...stats.blockNames]
+   .filter(x=>/^down_blocks\./.test(x))
+   .sort();
+
+  const upKeys=[...stats.blockNames]
+   .filter(x=>/^up_blocks\./.test(x))
+   .sort();
+
+  check("Down Block 索引",
+   downKeys.length===3,downKeys.join(","));
+
+  check("Up Block 索引",
+   upKeys.length===3,upKeys.join(","));
+
+  check("Mid Block 存在",
+   stats.blockNames.has("mid_block"));
+
+  printMap("ResNet 索引",stats.resnets);
+  printMap("Attention 索引",stats.attentions);
+  printMap("Transformer 层索引",stats.transformers);
+
+  progress(62,"检查 Transformer 连续索引");
+
+  let continuousCount=0;
+  let discontinuous=[];
+
+  for(const [parent,set] of stats.transformers){
+   const ids=[...set].sort((a,b)=>a-b);
+   const continuous=ids.length>0&&
+    ids.every((v,i)=>v===i);
+
+   if(continuous)continuousCount++;
+   else discontinuous.push(parent+":"+ids.join(","));
+  }
+
+  check("Transformer 索引连续",
+   discontinuous.length===0,
+   continuousCount+" groups");
+
+  if(discontinuous.length){
+   for(const x of discontinuous)
+    warning("Transformer 索引异常",x);
+  }
+
+  progress(72,"检查配置文件");
+
+  const configPaths=[
+   "unet/config.json",
+   "vae/config.json",
+   "model_index.json",
+   "scheduler/scheduler_config.json"
+  ];
+
+  let configCount=0;
+
+  for(const path of configPaths){
+   try{
+    const cfg=await readConfig(path);
+    if(cfg){
+     configCount++;
+     check("配置读取 "+path,true);
+     if(path==="unet/config.json"){
+      check("UNet 类名",
+       cfg._class_name==="DreamLiteUNetModel",
+       cfg._class_name);
+      check("UNet 通道配置",
+       JSON.stringify(cfg.block_out_channels)==="[256,512,896]",
+       JSON.stringify(cfg.block_out_channels));
+      check("UNet Transformer 配置",
+       JSON.stringify(cfg.transformer_layers_per_block)==="[1,2,4]",
+       JSON.stringify(cfg.transformer_layers_per_block));
+      check("UNet Cross Attention 维度",
+       cfg.cross_attention_dim===2304,
+       cfg.cross_attention_dim);
+     }
+    }else{
+     warning("配置文件未找到",path);
+    }
+   }catch(e){
+    warning("配置读取异常",path+" | "+e.message);
+   }
+  }
+
+  progress(84,"检查真实模块命名");
+
+  log("");
+  log("========== Tensor 样本 ==========");
+
+  for(const item of stats.samples){
+   info(
+    item.name,
+    JSON.stringify(item.shape)+
+    " "+item.dtype+
+    " ["+item.tags.join(",")+"]"
+   );
+  }
+
+  log("");
+  log("========== FFN 命名样本 ==========");
+
+  let ffnSamples=0;
+
+  for(const [name,item] of Object.entries(model.header)){
+   if(name==="__metadata__")continue;
+
+   if(/\.ff\.|feed_forward|\.ffn\./i.test(name)){
+    info(name,JSON.stringify(item.shape));
+    ffnSamples++;
+    if(ffnSamples>=20)break;
+   }
+  }
+
+  check("FFN 命名样本扫描",ffnSamples>0,
+   ffnSamples+" samples");
+
+  progress(92,"生成结构结论");
+
+  warning(
+   "Skip Connection",
+   "Tensor 名称不能单独证明运行时 Skip 拼接顺序和 Shape"
+  );
+
+  warning(
+   "Down/Mid/Up 前向顺序",
+   "已建立权重分组，仍需逐层执行激活验证"
+  );
+
+  warning(
+   "Attention/GQA 前向",
+   "当前只确认模块和权重映射，未执行完整真实激活"
+  );
+
+  warning(
+   "ResNet 完整前向",
+   "此前已验证真实权重算子链，但尚未连接完整 UNet 激活"
+  );
+
+  warning(
+   "端到端生图",
+   "Text Encoder、Scheduler、UNet、VAE 尚未完成完整串联"
+  );
+
+  progress(100,"审计完成");
+
+  log("");
+  log("========== V19 SUMMARY ==========");
+  log("PASS："+pass);
+  log("FAIL："+fail);
+  log("WARN："+warn);
+
+  $("summary").innerHTML=
+   "<h3>V19 审计完成</h3>"+
+   "<p class='pass'>PASS："+pass+"</p>"+
+   "<p class='fail'>FAIL："+fail+"</p>"+
+   "<p class='warn'>WARN："+warn+"</p>"+
+   "<p>有效 Tensor："+stats.valid+"/"+stats.total+"</p>"+
+   "<p>Transformer："+(stats.tags.Transformer||0)+"</p>"+
+   "<p>FFN："+(stats.tags.FFN||0)+"</p>";
+
+  log("==================================");
+
+  window.DREAMLITE_V19_REPORT={
+   version:"19.0",
+   pass,fail,warn,
+   tensorStats:stats,
+   report
+  };
+
+ }catch(e){
+  fail++;
+  log("FATAL | "+(e.stack||e.message),"fail");
+
+  $("summary").innerHTML=
+   "<h3 class='fail'>审计中断</h3>"+
+   "<p>"+e.message+"</p>";
+ }finally{
+  $("start").disabled=false;
+ }
+}
+
+$("start").addEventListener("click",run);
+
+</script>
+</body>
+</html>
