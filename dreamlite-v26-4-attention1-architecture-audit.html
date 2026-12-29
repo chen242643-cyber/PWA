@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V26.4 Attention1 Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font:15px/1.6 -apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#211e2d;padding:16px;
+ border-radius:12px;margin:14px 0
+}
+button{
+ width:100%;padding:14px;border:0;border-radius:10px;
+ background:#ff83bd;color:#241321;font-size:16px;font-weight:bold
+}
+pre{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#171521;padding:12px;border-radius:9px;
+ font:12px/1.6 monospace;max-height:70vh;overflow:auto
+}
+#status{color:#71e0ad}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V26.4 · Attention1 Audit</h2>
+<div class="card">
+ <p>读取 IndexedDB 中的真实 Attention1 BF16 权重。</p>
+ <p>检查 Cross-Only Transformer 架构、Tensor Shape、数据长度及数值有效性。</p>
+ <p>不重新导入模型，不调用 API。</p>
+ <button id="run">开始 V26.4 审计</button>
+ <p id="status">等待开始</p>
+</div>
+<div class="card">
+ <b>诊断报告</b>
+ <pre id="log">等待运行……</pre>
+ <button id="copy">复制报告</button>
+</div>
+</main>
+
+<script type="module">
+import {WebGPURuntime} from "./engine/webgpu-runtime.js";
+
+"use strict";
+
+const $=id=>document.getElementById(id);
+const UNET="unet/diffusion_pytorch_model.safetensors";
+const PREFIX="down_blocks.0.attentions.1.";
+const TP=PREFIX+"transformer_blocks.0.";
+
+let logs=[];
+let runtime=null;
+
+function log(s){
+ logs.push(s);
+ $("log").textContent=logs.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+}
+
+function assert(v,s){
+ if(!v)throw Error(s);
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function same(a,b){
+ return JSON.stringify(a)===JSON.stringify(b);
+}
+
+async function checkTensor(name,shape){
+ const full=TP+name;
+ const t=await runtime.readTensor(UNET,full);
+
+ assert(t,"缺少 Tensor："+full);
+ assert(t.dtype==="BF16","dtype 错误："+full+" "+t.dtype);
+ assert(
+  same(t.shape,shape),
+  "Shape 错误："+full+
+  " actual="+JSON.stringify(t.shape)+
+  " expected="+JSON.stringify(shape)
+ );
+ assert(
+  t.data.length===product(shape),
+  "数据长度错误："+full
+ );
+
+ for(let i=0;i<t.data.length;i++){
+  if(!Number.isFinite(t.data[i])){
+   throw Error("NaN/Inf："+full+" index="+i);
+  }
+ }
+
+ log("PASS | "+name+" | "+JSON.stringify(shape)+" | BF16");
+ return t;
+}
+
+async function run(){
+ $("run").disabled=true;
+ logs=[];
+
+ try{
+  log("========== DREAMLITE V26.4 ==========");
+
+  assert(isSecureContext,"需要 HTTPS 安全上下文");
+  assert(navigator.gpu,"WebGPU 不可用");
+  log("PASS | Secure Context");
+  log("PASS | WebGPU API");
+
+  runtime=new WebGPURuntime();
+  const init=await runtime.init();
+
+  assert(init&&init.success,"Runtime 初始化失败");
+  log("PASS | IndexedDB Runtime");
+
+  const file=runtime.findFile(UNET);
+  assert(file&&file.status==="complete","UNet 文件不完整");
+
+  log("PASS | UNet 文件完整");
+  log("模型文件数："+runtime.files.length);
+  log("模型分块数："+runtime.chunks.length);
+  log("UNet 大小："+(file.actualSize||file.size));
+
+  log("");
+  log("========== OUTER ATTENTION ==========");
+
+  const outer=[
+   ["norm.weight",[256]],
+   ["norm.bias",[256]],
+   ["proj_in.weight",[256,256]],
+   ["proj_in.bias",[256]],
+   ["proj_out.weight",[256,256]],
+   ["proj_out.bias",[256]]
+  ];
+
+  let outerCount=0;
+
+  for(const [name,shape] of outer){
+   const t=await runtime.readTensor(UNET,PREFIX+name);
+   assert(t,"缺少 Outer Tensor："+name);
+   assert(t.dtype==="BF16","Outer dtype 错误："+name);
+   assert(same(t.shape,shape),"Outer Shape 错误："+name);
+   assert(t.data.length===product(shape),"Outer 数据长度错误："+name);
+   outerCount++;
+   log("PASS | Outer "+name+" | "+JSON.stringify(shape));
+  }
+
+  log("Outer Tensor 数量："+outerCount);
+
+  log("");
+  log("========== TRANSFORMER BLOCK ==========");
+
+  const specs=[
+   ["norm1.weight",[256]],
+   ["norm1.bias",[256]],
+   ["norm2.weight",[256]],
+   ["norm2.bias",[256]],
+   ["norm3.weight",[256]],
+   ["norm3.bias",[256]],
+
+   ["attn2.to_q.weight",[256,256]],
+   ["attn2.to_k.weight",[64,2304]],
+   ["attn2.to_v.weight",[64,2304]],
+   ["attn2.norm_q.weight",[64]],
+   ["attn2.norm_k.weight",[64]],
+   ["attn2.to_out.0.weight",[256,256]],
+   ["attn2.to_out.0.bias",[256]],
+
+   ["ff.net.0.proj.weight",[1536,256]],
+   ["ff.net.0.proj.bias",[1536]],
+   ["ff.net.2.weight",[256,768]],
+   ["ff.net.2.bias",[256]]
+  ];
+
+  for(const [name,shape] of specs){
+   await checkTensor(name,shape);
+  }
+
+  log("");
+  log("========== SELF ATTENTION 检查 ==========");
+
+  const header=await runtime.readHeader(UNET);
+  assert(header&&header.header,"读取 Header 失败");
+
+  const keys=Object.keys(header.header);
+  const attn1Keys=keys.filter(k=>
+   k.startsWith(TP+"attn1.")
+  );
+
+  if(attn1Keys.length===0){
+   log("PASS | 没有 attn1 Tensor");
+   log("INFO | 与 Attention0 的 Cross-Only 结构预期一致");
+  }else{
+   log("INFO | 检测到 attn1 Tensor："+attn1Keys.length);
+   for(const k of attn1Keys)log("FOUND | "+k);
+  }
+
+  log("");
+  log("========== 架构参数 ==========");
+  log("Hidden Dimension：256");
+  log("Context Dimension：2304");
+  log("Query Heads：4");
+  log("KV Heads：1");
+  log("Head Dimension：64");
+  log("FFN Projection：1536");
+  log("GEGLU Output：768");
+  log("Transformer Layers：1");
+
+  log("");
+  log("========== FINAL ==========");
+  log("PASS | Attention1 外层权重检查");
+  log("PASS | Attention1 Transformer 权重检查");
+  log("PASS | BF16 数据检查");
+  log("PASS | Shape 检查");
+  log("PASS | Tensor 数值检查");
+
+  log("Attention1 结构审计完成");
+  $("status").textContent="V26.4 审计完成";
+
+ }catch(e){
+  log("");
+  log("FAIL | "+e.message);
+  if(e.stack)log(e.stack);
+  $("status").textContent="失败："+e.message;
+
+ }finally{
+  try{runtime?.destroy()}catch(e){}
+  runtime=null;
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText(logs.join("\n"));
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  $("status").textContent="请长按报告复制";
+ }
+});
+</script>
+</body>
+</html>
