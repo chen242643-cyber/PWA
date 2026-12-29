@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.6.1 Diagnostic</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#100f18;color:#eee;font-family:Arial,sans-serif}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#201d2c;padding:16px;border-radius:14px;margin:14px 0}
+button{display:block;width:100%;border:0;border-radius:10px;padding:14px;margin:8px 0;background:#a78bfa;color:#171321;font-weight:bold}
+progress{width:100%;height:20px}
+pre{white-space:pre-wrap;word-break:break-word;background:#11101a;padding:13px;border-radius:9px;font-size:12px;line-height:1.6}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V10.6.1</h2>
+<p class="small">
+UNet + VAE 精确诊断<br>
+不重新读取 Text Encoder · 不修改模型数据
+</p>
+
+<div class="card">
+<h3>① 数据库</h3>
+<pre id="db">等待连接</pre>
+</div>
+
+<div class="card">
+<h3>② 诊断进度</h3>
+<progress id="progress" value="0" max="100"></progress>
+<pre id="status">等待开始</pre>
+<button id="start">开始诊断 UNet + VAE</button>
+</div>
+
+<div class="card">
+<h3>③ 诊断报告</h3>
+<pre id="report">等待诊断</pre>
+<button id="copy">复制完整报告</button>
+</div>
+</main>
+
+<script>
+"use strict";
+
+const DB_NAME="dreamlite-chunk-store-v1";
+const CHUNK_SIZE=8*1024*1024;
+
+const MODELS=[
+ {
+  path:"unet/diffusion_pytorch_model.safetensors",
+  expectedTensors:1075
+ },
+ {
+  path:"vae/diffusion_pytorch_model.safetensors",
+  expectedTensors:134
+ }
+];
+
+const $=id=>document.getElementById(id);
+
+let db=null;
+let running=false;
+let lines=[];
+let completed=0;
+let total=0;
+
+const crcTable=new Uint32Array(256);
+
+for(let n=0;n<256;n++){
+ let c=n;
+ for(let k=0;k<8;k++){
+  c=(c&1)?(0xedb88320^(c>>>1)):(c>>>1);
+ }
+ crcTable[n]=c>>>0;
+}
+
+function crcUpdate(crc,data){
+ for(let i=0;i<data.length;i++){
+  crc=crcTable[(crc^data[i])&255]^(crc>>>8);
+ }
+ return crc>>>0;
+}
+
+function crcFinish(crc){
+ return (crc^0xffffffff)>>>0;
+}
+
+function hex(n){
+ return "0x"+(n>>>0).toString(16).padStart(8,"0");
+}
+
+function fmt(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(3)+" GiB";
+ if(n>=1024**2)return (n/1024**2).toFixed(2)+" MiB";
+ if(n>=1024)return (n/1024).toFixed(2)+" KiB";
+ return n+" bytes";
+}
+
+function out(s){
+ lines.push(String(s));
+ $("report").textContent=lines.join("\n");
+}
+
+function errorText(e){
+ if(!e)return "未知错误";
+
+ return [
+  "名称："+(e.name||""),
+  "消息："+(e.message||String(e)),
+  "错误码："+(e.code??""),
+  "堆栈："+(e.stack||"无")
+ ].join("\n");
+}
+
+function update(message){
+ $("progress").value=total?
+  Math.min(100,completed/total*100):0;
+
+ $("status").textContent=
+  (total?(completed/total*100).toFixed(2)+"%\n":"")+
+  fmt(completed)+" / "+fmt(total)+
+  "\n"+message;
+}
+
+function request(req){
+ return new Promise((resolve,reject)=>{
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error||new Error("IndexedDB 请求失败"));
+ });
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(DB_NAME,1);
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+  req.onblocked=()=>reject(new Error("数据库被其他页面占用"));
+ });
+}
+
+async function allFiles(){
+ const tx=db.transaction("files","readonly");
+ return await request(tx.objectStore("files").getAll());
+}
+
+async function getChunk(fileId,index){
+ const id=fileId+"::"+String(index).padStart(8,"0");
+ const tx=db.transaction("chunks","readonly");
+ return await request(tx.objectStore("chunks").get(id));
+}
+
+function getMeta(records,path){
+ const found=records.filter(x=>
+  x.relativePath===path&&x.status==="complete"
+ );
+
+ found.sort((a,b)=>(b.updated||0)-(a.updated||0));
+ return found[0]||null;
+}
+
+function parseHeader(bytes,fileSize){
+ if(bytes.length<8)throw new Error("首块不足 8 字节");
+
+ let length=0;
+ for(let i=0;i<8;i++){
+  length+=bytes[i]*Math.pow(256,i);
+ }
+
+ if(!Number.isSafeInteger(length)||length<=0){
+  throw new Error("Header 长度无效："+length);
+ }
+
+ if(length+8>bytes.length){
+  throw new Error(
+   "Header 超出首个分块。Header="+length+
+   "，首块="+bytes.length
+  );
+ }
+
+ if(length+8>fileSize){
+  throw new Error("Header 超出模型文件大小");
+ }
+
+ const text=new TextDecoder("utf-8",{fatal:true})
+  .decode(bytes.slice(8,8+length));
+
+ const header=JSON.parse(text);
+
+ return {header,length,dataStart:length+8};
+}
+
+const DTYPE_BYTES={
+ F64:8,I64:8,U64:8,
+ F32:4,I32:4,U32:4,
+ F16:2,BF16:2,I16:2,U16:2,
+ F8_E4M3:1,F8_E5M2:1,
+ I8:1,U8:1,BOOL:1
+};
+
+function inspect(parsed,fileSize,expectedTensors){
+ const entries=Object.entries(parsed.header)
+  .filter(([k])=>k!=="__metadata__");
+
+ const errors=[];
+ const dtypes={};
+ const dimensions={};
+ const ranges=[];
+
+ const dataLength=fileSize-parsed.dataStart;
+ let tensorBytes=0;
+ let known=0;
+ let unknown=0;
+
+ for(const [name,t] of entries){
+  if(!t||typeof t!=="object"){
+   errors.push("无效 Tensor："+name);
+   continue;
+  }
+
+  dtypes[t.dtype]=(dtypes[t.dtype]||0)+1;
+
+  if(!Array.isArray(t.shape)){
+   errors.push("Shape 无效："+name);
+   continue;
+  }
+
+  dimensions[t.shape.length]=(dimensions[t.shape.length]||0)+1;
+
+  if(!Array.isArray(t.data_offsets)||t.data_offsets.length!==2){
+   errors.push("Offset 无效："+name);
+   continue;
+  }
+
+  const start=t.data_offsets[0];
+  const end=t.data_offsets[1];
+
+  if(!Number.isSafeInteger(start)||
+     !Number.isSafeInteger(end)||
+     start<0||end<start||end>dataLength){
+   errors.push("Offset 越界："+name);
+   continue;
+  }
+
+  const width=DTYPE_BYTES[t.dtype];
+
+  if(width){
+   known++;
+
+   let elements=1;
+
+   for(const dim of t.shape){
+    if(!Number.isSafeInteger(dim)||dim<0){
+     errors.push("Shape 维度错误："+name);
+     elements=null;
+     break;
+    }
+
+    elements*=dim;
+
+    if(!Number.isSafeInteger(elements)){
+     errors.push("Shape 元素溢出："+name);
+     elements=null;
+     break;
+    }
+   }
+
+   if(elements!==null&&elements*width!==end-start){
+    errors.push("Tensor 字节长度不符："+name);
+   }
+  }else{
+   unknown++;
+  }
+
+  tensorBytes+=end-start;
+  ranges.push({name,start,end});
+ }
+
+ ranges.sort((a,b)=>a.start-b.start);
+
+ let overlaps=0;
+
+ for(let i=1;i<ranges.length;i++){
+  if(ranges[i].start<ranges[i-1].end){
+   overlaps++;
+   errors.push(
+    "Offset 重叠："+ranges[i-1].name+
+    " / "+ranges[i].name
+   );
+  }
+ }
+
+ if(entries.length!==expectedTensors){
+  errors.push(
+   "Tensor 数量不符：实际 "+entries.length+
+   "，预期 "+expectedTensors
+  );
+ }
+
+ return {
+  count:entries.length,
+  dtypes,dimensions,
+  dataLength,tensorBytes,
+  known,unknown,overlaps,errors
+ };
+}
+
+async function audit(spec,records){
+ out("");
+ out("======================================");
+ out("模型："+spec.path);
+ out("======================================");
+
+ const meta=getMeta(records,spec.path);
+
+ if(!meta)throw new Error("找不到 complete 文件记录");
+
+ out("文件 ID："+meta.id);
+ out("状态："+meta.status);
+ out("预期文件大小："+fmt(meta.expectedSize));
+ out("数据库分块数："+meta.chunkCount);
+ out("记录 chunkSize："+meta.chunkSize);
+
+ if(meta.status!=="complete"){
+  throw new Error("文件状态不是 complete");
+ }
+
+ const expectedCount=Math.ceil(meta.expectedSize/CHUNK_SIZE);
+
+ out("按文件大小计算的分块数："+expectedCount);
+
+ if(meta.chunkSize!==CHUNK_SIZE){
+  throw new Error(
+   "分块大小不匹配：记录="+meta.chunkSize+
+   "，当前程序="+CHUNK_SIZE
+  );
+ }
+
+ if(meta.chunkCount!==expectedCount){
+  throw new Error(
+   "分块数量不匹配：记录="+meta.chunkCount+
+   "，预期="+expectedCount
+  );
+ }
+
+ let crc=0xffffffff;
+ let size=0;
+ let first=null;
+
+ for(let i=0;i<meta.chunkCount;i++){
+  update("读取 "+spec.path+
+   "\n分块 "+(i+1)+"/"+meta.chunkCount);
+
+  let record;
+
+  try{
+   record=await getChunk(meta.id,i);
+  }catch(e){
+   throw new Error(
+    "读取分块数据库失败，索引="+i+
+    "\n"+errorText(e)
+   );
+  }
+
+  if(!record){
+   throw new Error("分块不存在，索引="+i);
+  }
+
+  if(record.id!==meta.id+"::"+String(i).padStart(8,"0")){
+   throw new Error("分块 ID 不匹配，索引="+i);
+  }
+
+  if(record.fileId!==meta.id){
+   throw new Error("分块 fileId 不匹配，索引="+i);
+  }
+
+  if(record.index!==i){
+   throw new Error("分块 index 不匹配，索引="+i);
+  }
+
+  const blob=record.blob;
+
+  if(!blob){
+   throw new Error("分块 Blob 不存在，索引="+i);
+  }
+
+  if(typeof blob.arrayBuffer!=="function"){
+   throw new Error(
+    "分块 Blob 不支持 arrayBuffer，索引="+i+
+    "，类型="+Object.prototype.toString.call(blob)
+   );
+  }
+
+  const expectedSize=Math.min(
+   CHUNK_SIZE,
+   meta.expectedSize-i*CHUNK_SIZE
+  );
+
+  if(blob.size!==expectedSize){
+   throw new Error(
+    "分块 Blob 大小错误，索引="+i+
+    "，实际="+blob.size+
+    "，预期="+expectedSize
+   );
+  }
+
+  let buffer;
+
+  try{
+   buffer=await blob.arrayBuffer();
+  }catch(e){
+   throw new Error(
+    "Blob 读取失败，索引="+i+
+    "，大小="+fmt(blob.size)+
+    "\n"+errorText(e)
+   );
+  }
+
+  const bytes=new Uint8Array(buffer);
+
+  if(bytes.length!==expectedSize){
+   throw new Error(
+    "ArrayBuffer 长度不匹配，索引="+i+
+    "，实际="+bytes.length+
+    "，预期="+expectedSize
+   );
+  }
+
+  if(i===0){
+   first=bytes;
+  }
+
+  crc=crcUpdate(crc,bytes);
+  size+=bytes.length;
+  completed+=bytes.length;
+
+  out(
+   "PASS | CHUNK "+i+
+   " | "+fmt(bytes.length)
+  );
+
+  update("已通过 "+(i+1)+"/"+meta.chunkCount+
+   " 个分块："+spec.path);
+ }
+
+ const actualCRC=crcFinish(crc);
+
+ out("");
+ out("---------- FILE CHECK ----------");
+ out("实际大小："+fmt(size));
+ out("预期大小："+fmt(meta.expectedSize));
+ out("重新计算 CRC32："+hex(actualCRC));
+ out("数据库 CRC32："+hex(meta.actualCRC));
+ out("ZIP 预期 CRC32："+hex(meta.expectedCRC));
+
+ if(size!==meta.expectedSize){
+  throw new Error("完整文件大小不匹配");
+ }
+
+ if(actualCRC!==meta.expectedCRC){
+  throw new Error("重新计算 CRC32 与 ZIP 预期值不匹配");
+ }
+
+ if(actualCRC!==meta.actualCRC){
+  throw new Error("重新计算 CRC32 与数据库记录不匹配");
+ }
+
+ out("PASS | 文件完整性与 CRC32");
+
+ out("");
+ out("---------- SAFETENSORS ----------");
+
+ const parsed=parseHeader(first,meta.expectedSize);
+
+ out("Header 长度："+parsed.length);
+ out("Data Start："+parsed.dataStart);
+ out("数据区大小："+fmt(meta.expectedSize-parsed.dataStart));
+
+ const info=inspect(
+  parsed,meta.expectedSize,spec.expectedTensors
+ );
+
+ out("Tensor 数量："+info.count);
+ out("预期 Tensor："+spec.expectedTensors);
+
+ out("");
+ out("---------- DTYPE ----------");
+
+ for(const [k,v] of Object.entries(info.dtypes)){
+  out(k+"："+v);
+ }
+
+ out("");
+ out("---------- SHAPE DIMENSIONS ----------");
+
+ for(const [k,v] of Object.entries(info.dimensions)){
+  out(k+"D："+v);
+ }
+
+ out("");
+ out("---------- DATA OFFSETS ----------");
+ out("Tensor 字节总量："+fmt(info.tensorBytes));
+ out("已识别 Dtype："+info.known);
+ out("未知 Dtype："+info.unknown);
+ out("范围重叠："+info.overlaps);
+
+ if(info.errors.length){
+  out("");
+  out("HEADER ERRORS："+info.errors.length);
+
+  for(const e of info.errors){
+   out("FAIL | "+e);
+  }
+
+  throw new Error("Safetensors Header 检查失败");
+ }
+
+ out("PASS | Header JSON");
+ out("PASS | Tensor 数量");
+ out("PASS | Shape");
+ out("PASS | Dtype");
+ out("PASS | Data Offsets");
+ out("PASS | 无数据范围重叠");
+ out("MODEL RESULT：ALL PASS");
+}
+
+async function run(){
+ if(running)return;
+
+ running=true;
+ $("start").disabled=true;
+ lines=[];
+ completed=0;
+ total=0;
+
+ $("report").textContent="";
+
+ try{
+  out("========== DREAMLITE V10.6.1 ==========");
+  out("只检查 UNet 和 VAE");
+  out("不修改数据库");
+  out("不重新导入 ZIP");
+  out("不检查 Text Encoder");
+
+  db=await openDB();
+
+  $("db").textContent=
+   "PASS | "+DB_NAME+
+   "\nVersion："+db.version;
+
+  const records=await allFiles();
+
+  out("数据库文件记录："+records.length);
+
+  const metas=MODELS.map(m=>getMeta(records,m.path));
+
+  for(let i=0;i<MODELS.length;i++){
+   if(!metas[i]){
+    out("MISSING | "+MODELS[i].path);
+   }else{
+    total+=metas[i].expectedSize;
+   }
+  }
+
+  out("诊断总数据："+fmt(total));
+
+  let pass=0;
+  let fail=0;
+
+  for(const spec of MODELS){
+   try{
+    await audit(spec,records);
+    pass++;
+   }catch(e){
+    fail++;
+    out("");
+    out("========== MODEL FAILURE ==========");
+    out("模型："+spec.path);
+    out(errorText(e));
+    out("==================================");
+   }
+  }
+
+  out("");
+  out("========== FINAL SUMMARY ==========");
+  out("模型数量："+MODELS.length);
+  out("通过："+pass);
+  out("失败："+fail);
+  out("读取数据："+fmt(completed));
+
+  if(fail===0){
+   out("FINAL RESULT：ALL PASS");
+  }else{
+   out("FINAL RESULT：DIAGNOSTIC FAILURE");
+  }
+
+  update(fail===0?
+   "UNet 与 VAE 全部通过":
+   "诊断结束，请查看具体失败位置");
+
+ }catch(e){
+  out("");
+  out("FATAL ERROR");
+  out(errorText(e));
+  update("诊断中断："+String(e));
+
+ }finally{
+  if(db){
+   db.close();
+   db=null;
+  }
+
+  running=false;
+  $("start").disabled=false;
+ }
+}
+
+$("start").onclick=run;
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   $("report").textContent
+  );
+  alert("报告已复制");
+ }catch(e){
+  alert("请长按报告手动复制");
+ }
+};
+</script>
+</body>
+</html>
