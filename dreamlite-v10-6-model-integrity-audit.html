@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.6 Model Integrity Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#201d2c;
+ padding:16px;
+ border-radius:14px;
+ margin:14px 0
+}
+button{
+ display:block;width:100%;
+ border:0;border-radius:10px;
+ padding:14px;margin:8px 0;
+ background:#a78bfa;
+ color:#171321;font-weight:bold
+}
+button:disabled{opacity:.4}
+progress{width:100%;height:20px}
+pre{
+ white-space:pre-wrap;
+ word-break:break-word;
+ background:#11101a;
+ padding:13px;border-radius:9px;
+ font-size:12px;line-height:1.6
+}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+.pass{color:#8ef0b0}
+.fail{color:#ff8585}
+</style>
+</head>
+<body>
+<main>
+
+<h2>DreamLite V10.6</h2>
+<p class="small">
+Safetensors 完整性审计<br>
+IndexedDB 分块读取 · CRC32 · Tensor Header · Shape · Dtype
+</p>
+
+<div class="card">
+<h3>① 数据库检查</h3>
+<pre id="dbStatus">等待连接数据库</pre>
+</div>
+
+<div class="card">
+<h3>② 审计进度</h3>
+<progress id="progress" value="0" max="100"></progress>
+<pre id="status">等待开始</pre>
+<button id="start">开始完整性审计</button>
+</div>
+
+<div class="card">
+<h3>③ 三大模型审计报告</h3>
+<pre id="report">等待审计</pre>
+<button id="copy">复制报告</button>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const DB_NAME="dreamlite-chunk-store-v1";
+const DB_VERSION=1;
+
+const CHUNKS="chunks";
+const FILES="files";
+
+const CHUNK_SIZE=8*1024*1024;
+
+const EXPECTED=[
+ {
+  path:"text_encoder/model.safetensors",
+  tensors:625
+ },
+ {
+  path:"unet/diffusion_pytorch_model.safetensors",
+  tensors:1075
+ },
+ {
+  path:"vae/diffusion_pytorch_model.safetensors",
+  tensors:134
+ }
+];
+
+const $=id=>document.getElementById(id);
+
+let db=null;
+let busy=false;
+let report=[];
+let totalBytes=0;
+let checkedBytes=0;
+
+const crcTable=new Uint32Array(256);
+
+for(let n=0;n<256;n++){
+ let c=n;
+ for(let k=0;k<8;k++){
+  c=(c&1)?(0xedb88320^(c>>>1)):(c>>>1);
+ }
+ crcTable[n]=c>>>0;
+}
+
+function crcUpdate(crc,data){
+ for(let i=0;i<data.length;i++){
+  crc=crcTable[(crc^data[i])&255]^(crc>>>8);
+ }
+ return crc>>>0;
+}
+
+function crcFinish(crc){
+ return (crc^0xffffffff)>>>0;
+}
+
+function fmt(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(3)+" GiB";
+ if(n>=1024**2)return (n/1024**2).toFixed(2)+" MiB";
+ if(n>=1024)return (n/1024).toFixed(2)+" KiB";
+ return n+" bytes";
+}
+
+function hex(n){
+ return "0x"+(n>>>0).toString(16).padStart(8,"0");
+}
+
+function log(s){
+ report.push(String(s));
+ $("report").textContent=report.join("\n");
+}
+
+function setProgress(message){
+ const pct=totalBytes?
+  checkedBytes/totalBytes*100:0;
+
+ $("progress").value=Math.min(100,pct);
+
+ $("status").textContent=
+  pct.toFixed(2)+"%\n"+
+  fmt(checkedBytes)+" / "+fmt(totalBytes)+
+  "\n"+message;
+}
+
+function reqPromise(req){
+ return new Promise((resolve,reject)=>{
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(DB_NAME,DB_VERSION);
+
+  req.onsuccess=()=>resolve(req.result);
+  req.onerror=()=>reject(req.error);
+  req.onblocked=()=>reject(
+   new Error("数据库被其他页面占用")
+  );
+ });
+}
+
+async function getAllFiles(){
+ const tx=db.transaction(FILES,"readonly");
+ return await reqPromise(
+  tx.objectStore(FILES).getAll()
+ );
+}
+
+async function getChunk(fileId,index){
+ const id=fileId+"::"+
+  String(index).padStart(8,"0");
+
+ const tx=db.transaction(CHUNKS,"readonly");
+
+ return await reqPromise(
+  tx.objectStore(CHUNKS).get(id)
+ );
+}
+
+function findFile(records,path){
+ const matches=records.filter(x=>
+  x.relativePath===path&&
+  x.status==="complete"
+ );
+
+ matches.sort((a,b)=>
+  (b.updated||0)-(a.updated||0)
+ );
+
+ return matches[0]||null;
+}
+
+function readHeader(firstBytes,fileSize){
+ const view=new DataView(
+  firstBytes.buffer,
+  firstBytes.byteOffset,
+  firstBytes.byteLength
+ );
+
+ if(firstBytes.length<8){
+  throw new Error("第一个分块不足 8 字节");
+ }
+
+ let headerLength=0;
+
+ for(let i=0;i<8;i++){
+  headerLength+=firstBytes[i]*Math.pow(256,i);
+ }
+
+ if(!Number.isSafeInteger(headerLength)||
+    headerLength<=0){
+  throw new Error("Safetensors Header 长度无效");
+ }
+
+ if(headerLength>firstBytes.length-8){
+  throw new Error(
+   "Header 超出第一个分块范围"
+  );
+ }
+
+ if(8+headerLength>fileSize){
+  throw new Error("Header 超出文件大小");
+ }
+
+ const headerBytes=firstBytes.slice(
+  8,8+headerLength
+ );
+
+ const headerText=new TextDecoder(
+  "utf-8",{fatal:true}
+ ).decode(headerBytes);
+
+ let header;
+
+ try{
+  header=JSON.parse(headerText);
+ }catch(e){
+  throw new Error("Header JSON 解析失败："+e.message);
+ }
+
+ return {
+  header,
+  headerLength,
+  dataStart:8+headerLength
+ };
+}
+
+const DTYPE_BYTES={
+ F64:8,
+ I64:8,
+ U64:8,
+ F32:4,
+ I32:4,
+ U32:4,
+ F16:2,
+ BF16:2,
+ I16:2,
+ U16:2,
+ F8_E4M3:1,
+ F8_E5M2:1,
+ I8:1,
+ U8:1,
+ BOOL:1
+};
+
+function inspectHeader(parsed,fileSize){
+ const header=parsed.header;
+ const entries=Object.entries(header)
+  .filter(([key])=>key!=="__metadata__");
+
+ const errors=[];
+ const dtypes={};
+ const shapes={};
+
+ const dataLength=fileSize-parsed.dataStart;
+
+ let totalTensorBytes=0;
+ let knownDtypeCount=0;
+ let unknownDtypeCount=0;
+
+ const ranges=[];
+
+ for(const [name,tensor] of entries){
+  if(!tensor||typeof tensor!=="object"){
+   errors.push("Tensor 格式无效："+name);
+   continue;
+  }
+
+  const dtype=tensor.dtype;
+  const shape=tensor.shape;
+  const offsets=tensor.data_offsets;
+
+  dtypes[dtype]=(dtypes[dtype]||0)+1;
+
+  if(!Array.isArray(shape)){
+   errors.push("Shape 无效："+name);
+   continue;
+  }
+
+  shapes[shape.length]=(shapes[shape.length]||0)+1;
+
+  if(!Array.isArray(offsets)||offsets.length!==2){
+   errors.push("数据偏移无效："+name);
+   continue;
+  }
+
+  const start=offsets[0];
+  const end=offsets[1];
+
+  if(!Number.isSafeInteger(start)||
+     !Number.isSafeInteger(end)||
+     start<0||end<start||end>dataLength){
+   errors.push("数据范围越界："+name);
+   continue;
+  }
+
+  const width=DTYPE_BYTES[dtype];
+
+  if(width){
+   knownDtypeCount++;
+
+   let elements=1;
+
+   for(const dim of shape){
+    if(!Number.isSafeInteger(dim)||dim<0){
+     errors.push("Shape 维度错误："+name);
+     elements=null;
+     break;
+    }
+
+    elements*=dim;
+
+    if(!Number.isSafeInteger(elements)){
+     errors.push("Shape 元素数量溢出："+name);
+     elements=null;
+     break;
+    }
+   }
+
+   if(elements!==null){
+    const expected=elements*width;
+
+    if(expected!==end-start){
+     errors.push(
+      "Tensor 字节数不匹配："+name+
+      "，预期 "+expected+
+      "，实际 "+(end-start)
+     );
+    }
+   }
+
+  }else{
+   unknownDtypeCount++;
+  }
+
+  totalTensorBytes+=end-start;
+
+  ranges.push({
+   name,start,end
+  });
+ }
+
+ ranges.sort((a,b)=>a.start-b.start);
+
+ let overlapCount=0;
+
+ for(let i=1;i<ranges.length;i++){
+  if(ranges[i].start<ranges[i-1].end){
+   overlapCount++;
+   errors.push(
+    "Tensor 数据范围重叠："+
+    ranges[i-1].name+" / "+ranges[i].name
+   );
+  }
+ }
+
+ return {
+  tensorCount:entries.length,
+  dtypes,
+  shapes,
+  dataLength,
+  totalTensorBytes,
+  knownDtypeCount,
+  unknownDtypeCount,
+  overlapCount,
+  errors
+ };
+}
+
+async function auditModel(records,spec){
+ log("");
+ log("========================================");
+ log("模型："+spec.path);
+ log("========================================");
+
+ const meta=findFile(records,spec.path);
+
+ if(!meta){
+  throw new Error("数据库中找不到完整文件记录");
+ }
+
+ log("文件 ID："+meta.id);
+ log("预期大小："+fmt(meta.expectedSize));
+ log("数据库分块数："+meta.chunkCount);
+ log("记录状态："+meta.status);
+
+ if(meta.status!=="complete"){
+  throw new Error("模型记录不是 complete");
+ }
+
+ if(meta.chunkSize!==CHUNK_SIZE){
+  throw new Error("分块大小与 V10.5 不一致");
+ }
+
+ const expectedChunks=Math.ceil(
+  meta.expectedSize/CHUNK_SIZE
+ );
+
+ if(meta.chunkCount!==expectedChunks){
+  throw new Error(
+   "分块数量错误，预期 "+
+   expectedChunks+"，实际 "+meta.chunkCount
+  );
+ }
+
+ totalBytes+=meta.expectedSize;
+
+ let crc=0xffffffff;
+ let actualSize=0;
+ let parsed=null;
+ let firstBuffer=null;
+
+ for(let i=0;i<meta.chunkCount;i++){
+  const record=await getChunk(meta.id,i);
+
+  if(!record){
+   throw new Error("缺失分块："+i);
+  }
+
+  if(record.fileId!==meta.id||
+     record.index!==i){
+   throw new Error("分块索引不匹配："+i);
+  }
+
+  if(!(record.blob instanceof Blob)){
+   throw new Error("分块 Blob 无效："+i);
+  }
+
+  const expectedChunkSize=Math.min(
+   CHUNK_SIZE,
+   meta.expectedSize-i*CHUNK_SIZE
+  );
+
+  if(record.blob.size!==expectedChunkSize||
+     record.size!==expectedChunkSize){
+   throw new Error(
+    "分块大小错误："+i+
+    "，实际 "+record.blob.size+
+    "，预期 "+expectedChunkSize
+   );
+  }
+
+  // 逐块读取，不把整个模型载入内存
+  const buffer=await record.blob.arrayBuffer();
+  const bytes=new Uint8Array(buffer);
+
+  crc=crcUpdate(crc,bytes);
+  actualSize+=bytes.length;
+  checkedBytes+=bytes.length;
+
+  if(i===0){
+   firstBuffer=bytes;
+   parsed=readHeader(bytes,meta.expectedSize);
+  }
+
+  setProgress(
+   spec.path+
+   "\n正在检查分块 "+(i+1)+"/"+meta.chunkCount
+  );
+
+  // 释放当前分块的临时引用
+  // 下一轮只保留当前分块数据
+ }
+
+ const actualCRC=crcFinish(crc);
+
+ if(actualSize!==meta.expectedSize){
+  throw new Error(
+   "实际大小错误："+actualSize+
+   "，预期："+meta.expectedSize
+  );
+ }
+
+ if(actualCRC!==meta.expectedCRC){
+  throw new Error(
+   "CRC32 错误："+
+   hex(actualCRC)+
+   "，预期："+hex(meta.expectedCRC)
+  );
+ }
+
+ if(meta.actualCRC!==actualCRC){
+  throw new Error("数据库 CRC32 与重新计算结果不一致");
+ }
+
+ log("PASS | 分块数量："+meta.chunkCount);
+ log("PASS | 文件大小："+fmt(actualSize));
+ log("PASS | CRC32："+hex(actualCRC));
+
+ const inspection=inspectHeader(
+  parsed,meta.expectedSize
+ );
+
+ log("");
+ log("---------- SAFETENSORS HEADER ----------");
+ log("Header 字节："+parsed.headerLength);
+ log("数据区大小："+fmt(inspection.dataLength));
+ log("Tensor 数量："+inspection.tensorCount);
+ log("预期 Tensor 数量："+spec.tensors);
+
+ if(inspection.tensorCount!==spec.tensors){
+  inspection.errors.push(
+   "Tensor 数量不匹配，预期 "+
+   spec.tensors+"，实际 "+inspection.tensorCount
+  );
+ }
+
+ log("");
+ log("---------- DTYPE ----------");
+
+ for(const [dtype,count] of Object.entries(inspection.dtypes)){
+  log(dtype+"："+count);
+ }
+
+ log("");
+ log("---------- SHAPE DIMENSIONS ----------");
+
+ for(const [dims,count] of Object.entries(inspection.shapes)){
+  log(dims+"D："+count);
+ }
+
+ log("");
+ log("---------- DATA OFFSETS ----------");
+ log("Tensor 数据总量："+fmt(inspection.totalTensorBytes));
+ log("已识别 Dtype："+inspection.knownDtypeCount);
+ log("未知 Dtype："+inspection.unknownDtypeCount);
+ log("数据范围重叠："+inspection.overlapCount);
+
+ if(inspection.errors.length){
+  log("");
+  log("HEADER ERRORS："+inspection.errors.length);
+
+  for(const error of inspection.errors.slice(0,30)){
+   log("FAIL | "+error);
+  }
+
+  throw new Error(
+   "Header 审计发现 "+
+   inspection.errors.length+" 个问题"
+  );
+ }
+
+ log("PASS | Header JSON");
+ log("PASS | Tensor Shape");
+ log("PASS | Dtype 字节长度");
+ log("PASS | Data Offsets");
+ log("PASS | Tensor 数据范围无重叠");
+
+ log("MODEL RESULT：ALL PASS");
+
+ return {
+  path:spec.path,
+  size:actualSize,
+  crc:actualCRC,
+  tensors:inspection.tensorCount,
+  chunks:meta.chunkCount
+ };
+}
+
+async function run(){
+ if(busy)return;
+
+ busy=true;
+ $("start").disabled=true;
+
+ report=[];
+ totalBytes=0;
+ checkedBytes=0;
+
+ $("report").textContent="";
+ $("progress").value=0;
+
+ let results=[];
+ let failures=0;
+
+ try{
+  log("========== DREAMLITE V10.6 ==========");
+  log("数据库："+DB_NAME);
+  log("审计方式：IndexedDB 分块逐个读取");
+  log("读取块大小："+fmt(CHUNK_SIZE));
+  log("完整文件不会一次性载入内存");
+
+  db=await openDB();
+
+  $("dbStatus").textContent=
+   "PASS | IndexedDB 已连接\n"+
+   "数据库："+DB_NAME+
+   "\n版本："+db.version+
+   "\nChunk Store："+CHUNKS+
+   "\nFile Store："+FILES;
+
+  const records=await getAllFiles();
+
+  log("");
+  log("数据库文件记录："+records.length);
+
+  const modelRecords=EXPECTED.map(spec=>
+   findFile(records,spec.path)
+  );
+
+  const missing=modelRecords.filter(x=>!x);
+
+  if(missing.length){
+   throw new Error(
+    "缺少模型记录："+missing.length
+   );
+  }
+
+  totalBytes=modelRecords.reduce(
+   (sum,x)=>sum+x.expectedSize,0
+  );
+
+  log("三大模型总大小："+fmt(totalBytes));
+  log("");
+
+  for(const spec of EXPECTED){
+   try{
+    const result=await auditModel(records,spec);
+    results.push(result);
+   }catch(e){
+    failures++;
+
+    log("");
+    log("MODEL AUDIT FAIL | "+spec.path);
+    log(e.stack||e.message);
+   }
+  }
+
+  log("");
+  log("========================================");
+  log("========== FINAL SUMMARY ==========");
+  log("========================================");
+
+  log("模型总数："+EXPECTED.length);
+  log("通过："+results.length);
+  log("失败："+failures);
+  log("已重新读取："+fmt(checkedBytes));
+
+  for(const item of results){
+   log("");
+   log("PASS | "+item.path);
+   log("Tensor："+item.tensors);
+   log("Chunks："+item.chunks);
+   log("CRC32："+hex(item.crc));
+  }
+
+  if(failures===0&&results.length===3){
+   log("");
+   log("FINAL RESULT：ALL PASS");
+   log("三大 Safetensors 文件完整性审计通过");
+  }else{
+   log("");
+   log("FINAL RESULT：PARTIAL");
+   log("存在未通过的模型，请检查报告");
+  }
+
+  setProgress(
+   failures===0?
+   "三大模型完整性审计全部通过":
+   "审计完成，但存在失败项目"
+  );
+
+ }catch(e){
+  log("");
+  log("FATAL ERROR");
+  log(e.stack||e.message);
+  setProgress("审计中断："+e.message);
+
+ }finally{
+  if(db){
+   db.close();
+   db=null;
+  }
+
+  busy=false;
+  $("start").disabled=false;
+ }
+}
+
+$("start").onclick=run;
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   $("report").textContent
+  );
+  alert("报告已复制");
+ }catch(e){
+  alert("请长按报告手动复制");
+ }
+};
+</script>
+</body>
+</html>
