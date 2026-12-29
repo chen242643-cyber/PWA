@@ -1,0 +1,1507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V21 Transformer Block</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#1d1a29;border:1px solid #393249;
+ border-radius:14px;padding:15px;margin:12px 0
+}
+button{
+ width:100%;padding:15px;border:0;border-radius:11px;
+ background:#a78bfa;color:#fff;font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.45}
+.progress{
+ height:9px;background:#393447;border-radius:9px;overflow:hidden
+}
+#bar{height:100%;width:0%;background:#ff83bd}
+#status{color:#ffcf8b;white-space:pre-wrap}
+#log{
+ white-space:pre-wrap;word-break:break-word;
+ font:12px/1.6 monospace;color:#c8f5d2;
+ max-height:72vh;overflow:auto
+}
+.small{font-size:12px;color:#aaa;line-height:1.8}
+.pass{color:#4ade80}
+.fail{color:#fb7185}
+.warn{color:#fbbf24}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V21 · Full Transformer</h2>
+
+<div class="card">
+ <b>完整 Transformer Block GPU 连续执行</b>
+ <p class="small">
+ 真实 BF16 模型权重<br>
+ Self-Attention → Residual<br>
+ Cross-Attention → Residual<br>
+ FFN → GEGLU → Residual<br><br>
+ Hidden：[4,896]<br>
+ Context：[4,2304]<br>
+ Query Heads：14 / KV Heads：1<br>
+ Head Dim：64<br>
+ IndexedDB 本地读取，不重新导入模型。
+ </p>
+ <div class="progress"><div id="bar"></div></div>
+ <p id="percent" class="small">0%</p>
+ <button id="run">开始 V21 Transformer Block 测试</button>
+</div>
+
+<div class="card">
+ <div id="status">等待开始</div>
+</div>
+
+<div class="card">
+ <b>完整运行日志</b>
+ <pre id="log">等待开始……</pre>
+</div>
+</main>
+
+<script type="module">
+import {WebGPURuntime} from "./engine/webgpu-runtime.js";
+
+"use strict";
+
+/* ======================================
+   DreamLite V21
+====================================== */
+
+const PREFIX =
+ "mid_block.attentions.0.transformer_blocks.0.";
+
+const UNET =
+ "unet/diffusion_pytorch_model.safetensors";
+
+const SEQ = 4;
+const CTX = 4;
+
+const DIM = 896;
+const CDIM = 2304;
+
+const HEADS = 14;
+const KV_HEADS = 1;
+const HD = 64;
+
+const INNER = 2688;
+const FF_OUT = 5376;
+
+const EPS = 0.00001;
+
+let runtime = null;
+let device = null;
+let buffers = [];
+let running = false;
+
+let passCount = 0;
+let failCount = 0;
+let warnCount = 0;
+
+const $ = id => document.getElementById(id);
+
+function log(s,type=""){
+ const el=document.createElement("div");
+ el.textContent=s;
+ if(type)el.className=type;
+ $("log").appendChild(el);
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log(s);
+}
+
+function pass(s){
+ passCount++;
+ log("PASS | "+s,"pass");
+}
+
+function fail(s){
+ failCount++;
+ log("FAIL | "+s,"fail");
+}
+
+function warn(s){
+ warnCount++;
+ log("WARN | "+s,"warn");
+}
+
+function info(s){
+ log("INFO | "+s);
+}
+
+function assert(v,s){
+ if(!v)throw new Error(s);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("percent").textContent=p+"% · "+s;
+ $("status").textContent=s;
+}
+
+function product(a){
+ return a.reduce((x,y)=>x*y,1);
+}
+
+function sameShape(a,b){
+ return JSON.stringify(a)===JSON.stringify(b);
+}
+
+function finiteCheck(a,name){
+ for(let i=0;i<a.length;i++){
+  if(!Number.isFinite(a[i])){
+   throw new Error(name+" 出现 NaN/Infinity，索引："+i);
+  }
+ }
+}
+
+function own(b){
+ buffers.push(b);
+ return b;
+}
+
+/* ======================================
+   IndexedDB Real Weight Reader
+====================================== */
+
+async function readWeight(name,shape){
+ const t=await runtime.readTensor(UNET,name);
+
+ assert(t,"Tensor 不存在："+name);
+ assert(t.dtype==="BF16",
+  name+" 数据类型错误："+t.dtype
+ );
+
+ assert(sameShape(t.shape,shape),
+  name+" Shape 错误，实际 "+
+  JSON.stringify(t.shape)+
+  "，预期 "+JSON.stringify(shape)
+ );
+
+ assert(t.data.length===product(shape),
+  name+" 数据长度错误"
+ );
+
+ finiteCheck(t.data,name);
+
+ info(
+  "真实 BF16 | "+name+
+  " | "+JSON.stringify(shape)
+ );
+
+ return t.data;
+}
+
+async function readBias(name,count){
+ const h=await runtime.readHeader(UNET);
+
+ if(!h.header[name]){
+  info("无 Bias，使用零偏置："+name);
+  return new Float32Array(count);
+ }
+
+ return await readWeight(name,[count]);
+}
+
+async function loadWeights(){
+ const w={};
+
+ /* Three Transformer Norms */
+
+ for(let i=1;i<=3;i++){
+  w["n"+i+"w"]=await readWeight(
+   PREFIX+"norm"+i+".weight",[DIM]
+  );
+
+  w["n"+i+"b"]=await readWeight(
+   PREFIX+"norm"+i+".bias",[DIM]
+  );
+ }
+
+ /* Self Attention */
+
+ w.sq=await readWeight(
+  PREFIX+"attn1.to_q.weight",[DIM,DIM]
+ );
+
+ w.sk=await readWeight(
+  PREFIX+"attn1.to_k.weight",[HD,DIM]
+ );
+
+ w.sv=await readWeight(
+  PREFIX+"attn1.to_v.weight",[HD,DIM]
+ );
+
+ w.sqn=await readWeight(
+  PREFIX+"attn1.norm_q.weight",[HD]
+ );
+
+ w.skn=await readWeight(
+  PREFIX+"attn1.norm_k.weight",[HD]
+ );
+
+ w.so=await readWeight(
+  PREFIX+"attn1.to_out.0.weight",[DIM,DIM]
+ );
+
+ w.sob=await readBias(
+  PREFIX+"attn1.to_out.0.bias",DIM
+ );
+
+ w.sqb=await readBias(
+  PREFIX+"attn1.to_q.bias",DIM
+ );
+
+ w.skb=await readBias(
+  PREFIX+"attn1.to_k.bias",HD
+ );
+
+ w.svb=await readBias(
+  PREFIX+"attn1.to_v.bias",HD
+ );
+
+ /* Cross Attention */
+
+ w.cq=await readWeight(
+  PREFIX+"attn2.to_q.weight",[DIM,DIM]
+ );
+
+ w.ck=await readWeight(
+  PREFIX+"attn2.to_k.weight",[HD,CDIM]
+ );
+
+ w.cv=await readWeight(
+  PREFIX+"attn2.to_v.weight",[HD,CDIM]
+ );
+
+ w.cqn=await readWeight(
+  PREFIX+"attn2.norm_q.weight",[HD]
+ );
+
+ w.ckn=await readWeight(
+  PREFIX+"attn2.norm_k.weight",[HD]
+ );
+
+ w.co=await readWeight(
+  PREFIX+"attn2.to_out.0.weight",[DIM,DIM]
+ );
+
+ w.cob=await readBias(
+  PREFIX+"attn2.to_out.0.bias",DIM
+ );
+
+ w.cqb=await readBias(
+  PREFIX+"attn2.to_q.bias",DIM
+ );
+
+ w.ckb=await readBias(
+  PREFIX+"attn2.to_k.bias",HD
+ );
+
+ w.cvb=await readBias(
+  PREFIX+"attn2.to_v.bias",HD
+ );
+
+ /* FFN / GEGLU */
+
+ w.f1=await readWeight(
+  PREFIX+"ff.net.0.proj.weight",
+  [FF_OUT,DIM]
+ );
+
+ w.f1b=await readWeight(
+  PREFIX+"ff.net.0.proj.bias",
+  [FF_OUT]
+ );
+
+ w.f2=await readWeight(
+  PREFIX+"ff.net.2.weight",
+  [DIM,INNER]
+ );
+
+ w.f2b=await readWeight(
+  PREFIX+"ff.net.2.bias",
+  [DIM]
+ );
+
+ return w;
+}
+
+/* ======================================
+   Synthetic Input
+====================================== */
+
+function makeHidden(){
+ const x=new Float32Array(SEQ*DIM);
+
+ for(let i=0;i<x.length;i++){
+  x[i]=
+   Math.sin((i+1)*0.017)*0.15+
+   Math.cos((i+3)*0.031)*0.04;
+ }
+
+ return x;
+}
+
+function makeContext(){
+ const x=new Float32Array(CTX*CDIM);
+
+ for(let i=0;i<x.length;i++){
+  x[i]=
+   Math.sin((i+5)*0.009)*0.12+
+   Math.cos((i+7)*0.021)*0.035;
+ }
+
+ return x;
+}
+
+/* ======================================
+   CPU LayerNorm
+====================================== */
+
+function cpuNorm(x,w,b,rows,dim){
+ const y=new Float32Array(x.length);
+
+ for(let r=0;r<rows;r++){
+  const base=r*dim;
+
+  let mean=0;
+
+  for(let i=0;i<dim;i++){
+   mean+=x[base+i];
+  }
+
+  mean/=dim;
+
+  let variance=0;
+
+  for(let i=0;i<dim;i++){
+   const v=x[base+i]-mean;
+   variance+=v*v;
+  }
+
+  variance/=dim;
+
+  const inv=1/Math.sqrt(variance+EPS);
+
+  for(let i=0;i<dim;i++){
+   y[base+i]=
+    (x[base+i]-mean)*inv*w[i]+b[i];
+  }
+ }
+
+ return y;
+}
+
+/* ======================================
+   CPU Linear
+====================================== */
+
+function cpuLinear(x,w,b,rows,inDim,outDim){
+ const y=new Float32Array(rows*outDim);
+
+ for(let r=0;r<rows;r++){
+  const xb=r*inDim;
+  const yb=r*outDim;
+
+  for(let o=0;o<outDim;o++){
+   let sum=b[o];
+   const wb=o*inDim;
+
+   for(let i=0;i<inDim;i++){
+    sum+=x[xb+i]*w[wb+i];
+   }
+
+   y[yb+o]=sum;
+  }
+ }
+
+ return y;
+}
+
+/* ======================================
+   CPU RMSNorm
+====================================== */
+
+function cpuRMS(x,scale,rows,heads,dim){
+ const y=new Float32Array(x.length);
+ const width=heads*dim;
+
+ for(let r=0;r<rows;r++){
+  for(let h=0;h<heads;h++){
+   const base=r*width+h*dim;
+
+   let sum=0;
+
+   for(let i=0;i<dim;i++){
+    const v=x[base+i];
+    sum+=v*v;
+   }
+
+   const inv=1/Math.sqrt(sum/dim+EPS);
+
+   for(let i=0;i<dim;i++){
+    y[base+i]=x[base+i]*inv*scale[i];
+   }
+  }
+ }
+
+ return y;
+}
+
+/* ======================================
+   CPU GQA Attention
+====================================== */
+
+function cpuAttention(q,k,v,ql,kl){
+ const probs=new Float32Array(
+  HEADS*ql*kl
+ );
+
+ const output=new Float32Array(ql*DIM);
+
+ const scale=1/Math.sqrt(HD);
+
+ for(let h=0;h<HEADS;h++){
+  for(let qi=0;qi<ql;qi++){
+   const base=(h*ql+qi)*kl;
+   const qb=qi*DIM+h*HD;
+
+   let maximum=-Infinity;
+
+   for(let ki=0;ki<kl;ki++){
+    let sum=0;
+
+    for(let d=0;d<HD;d++){
+     sum+=q[qb+d]*k[ki*HD+d];
+    }
+
+    const score=sum*scale;
+    probs[base+ki]=score;
+    maximum=Math.max(maximum,score);
+   }
+
+   let total=0;
+
+   for(let ki=0;ki<kl;ki++){
+    const e=Math.exp(probs[base+ki]-maximum);
+    probs[base+ki]=e;
+    total+=e;
+   }
+
+   for(let ki=0;ki<kl;ki++){
+    probs[base+ki]/=total;
+   }
+  }
+ }
+
+ for(let qi=0;qi<ql;qi++){
+  for(let h=0;h<HEADS;h++){
+   const base=(h*ql+qi)*kl;
+
+   for(let d=0;d<HD;d++){
+    let sum=0;
+
+    for(let ki=0;ki<kl;ki++){
+     sum+=probs[base+ki]*v[ki*HD+d];
+    }
+
+    output[qi*DIM+h*HD+d]=sum;
+   }
+  }
+ }
+
+ return {probs,output};
+}
+
+/* ======================================
+   CPU GELU / GEGLU
+====================================== */
+
+function erfApprox(x){
+ const sign=x<0?-1:1;
+ const a=Math.abs(x);
+ const t=1/(1+0.3275911*a);
+
+ const y=1-(
+  ((((
+   1.061405429*t-1.453152027
+  )*t+1.421413741)*t-0.284496736)*t
+  +0.254829592)*t
+ )*Math.exp(-a*a);
+
+ return sign*y;
+}
+
+function gelu(x){
+ return 0.5*x*(1+erfApprox(x*0.7071067811865476));
+}
+
+function cpuGEGLU(x){
+ const half=x.length/2;
+ const y=new Float32Array(half);
+
+ for(let i=0;i<half;i++){
+  y[i]=x[i]*gelu(x[i+half]);
+ }
+
+ return y;
+}
+
+/* ======================================
+   CPU Residual
+====================================== */
+
+function cpuResidual(a,b){
+ const y=new Float32Array(a.length);
+
+ for(let i=0;i<a.length;i++){
+  y[i]=a[i]+b[i];
+ }
+
+ return y;
+}
+
+/* ======================================
+   GPU Buffer
+====================================== */
+
+function upload(data){
+ const size=Math.max(
+  4,Math.ceil(data.byteLength/4)*4
+ );
+
+ assert(
+  size<=device.limits.maxBufferSize,
+  "GPU Buffer 超出最大限制："+size
+ );
+
+ assert(
+  size<=device.limits.maxStorageBufferBindingSize,
+  "GPU Storage Buffer 超出限制："+size
+ );
+
+ const b=own(device.createBuffer({
+  size,
+  usage:
+   GPUBufferUsage.STORAGE|
+   GPUBufferUsage.COPY_DST|
+   GPUBufferUsage.COPY_SRC
+ }));
+
+ device.queue.writeBuffer(
+  b,0,data.buffer,data.byteOffset,data.byteLength
+ );
+
+ return b;
+}
+
+function outputBuffer(count){
+ return own(device.createBuffer({
+  size:Math.max(4,count*4),
+  usage:
+   GPUBufferUsage.STORAGE|
+   GPUBufferUsage.COPY_DST|
+   GPUBufferUsage.COPY_SRC
+ }));
+}
+
+/* ======================================
+   GPU Dispatch
+====================================== */
+
+async function dispatch(shader,inputs,out,total){
+ const module=device.createShaderModule({
+  code:shader
+ });
+
+ const compilation=await module.getCompilationInfo();
+
+ const errors=compilation.messages.filter(
+  x=>x.type==="error"
+ );
+
+ if(errors.length){
+  throw new Error(
+   "WGSL 编译错误："+
+   errors.map(x=>x.message).join(" | ")
+  );
+ }
+
+ const pipeline=await device.createComputePipelineAsync({
+  layout:"auto",
+  compute:{module,entryPoint:"main"}
+ });
+
+ const entries=inputs.map((b,i)=>({
+  binding:i,
+  resource:{buffer:b}
+ }));
+
+ entries.push({
+  binding:inputs.length,
+  resource:{buffer:out}
+ });
+
+ const group=device.createBindGroup({
+  layout:pipeline.getBindGroupLayout(0),
+  entries
+ });
+
+ const enc=device.createCommandEncoder();
+ const cp=enc.beginComputePass();
+
+ cp.setPipeline(pipeline);
+ cp.setBindGroup(0,group);
+ cp.dispatchWorkgroups(Math.ceil(total/64));
+ cp.end();
+
+ device.queue.submit([enc.finish()]);
+
+ return out;
+}
+
+/* ======================================
+   GPU LayerNorm
+====================================== */
+
+async function gpuNorm(x,w,b,rows,dim){
+ const total=rows*dim;
+ const out=outputBuffer(total);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> X:array<f32>;
+@group(0) @binding(1) var<storage,read> W:array<f32>;
+@group(0) @binding(2) var<storage,read> B:array<f32>;
+@group(0) @binding(3) var<storage,read_write> Y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let n=id.x;
+ if(n>=${total}u){return;}
+
+ let row=n/${dim}u;
+ let d=n%${dim}u;
+ let base=row*${dim}u;
+
+ var mean=0.0;
+ for(var i=0u;i<${dim}u;i++){
+  mean+=X[base+i];
+ }
+ mean/=f32(${dim}u);
+
+ var variance=0.0;
+ for(var i=0u;i<${dim}u;i++){
+  let v=X[base+i]-mean;
+  variance+=v*v;
+ }
+ variance/=f32(${dim}u);
+
+ Y[n]=(X[n]-mean)*
+ inverseSqrt(variance+0.00001)*W[d]+B[d];
+}`;
+
+ return dispatch(shader,[x,w,b],out,total);
+}
+
+/* ======================================
+   GPU Linear
+====================================== */
+
+async function gpuLinear(x,w,b,rows,inDim,outDim){
+ const total=rows*outDim;
+ const out=outputBuffer(total);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> X:array<f32>;
+@group(0) @binding(1) var<storage,read> W:array<f32>;
+@group(0) @binding(2) var<storage,read> B:array<f32>;
+@group(0) @binding(3) var<storage,read_write> Y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let n=id.x;
+ if(n>=${total}u){return;}
+
+ let row=n/${outDim}u;
+ let col=n%${outDim}u;
+
+ let xb=row*${inDim}u;
+ let wb=col*${inDim}u;
+
+ var sum=B[col];
+
+ for(var i=0u;i<${inDim}u;i++){
+  sum+=X[xb+i]*W[wb+i];
+ }
+
+ Y[n]=sum;
+}`;
+
+ return dispatch(shader,[x,w,b],out,total);
+}
+
+/* ======================================
+   GPU RMSNorm
+====================================== */
+
+async function gpuRMS(x,scale,rows,heads,dim){
+ const width=heads*dim;
+ const total=rows*width;
+ const out=outputBuffer(total);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> X:array<f32>;
+@group(0) @binding(1) var<storage,read> S:array<f32>;
+@group(0) @binding(2) var<storage,read_write> Y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let n=id.x;
+ if(n>=${total}u){return;}
+
+ let row=n/${width}u;
+ let head=(n%${width}u)/${dim}u;
+ let d=n%${dim}u;
+
+ let base=row*${width}u+head*${dim}u;
+
+ var sum=0.0;
+
+ for(var i=0u;i<${dim}u;i++){
+  let v=X[base+i];
+  sum+=v*v;
+ }
+
+ let inv=inverseSqrt(sum/f32(${dim}u)+0.00001);
+
+ Y[n]=X[n]*inv*S[d];
+}`;
+
+ return dispatch(shader,[x,scale],out,total);
+}
+
+/* ======================================
+   GPU Attention Softmax
+====================================== */
+
+async function gpuSoftmax(q,k,ql,kl){
+ const total=HEADS*ql*kl;
+ const out=outputBuffer(total);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> Q:array<f32>;
+@group(0) @binding(1) var<storage,read> K:array<f32>;
+@group(0) @binding(2) var<storage,read_write> A:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let n=id.x;
+
+ if(n>=${HEADS*ql}u){return;}
+
+ let h=n/${ql}u;
+ let qi=n%${ql}u;
+
+ let base=(h*${ql}u+qi)*${kl}u;
+ let qb=qi*${DIM}u+h*${HD}u;
+
+ var maximum=-3.402823e+38;
+
+ for(var ki=0u;ki<${kl}u;ki++){
+  var sum=0.0;
+
+  for(var d=0u;d<${HD}u;d++){
+   sum+=Q[qb+d]*K[ki*${HD}u+d];
+  }
+
+  let score=sum*0.125;
+  A[base+ki]=score;
+  maximum=max(maximum,score);
+ }
+
+ var total=0.0;
+
+ for(var ki=0u;ki<${kl}u;ki++){
+  let e=exp(A[base+ki]-maximum);
+  A[base+ki]=e;
+  total+=e;
+ }
+
+ for(var ki=0u;ki<${kl}u;ki++){
+  A[base+ki]/=total;
+ }
+}`;
+
+ return dispatch(
+  shader,[q,k],out,HEADS*ql
+ );
+}
+
+/* ======================================
+   GPU Attention × V
+====================================== */
+
+async function gpuAttentionV(prob,v,ql,kl){
+ const total=ql*DIM;
+ const out=outputBuffer(total);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> A:array<f32>;
+@group(0) @binding(1) var<storage,read> V:array<f32>;
+@group(0) @binding(2) var<storage,read_write> O:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let n=id.x;
+ if(n>=${total}u){return;}
+
+ let d=n%${HD}u;
+ let h=(n/${HD}u)%${HEADS}u;
+ let qi=n/${DIM}u;
+
+ let base=(h*${ql}u+qi)*${kl}u;
+
+ var sum=0.0;
+
+ for(var ki=0u;ki<${kl}u;ki++){
+  sum+=A[base+ki]*V[ki*${HD}u+d];
+ }
+
+ O[n]=sum;
+}`;
+
+ return dispatch(shader,[prob,v],out,total);
+}
+
+/* ======================================
+   GPU GEGLU
+====================================== */
+
+async function gpuGEGLU(x){
+ const half=SEQ*INNER;
+ const out=outputBuffer(half);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> X:array<f32>;
+@group(0) @binding(1) var<storage,read_write> Y:array<f32>;
+
+fn erfApprox(v:f32)->f32{
+ let s=select(-1.0,1.0,v>=0.0);
+ let a=abs(v);
+ let t=1.0/(1.0+0.3275911*a);
+
+ let p=(((((1.061405429*t-1.453152027)*t
+ +1.421413741)*t-0.284496736)*t
+ +0.254829592)*t);
+
+ return s*(1.0-p*exp(-a*a));
+}
+
+fn gelu(v:f32)->f32{
+ return 0.5*v*(1.0+erfApprox(v*0.7071067811865476));
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let i=id.x;
+
+ if(i>=${half}u){return;}
+
+ Y[i]=X[i]*gelu(X[i+${half}u]);
+}`;
+
+ return dispatch(shader,[x],out,half);
+}
+
+/* ======================================
+   GPU Residual
+====================================== */
+
+async function gpuResidual(a,b){
+ const total=SEQ*DIM;
+ const out=outputBuffer(total);
+
+ const shader=`
+@group(0) @binding(0) var<storage,read> A:array<f32>;
+@group(0) @binding(1) var<storage,read> B:array<f32>;
+@group(0) @binding(2) var<storage,read_write> Y:array<f32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id:vec3<u32>){
+ let i=id.x;
+ if(i>=${total}u){return;}
+ Y[i]=A[i]+B[i];
+}`;
+
+ return dispatch(shader,[a,b],out,total);
+}
+
+/* ======================================
+   GPU Readback
+====================================== */
+
+async function readGPU(buffer,count){
+ const bytes=count*4;
+
+ const stage=own(device.createBuffer({
+  size:bytes,
+  usage:
+   GPUBufferUsage.COPY_DST|
+   GPUBufferUsage.MAP_READ
+ }));
+
+ const enc=device.createCommandEncoder();
+
+ enc.copyBufferToBuffer(
+  buffer,0,stage,0,bytes
+ );
+
+ device.queue.submit([enc.finish()]);
+
+ await device.queue.onSubmittedWorkDone();
+
+ await stage.mapAsync(GPUMapMode.READ);
+
+ const result=new Float32Array(
+  stage.getMappedRange().slice(0)
+ );
+
+ stage.unmap();
+
+ return result;
+}
+
+/* ======================================
+   CPU/GPU Comparison
+====================================== */
+
+function compare(name,cpu,gpu,tolerance=0.004){
+ assert(cpu.length===gpu.length,
+  name+" CPU/GPU 长度不一致"
+ );
+
+ let max=0;
+ let sum=0;
+ let over=0;
+ let invalid=0;
+
+ for(let i=0;i<cpu.length;i++){
+  if(!Number.isFinite(cpu[i])||
+     !Number.isFinite(gpu[i])){
+   invalid++;
+   continue;
+  }
+
+  const e=Math.abs(cpu[i]-gpu[i]);
+
+  max=Math.max(max,e);
+  sum+=e*e;
+
+  if(e>tolerance*(1+Math.abs(cpu[i]))){
+   over++;
+  }
+ }
+
+ const rmse=Math.sqrt(sum/cpu.length);
+ const ok=over===0&&invalid===0;
+
+ log(
+  (ok?"PASS":"FAIL")+
+  " | "+name+
+  " | MaxError="+max.toExponential(6)+
+  " | RMSE="+rmse.toExponential(6)+
+  " | 超限="+over+
+  " | 非有限="+invalid,
+  ok?"pass":"fail"
+ );
+
+ if(ok)passCount++;
+ else failCount++;
+
+ return ok;
+}
+
+/* ======================================
+   Main Transformer Block
+====================================== */
+
+async function run(){
+ if(running)return;
+
+ running=true;
+ $("run").disabled=true;
+ $("log").textContent="";
+
+ passCount=0;
+ failCount=0;
+ warnCount=0;
+ buffers=[];
+
+ try{
+  progress(2,"检查浏览器与 Runtime");
+
+  assert(isSecureContext,
+   "必须通过 HTTPS 安全上下文运行");
+
+  assert(navigator.gpu,
+   "当前 Safari 环境没有可用 WebGPU");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  assert(init.success,
+   "Runtime 初始化失败");
+
+  pass("Runtime 初始化");
+
+  const file=runtime.findFile(UNET);
+
+  assert(file,"IndexedDB 中找不到 UNet");
+
+  pass("IndexedDB UNet 文件存在");
+
+  info("模型文件："+runtime.files.length);
+  info("模型分块："+runtime.chunks.length);
+  info("UNet 字节："+file.actualSize);
+
+  progress(8,"创建 GPU Device");
+
+  const adapter=await navigator.gpu.requestAdapter({
+   powerPreference:"high-performance"
+  });
+
+  assert(adapter,"GPU Adapter 创建失败");
+
+  info("GPU maxBufferSize："+adapter.limits.maxBufferSize);
+  info("GPU maxStorageBufferBindingSize："+
+   adapter.limits.maxStorageBufferBindingSize);
+
+  device=await adapter.requestDevice();
+
+  device.addEventListener("uncapturederror",e=>{
+   log("GPU ERROR | "+e.error.message,"fail");
+  });
+
+  pass("GPU Device 创建成功");
+
+  progress(15,"读取完整 Transformer 权重");
+
+  const W=await loadWeights();
+
+  pass("Self-Attention 权重读取");
+  pass("Cross-Attention 权重读取");
+  pass("FFN / GEGLU 权重读取");
+  pass("Norm1 / Norm2 / Norm3 权重读取");
+
+  progress(22,"准备输入");
+
+  const hidden=makeHidden();
+  const context=makeContext();
+
+  finiteCheck(hidden,"Hidden");
+  finiteCheck(context,"Context");
+
+  pass("Hidden 合成输入 [4,896]");
+  pass("Context 合成输入 [4,2304]");
+
+  /* ==================================
+     CPU Reference: Self-Attention
+  ================================== */
+
+  progress(27,"CPU Self-Attention 参考计算");
+
+  const cN1=cpuNorm(
+   hidden,W.n1w,W.n1b,SEQ,DIM
+  );
+
+  const cQ1=cpuLinear(
+   cN1,W.sq,W.sqb,SEQ,DIM,DIM
+  );
+
+  const cK1=cpuLinear(
+   cN1,W.sk,W.skb,SEQ,DIM,HD
+  );
+
+  const cV1=cpuLinear(
+   cN1,W.sv,W.svb,SEQ,DIM,HD
+  );
+
+  const cQR1=cpuRMS(
+   cQ1,W.sqn,SEQ,HEADS,HD
+  );
+
+  const cKR1=cpuRMS(
+   cK1,W.skn,SEQ,KV_HEADS,HD
+  );
+
+  const cA1=cpuAttention(
+   cQR1,cKR1,cV1,SEQ,SEQ
+  );
+
+  const cO1=cpuLinear(
+   cA1.output,W.so,W.sob,SEQ,DIM,DIM
+  );
+
+  const cH1=cpuResidual(hidden,cO1);
+
+  finiteCheck(cH1,"CPU Self Output");
+
+  pass("CPU Self-Attention 参考计算完成");
+
+  /* ==================================
+     CPU Reference: Cross-Attention
+  ================================== */
+
+  progress(32,"CPU Cross-Attention 参考计算");
+
+  const cN2=cpuNorm(
+   cH1,W.n2w,W.n2b,SEQ,DIM
+  );
+
+  const cQ2=cpuLinear(
+   cN2,W.cq,W.cqb,SEQ,DIM,DIM
+  );
+
+  const cK2=cpuLinear(
+   context,W.ck,W.ckb,CTX,CDIM,HD
+  );
+
+  const cV2=cpuLinear(
+   context,W.cv,W.cvb,CTX,CDIM,HD
+  );
+
+  const cQR2=cpuRMS(
+   cQ2,W.cqn,SEQ,HEADS,HD
+  );
+
+  const cKR2=cpuRMS(
+   cK2,W.ckn,CTX,KV_HEADS,HD
+  );
+
+  const cA2=cpuAttention(
+   cQR2,cKR2,cV2,SEQ,CTX
+  );
+
+  const cO2=cpuLinear(
+   cA2.output,W.co,W.cob,SEQ,DIM,DIM
+  );
+
+  const cH2=cpuResidual(cH1,cO2);
+
+  finiteCheck(cH2,"CPU Cross Output");
+
+  pass("CPU Cross-Attention 参考计算完成");
+
+  /* ==================================
+     CPU Reference: FFN
+  ================================== */
+
+  progress(38,"CPU FFN / GEGLU 参考计算");
+
+  const cN3=cpuNorm(
+   cH2,W.n3w,W.n3b,SEQ,DIM
+  );
+
+  const cF1=cpuLinear(
+   cN3,W.f1,W.f1b,SEQ,DIM,FF_OUT
+  );
+
+  const cG=cpuGEGLU(cF1);
+
+  const cF2=cpuLinear(
+   cG,W.f2,W.f2b,SEQ,INNER,DIM
+  );
+
+  const cFinal=cpuResidual(cH2,cF2);
+
+  finiteCheck(cFinal,"CPU Final");
+
+  pass("CPU 完整 Transformer Block 计算完成");
+
+  /* ==================================
+     Upload Weights
+  ================================== */
+
+  progress(43,"上传真实 BF16 权重至 GPU");
+
+  const G={};
+
+  for(const key of Object.keys(W)){
+   G[key]=upload(W[key]);
+  }
+
+  const gHidden=upload(hidden);
+  const gContext=upload(context);
+
+  await device.queue.onSubmittedWorkDone();
+
+  pass("全部真实权重已上传 GPU");
+
+  /* ==================================
+     GPU Self-Attention
+  ================================== */
+
+  progress(49,"GPU Self-Attention");
+
+  const gN1=await gpuNorm(
+   gHidden,G.n1w,G.n1b,SEQ,DIM
+  );
+
+  const gQ1=await gpuLinear(
+   gN1,G.sq,G.sqb,SEQ,DIM,DIM
+  );
+
+  const gK1=await gpuLinear(
+   gN1,G.sk,G.skb,SEQ,DIM,HD
+  );
+
+  const gV1=await gpuLinear(
+   gN1,G.sv,G.svb,SEQ,DIM,HD
+  );
+
+  const gQR1=await gpuRMS(
+   gQ1,G.sqn,SEQ,HEADS,HD
+  );
+
+  const gKR1=await gpuRMS(
+   gK1,G.skn,SEQ,KV_HEADS,HD
+  );
+
+  const gProb1=await gpuSoftmax(
+   gQR1,gKR1,SEQ,SEQ
+  );
+
+  const gA1=await gpuAttentionV(
+   gProb1,gV1,SEQ,SEQ
+  );
+
+  const gO1=await gpuLinear(
+   gA1,G.so,G.sob,SEQ,DIM,DIM
+  );
+
+  const gH1=await gpuResidual(gHidden,gO1);
+
+  pass("GPU Self-Attention 连续执行完成");
+
+  /* ==================================
+     GPU Cross-Attention
+  ================================== */
+
+  progress(61,"GPU Cross-Attention");
+
+  const gN2=await gpuNorm(
+   gH1,G.n2w,G.n2b,SEQ,DIM
+  );
+
+  const gQ2=await gpuLinear(
+   gN2,G.cq,G.cqb,SEQ,DIM,DIM
+  );
+
+  const gK2=await gpuLinear(
+   gContext,G.ck,G.ckb,CTX,CDIM,HD
+  );
+
+  const gV2=await gpuLinear(
+   gContext,G.cv,G.cvb,CTX,CDIM,HD
+  );
+
+  const gQR2=await gpuRMS(
+   gQ2,G.cqn,SEQ,HEADS,HD
+  );
+
+  const gKR2=await gpuRMS(
+   gK2,G.ckn,CTX,KV_HEADS,HD
+  );
+
+  const gProb2=await gpuSoftmax(
+   gQR2,gKR2,SEQ,CTX
+  );
+
+  const gA2=await gpuAttentionV(
+   gProb2,gV2,SEQ,CTX
+  );
+
+  const gO2=await gpuLinear(
+   gA2,G.co,G.cob,SEQ,DIM,DIM
+  );
+
+  const gH2=await gpuResidual(gH1,gO2);
+
+  pass("GPU Cross-Attention 连续执行完成");
+
+  /* ==================================
+     GPU FFN
+  ================================== */
+
+  progress(75,"GPU FFN / GEGLU");
+
+  const gN3=await gpuNorm(
+   gH2,G.n3w,G.n3b,SEQ,DIM
+  );
+
+  const gF1=await gpuLinear(
+   gN3,G.f1,G.f1b,SEQ,DIM,FF_OUT
+  );
+
+  const gG=await gpuGEGLU(gF1);
+
+  const gF2=await gpuLinear(
+   gG,G.f2,G.f2b,SEQ,INNER,DIM
+  );
+
+  const gFinal=await gpuResidual(gH2,gF2);
+
+  await device.queue.onSubmittedWorkDone();
+
+  pass("GPU FFN / GEGLU 连续执行完成");
+  pass("GPU 完整 Transformer Block 执行完成");
+
+  /* ==================================
+     GPU Readback
+  ================================== */
+
+  progress(85,"GPU 结果回读");
+
+  const rH1=await readGPU(gH1,SEQ*DIM);
+  const rH2=await readGPU(gH2,SEQ*DIM);
+  const rF1=await readGPU(gF1,SEQ*FF_OUT);
+  const rG=await readGPU(gG,SEQ*INNER);
+  const rF2=await readGPU(gF2,SEQ*DIM);
+  const rFinal=await readGPU(gFinal,SEQ*DIM);
+
+  pass("GPU 中间结果及最终结果回读");
+
+  /* ==================================
+     CPU / GPU Comparison
+  ================================== */
+
+  progress(91,"CPU / GPU 数值对照");
+
+  const checks=[];
+
+  checks.push(compare(
+   "Self-Attention Residual",
+   cH1,rH1
+  ));
+
+  checks.push(compare(
+   "Cross-Attention Residual",
+   cH2,rH2
+  ));
+
+  checks.push(compare(
+   "FFN First Projection",
+   cF1,rF1
+  ));
+
+  checks.push(compare(
+   "GEGLU",
+   cG,rG
+  ));
+
+  checks.push(compare(
+   "FFN Second Projection",
+   cF2,rF2
+  ));
+
+  checks.push(compare(
+   "Transformer Final Output",
+   cFinal,rFinal
+  ));
+
+  const allPass=checks.every(Boolean);
+
+  progress(100,"V21 执行完成");
+
+  log("");
+  log("========== DREAMLITE V21 REPORT ==========");
+
+  log("PASS："+passCount);
+  log("FAIL："+failCount);
+  log("WARN："+warnCount);
+
+  log("Model：DreamLiteUNetModel");
+  log("Block："+PREFIX);
+
+  log("Real BF16 Weights：YES");
+
+  log("Hidden：[4,896]");
+  log("Context：[4,2304]");
+
+  log("Query Heads："+HEADS);
+  log("KV Heads："+KV_HEADS);
+  log("Head Dim："+HD);
+
+  log("Self-Attention：EXECUTED");
+  log("Cross-Attention：EXECUTED");
+  log("GQA：EXECUTED");
+  log("FFN：EXECUTED");
+  log("GEGLU：EXECUTED");
+
+  log("Residual Connections：3");
+  log("CPU/GPU Comparisons："+checks.length);
+
+  log("Input：Synthetic");
+  log("Text Encoder：Not Connected");
+  log("UNet Full Graph：Not Connected");
+  log("End-to-End Generation：Not Tested");
+
+  log(
+   "RESULT："+(allPass?"ALL PASS":"CHECK FAILED"),
+   allPass?"pass":"fail"
+  );
+
+  log("==========================================");
+
+  $("status").textContent=
+   allPass?
+   "V21 完整 Transformer Block 测试通过":
+   "V21 有失败项目，请发送完整日志";
+
+ }catch(e){
+  failCount++;
+
+  log("FATAL | "+(e.stack||e.message),"fail");
+
+  $("status").textContent=
+   "执行中断："+e.message;
+
+ }finally{
+  for(const b of buffers){
+   try{b.destroy()}catch(_){}
+  }
+
+  buffers=[];
+
+  if(device){
+   try{device.destroy()}catch(_){}
+   device=null;
+  }
+
+  if(runtime){
+   try{runtime.destroy()}catch(_){}
+   runtime=null;
+  }
+
+  $("run").disabled=false;
+  running=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+</script>
+</body>
+</html>
