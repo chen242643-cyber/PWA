@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V26.2 Attention0 Weight Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font:15px -apple-system,BlinkMacSystemFont,Arial;
+ line-height:1.6
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.panel{
+ background:#211e2d;padding:16px;
+ border-radius:12px;margin:14px 0
+}
+button{
+ width:100%;padding:14px;margin:10px 0;
+ border:0;border-radius:9px;
+ background:#ff83bd;color:#241321;
+ font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.5}
+textarea{
+ width:100%;height:540px;
+ background:#171521;color:#eee;
+ border:1px solid #555;padding:12px;
+ font:12px/1.5 monospace
+}
+#status{color:#71e0ad;overflow-wrap:anywhere}
+.small{font-size:13px;color:#c8b9e9}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V26.2 · Attention0 权重审计</h2>
+
+<div class="panel">
+ <p>直接读取已导入 IndexedDB 的真实 UNet Safetensors Header。</p>
+ <p class="small">
+ 不重新导入 ZIP，不下载模型，不执行云端推理。<br>
+ 审计范围：down_blocks.0.attentions.0
+ </p>
+ <button id="run">开始真实权重审计</button>
+ <div id="status">等待开始</div>
+</div>
+
+<div class="panel">
+ <b>审计报告</b>
+ <textarea id="report" readonly>等待审计</textarea>
+ <button id="copy">复制报告</button>
+</div>
+</main>
+
+<script type="module">
+import {WebGPURuntime} from "./engine/webgpu-runtime.js";
+
+"use strict";
+
+const $=id=>document.getElementById(id);
+const UNET="unet/diffusion_pytorch_model.safetensors";
+const PREFIX="down_blocks.0.attentions.0.";
+
+let runtime=null;
+let logs=[];
+
+function log(s){
+ logs.push(s);
+ $("report").value=logs.join("\n");
+}
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function shapeText(s){
+ return "["+(s||[]).join(",")+"]";
+}
+
+function countShape(s){
+ return (s||[]).reduce((a,b)=>a*b,1);
+}
+
+function classify(name){
+ const n=name.slice(PREFIX.length);
+
+ if(n.includes(".attn1."))return "SELF_ATTENTION";
+ if(n.includes(".attn2."))return "CROSS_ATTENTION";
+ if(n.includes(".norm1."))return "TRANSFORMER_NORM1";
+ if(n.includes(".norm2."))return "TRANSFORMER_NORM2";
+ if(n.includes(".norm3."))return "TRANSFORMER_NORM3";
+ if(n.includes(".ff."))return "FEED_FORWARD";
+ if(n.startsWith("norm."))return "OUTER_GROUP_NORM";
+ if(n.startsWith("proj_in."))return "OUTER_PROJ_IN";
+ if(n.startsWith("proj_out."))return "OUTER_PROJ_OUT";
+
+ return "OTHER";
+}
+
+function isAttention(name){
+ return name.includes(".attn1.")||
+        name.includes(".attn2.");
+}
+
+function checkTensor(name,t){
+ const shape=t.shape||[];
+ const dtype=t.dtype||"UNKNOWN";
+ const offsets=t.data_offsets||[];
+ const bytes=countShape(shape);
+
+ let expected=0;
+
+ const sizes={
+  F64:8,I64:8,U64:8,
+  F32:4,I32:4,U32:4,
+  F16:2,BF16:2,I16:2,U16:2,
+  I8:1,U8:1,BOOL:1
+ };
+
+ expected=bytes*(sizes[dtype]||0);
+
+ const offsetOK=
+  offsets.length===2&&
+  offsets[0]>=0&&
+  offsets[1]>=offsets[0];
+
+ const actualBytes=offsetOK?
+  offsets[1]-offsets[0]:-1;
+
+ return {
+  name,
+  shape,
+  dtype,
+  elements:bytes,
+  expectedBytes:expected,
+  actualBytes,
+  valid:offsetOK&&
+        expected>0&&
+        expected===actualBytes
+ };
+}
+
+async function run(){
+ $("run").disabled=true;
+ logs=[];
+
+ try{
+  log("========== DREAMLITE V26.2 ==========");
+
+  assert(isSecureContext,"需要 HTTPS 安全上下文");
+  assert(navigator.gpu,"浏览器不支持 WebGPU");
+
+  log("PASS | Secure Context");
+  log("PASS | WebGPU API");
+
+  $("status").textContent="连接 IndexedDB Runtime...";
+
+  runtime=new WebGPURuntime();
+  const init=await runtime.init();
+
+  assert(init&&init.success,"Runtime 初始化失败");
+
+  log("PASS | IndexedDB Runtime");
+
+  const file=runtime.findFile(UNET);
+
+  assert(file,"找不到 UNet 文件");
+  assert(file.status==="complete","UNet 文件不完整");
+
+  log("PASS | UNet 文件完整");
+  log("模型文件数："+runtime.files.length);
+  log("模型分块数："+runtime.chunks.length);
+  log("UNet 大小："+(file.actualSize||file.size)+" bytes");
+
+  $("status").textContent="读取 Safetensors Header...";
+
+  const result=await runtime.readHeader(UNET);
+  const header=result.header;
+
+  assert(header,"Safetensors Header 读取失败");
+
+  const names=Object.keys(header).filter(
+   n=>n.startsWith(PREFIX)&&
+      n!=="__metadata__"
+  );
+
+  assert(names.length>0,"没有找到 Attention0 权重");
+
+  log("");
+  log("========== Attention0 Tensor 总览 ==========");
+  log("Tensor 数量："+names.length);
+
+  const groups={};
+
+  for(const name of names){
+   const category=classify(name);
+   if(!groups[category])groups[category]=[];
+   groups[category].push(name);
+  }
+
+  for(const category of Object.keys(groups)){
+   log(category+"："+groups[category].length);
+  }
+
+  const tensors=names.map(name=>
+   checkTensor(name,header[name])
+  );
+
+  const invalid=tensors.filter(t=>!t.valid);
+  const nonBF16=tensors.filter(t=>t.dtype!=="BF16");
+
+  log("");
+  log("========== 真实权重详细清单 ==========");
+
+  for(const category of Object.keys(groups)){
+   log("");
+   log("----- "+category+" -----");
+
+   for(const name of groups[category]){
+    const t=tensors.find(x=>x.name===name);
+
+    log(
+     name+
+     " | "+shapeText(t.shape)+
+     " | "+t.dtype+
+     " | elements="+t.elements+
+     " | bytes="+t.actualBytes+
+     " | "+(t.valid?"PASS":"FAIL")
+    );
+   }
+  }
+
+  log("");
+  log("========== Self-Attention 核心权重 ==========");
+
+  const self=tensors.filter(
+   t=>t.name.includes(".attn1.")
+  );
+
+  for(const t of self){
+   log(t.name+" "+shapeText(t.shape));
+  }
+
+  log("");
+  log("========== Cross-Attention 核心权重 ==========");
+
+  const cross=tensors.filter(
+   t=>t.name.includes(".attn2.")
+  );
+
+  for(const t of cross){
+   log(t.name+" "+shapeText(t.shape));
+  }
+
+  log("");
+  log("========== 完整性检查 ==========");
+
+  log("Attention0 Tensor："+tensors.length);
+  log("无效 Tensor："+invalid.length);
+  log("非 BF16 Tensor："+nonBF16.length);
+
+  const hasSelf=self.some(t=>t.name.includes("to_q.weight"))&&
+                self.some(t=>t.name.includes("to_k.weight"))&&
+                self.some(t=>t.name.includes("to_v.weight"));
+
+  const hasCross=cross.some(t=>t.name.includes("to_q.weight"))&&
+                 cross.some(t=>t.name.includes("to_k.weight"))&&
+                 cross.some(t=>t.name.includes("to_v.weight"));
+
+  log("Self-Attention Q/K/V："+(hasSelf?"PASS":"FAIL"));
+  log("Cross-Attention Q/K/V："+(hasCross?"PASS":"FAIL"));
+
+  const hasNorm1=names.some(n=>n.includes(".norm1.weight"));
+  const hasNorm2=names.some(n=>n.includes(".norm2.weight"));
+  const hasNorm3=names.some(n=>n.includes(".norm3.weight"));
+
+  log("Transformer norm1："+(hasNorm1?"PASS":"FAIL"));
+  log("Transformer norm2："+(hasNorm2?"PASS":"FAIL"));
+  log("Transformer norm3："+(hasNorm3?"PASS":"FAIL"));
+
+  const ok=
+   invalid.length===0&&
+   nonBF16.length===0&&
+   hasSelf&&hasCross&&
+   hasNorm1&&hasNorm2&&hasNorm3;
+
+  log("");
+  log("========== FINAL ==========");
+  log(ok?
+   "PASS | Attention0 真实权重结构完整":
+   "FAIL | Attention0 结构检查未通过"
+  );
+
+  $("status").textContent=ok?
+   "V26.2 权重审计通过":
+   "V26.2 审计发现问题";
+
+ }catch(e){
+  log("");
+  log("========== ERROR ==========");
+  log("错误类型："+(e.name||"Error"));
+  log("错误信息："+(e.message||String(e)));
+  log("堆栈："+(e.stack||"无"));
+
+  $("status").textContent="失败："+e.message;
+
+ }finally{
+  try{runtime?.destroy()}catch(e){}
+  runtime=null;
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText($("report").value);
+  $("status").textContent="报告复制成功";
+ }catch(e){
+  $("report").select();
+  document.execCommand("copy");
+  $("status").textContent="请长按报告复制";
+ }
+});
+</script>
+</body>
+</html>
