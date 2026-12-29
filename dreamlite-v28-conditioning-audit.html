@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V28 Conditioning Audit</title>
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#100f18;
+  --panel:#1b1927;
+  --pink:#ff83bd;
+  --green:#66e6a3;
+  --red:#ff7272;
+  --yellow:#ffd477;
+  --text:#eeeaf5;
+  --muted:#aaa4b8;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:18px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h1{font-size:22px;color:var(--pink);margin:8px 0}
+p{color:var(--muted);font-size:13px;line-height:1.6}
+.panel{
+  background:var(--panel);
+  border:1px solid #393448;
+  border-radius:14px;
+  padding:15px;
+  margin:14px 0;
+}
+button{
+  width:100%;
+  padding:15px;
+  border:0;
+  border-radius:12px;
+  background:var(--pink);
+  color:#241321;
+  font-size:16px;
+  font-weight:700;
+}
+#log{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  font-family:ui-monospace,monospace;
+  font-size:11px;
+  line-height:1.65;
+  color:#d8d3e3;
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.warn{color:var(--yellow)}
+.small{font-size:11px;color:var(--muted)}
+</style>
+</head>
+
+<body>
+<h1>DreamLite V28</h1>
+<p>真实模型条件嵌入结构审计<br>
+读取已经保存在 IndexedDB 中的 UNet，不重新导入模型。</p>
+
+<div class="panel">
+  <b>本次重点检查</b>
+  <p>
+  1. add_embedding 附加时间条件<br>
+  2. time_embedding 普通时间条件<br>
+  3. encoder_hid_proj 文本条件投影<br>
+  4. conv_in / conv_out<br>
+  5. Down / Mid / Up 权重分布
+  </p>
+  <button id="run">开始 V28 审计</button>
+</div>
+
+<div class="panel">
+  <div id="status">等待开始</div>
+  <hr style="border-color:#393448">
+  <div id="log">等待运行……</div>
+</div>
+
+<script type="module">
+import { WebGPURuntime } from "./engine/webgpu-runtime.js";
+
+const PATH = "unet/diffusion_pytorch_model.safetensors";
+
+const $ = id => document.getElementById(id);
+const logBox = $("log");
+let lines = [];
+
+function log(message, type=""){
+  lines.push(message);
+  const line = document.createElement("div");
+  line.textContent = message;
+  if(type) line.className = type;
+  logBox.appendChild(line);
+}
+
+function section(name){
+  log("");
+  log("========== "+name+" ==========");
+}
+
+function shapeText(shape){
+  return Array.isArray(shape) ? "["+shape.join(",")+"]" : "未知";
+}
+
+function check(name, tensor, expectedShape){
+  if(!tensor){
+    log("FAIL | 缺少权重 | "+name,"fail");
+    return false;
+  }
+
+  const actual = shapeText(tensor.shape);
+  const dtype = tensor.dtype || "未知";
+  const shapeOK = !expectedShape ||
+    JSON.stringify(tensor.shape) === JSON.stringify(expectedShape);
+
+  log(
+    (shapeOK ? "PASS" : "FAIL")+
+    " | "+name+
+    " | "+dtype+
+    " | "+actual,
+    shapeOK ? "pass" : "fail"
+  );
+
+  return shapeOK;
+}
+
+function countPrefix(keys,prefix){
+  return keys.filter(k=>k.startsWith(prefix)).length;
+}
+
+function printGroup(keys,prefix){
+  const found = keys.filter(k=>k.startsWith(prefix));
+  log(prefix+" | "+found.length+" tensors");
+}
+
+async function run(){
+  $("run").disabled = true;
+  $("status").textContent = "正在读取本地模型……";
+  logBox.textContent = "";
+  lines = [];
+
+  let runtime;
+
+  try{
+    section("DREAMLITE V28 CONDITIONING AUDIT");
+
+    log("Secure Context: "+window.isSecureContext);
+    log("WebGPU API: "+!!navigator.gpu);
+
+    if(!window.isSecureContext){
+      throw new Error("当前页面不是安全上下文");
+    }
+
+    if(!navigator.gpu){
+      throw new Error("当前浏览器没有 WebGPU API");
+    }
+
+    section("RUNTIME");
+
+    runtime = new WebGPURuntime();
+    await runtime.init();
+
+    log("PASS | WebGPU Runtime 初始化","pass");
+    log("PASS | GPU Device 可用","pass");
+
+    section("UNET FILE");
+
+    const result = await runtime.readHeader(PATH);
+
+    if(!result || !result.header){
+      throw new Error("无法读取 UNet Safetensors Header");
+    }
+
+    const header = result.header;
+    const keys = Object.keys(header).filter(
+      k=>k !== "__metadata__"
+    );
+
+    log("文件路径: "+PATH);
+    log("Tensor 总数: "+keys.length);
+    log("Header 长度: "+result.headerLength);
+    log("数据起始位置: "+result.dataStart);
+    log("PASS | Header 读取成功","pass");
+
+    function tensor(name){
+      return header[name] || null;
+    }
+
+    let passed = 0;
+    let failed = 0;
+
+    function audit(name,shape){
+      if(check(name,tensor(name),shape)) passed++;
+      else failed++;
+    }
+
+    section("A. ADDITIONAL TIME CONDITION");
+
+    log("检查 addition_embed_type=time 所需的附加条件层");
+
+    audit("add_embedding.linear_1.weight",[1024,512]);
+    audit("add_embedding.linear_1.bias",[1024]);
+    audit("add_embedding.linear_2.weight",[1024,1024]);
+    audit("add_embedding.linear_2.bias",[1024]);
+
+    const addKeys = keys.filter(k=>k.includes("add_embedding"));
+    log("add_embedding 总权重数: "+addKeys.length);
+
+    if(addKeys.length){
+      addKeys.forEach(k=>{
+        const t=tensor(k);
+        log("  "+k+" | "+t.dtype+" | "+shapeText(t.shape));
+      });
+    }else{
+      log("FAIL | 未找到 add_embedding 权重","fail");
+    }
+
+    section("B. STANDARD TIME EMBEDDING");
+
+    audit("time_embedding.linear_1.weight",[1024,256]);
+    audit("time_embedding.linear_1.bias",[1024]);
+    audit("time_embedding.linear_2.weight",[1024,1024]);
+    audit("time_embedding.linear_2.bias",[1024]);
+
+    const timeKeys=keys.filter(k=>
+      k.startsWith("time_embedding.") ||
+      k.includes(".time_emb_proj.")
+    );
+
+    log("时间相关权重总数: "+timeKeys.length);
+
+    section("C. TEXT CONDITION PROJECTION");
+
+    audit("encoder_hid_proj.0.weight",[2304,2048]);
+    audit("encoder_hid_proj.0.bias",[2304]);
+    audit("encoder_hid_proj.1.weight",[2304]);
+
+    const projKeys=keys.filter(k=>k.startsWith("encoder_hid_proj"));
+    log("文本投影权重总数: "+projKeys.length);
+
+    section("D. UNET INPUT / OUTPUT");
+
+    audit("conv_in.weight",[256,4,3,3]);
+    audit("conv_in.bias",[256]);
+
+    audit("conv_out.weight",[4,256,3,3]);
+    audit("conv_out.bias",[4]);
+
+    section("E. DOWN / MID / UP BLOCKS");
+
+    printGroup(keys,"down_blocks.");
+    printGroup(keys,"mid_block.");
+    printGroup(keys,"up_blocks.");
+
+    const down=keys.filter(k=>k.startsWith("down_blocks."));
+    const mid=keys.filter(k=>k.startsWith("mid_block."));
+    const up=keys.filter(k=>k.startsWith("up_blocks."));
+
+    const downIDs=[...new Set(
+      down.map(k=>k.match(/^down_blocks\.(\d+)\./)?.[1]).filter(Boolean)
+    )];
+
+    const upIDs=[...new Set(
+      up.map(k=>k.match(/^up_blocks\.(\d+)\./)?.[1]).filter(Boolean)
+    )];
+
+    log("Down Block 数量: "+downIDs.length);
+    log("Mid Block 权重数: "+mid.length);
+    log("Up Block 数量: "+upIDs.length);
+
+    section("F. STRUCTURE SUMMARY");
+
+    log("UNet Tensor 总数: "+keys.length);
+    log("必要权重检查通过: "+passed);
+    log("必要权重检查失败: "+failed);
+
+    log("add_embedding: "+addKeys.length+" tensors");
+    log("encoder_hid_proj: "+projKeys.length+" tensors");
+    log("Down: "+down.length+" tensors");
+    log("Mid: "+mid.length+" tensors");
+    log("Up: "+up.length+" tensors");
+
+    log("");
+    if(failed===0 && addKeys.length>=4 && down.length && mid.length && up.length){
+      log("PASS | V28 条件嵌入与 UNet 结构审计通过","pass");
+      $("status").innerHTML='<span class="pass">V28 审计通过</span>';
+    }else{
+      log("WARN | 存在缺失或不符合预期的结构，需要检查具体权重","warn");
+      $("status").innerHTML='<span class="warn">V28 发现待核对项目</span>';
+    }
+
+    log("");
+    log("注意：本页面检查的是权重名称、dtype 和 shape。");
+    log("尚未执行 add_embedding 的真实 GPU 数值计算。");
+    log("尚未连接真实 Qwen3VL 文本编码输出。");
+    log("尚未执行完整 UNet / VAE 生图。");
+
+  }catch(error){
+    log("");
+    log("FATAL | "+(error?.stack || error),"fail");
+    $("status").innerHTML='<span class="fail">审计运行失败</span>';
+  }finally{
+    $("run").disabled=false;
+  }
+}
+
+$("run").addEventListener("click",run);
+</script>
+</body>
+</html>
