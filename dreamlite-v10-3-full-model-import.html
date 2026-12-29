@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite V10.3 完整模型导入</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;
+ background:#100f18;color:#eee;
+ font-family:Arial,sans-serif
+}
+main{max-width:850px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#201d2c;
+ padding:17px;
+ border-radius:14px;
+ margin:14px 0
+}
+button{
+ border:0;border-radius:10px;
+ padding:14px 18px;
+ background:#a78bfa;
+ color:#171321;
+ font-weight:bold;
+ font-size:14px;
+ margin:5px 3px
+}
+button:disabled{opacity:.4}
+input{display:none}
+label{
+ display:block;
+ background:#a78bfa;
+ color:#171321;
+ padding:15px;
+ border-radius:10px;
+ text-align:center;
+ font-weight:bold
+}
+progress{
+ width:100%;height:18px;
+ accent-color:#ff83bd
+}
+pre{
+ white-space:pre-wrap;
+ word-break:break-word;
+ background:#11101a;
+ padding:13px;
+ border-radius:9px;
+ font-size:12px;
+ line-height:1.6
+}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+.pink{color:#ff83bd}
+.good{color:#8be9a8}
+</style>
+</head>
+<body>
+<main>
+
+<h2>DreamLite V10.3</h2>
+<p class="small">完整模型 · 一次性导入 · 本地存储</p>
+
+<div class="card">
+<h3>① 选择完整模型 ZIP</h3>
+
+<label for="zipFile">选择完整 DreamLite ZIP 文件</label>
+<input id="zipFile" type="file" accept=".zip,application/zip">
+
+<pre id="fileInfo">等待选择 ZIP 文件</pre>
+
+<p class="small">
+请使用包含 UNet、Text Encoder、VAE、
+Tokenizer、Processor、Scheduler 的完整模型 ZIP。
+</p>
+</div>
+
+<div class="card">
+<h3>② 导入进度</h3>
+<progress id="progress" value="0" max="100"></progress>
+<pre id="progressInfo">等待开始</pre>
+<button id="start" disabled>开始一次性导入</button>
+</div>
+
+<div class="card">
+<h3>③ 导入报告</h3>
+<pre id="report">尚未导入</pre>
+<button id="copy">复制报告</button>
+</div>
+
+</main>
+
+<script>
+"use strict";
+
+const DB_NAME="studio-ai-model-library-v1";
+const STORE_NAME="assets";
+
+const $=id=>document.getElementById(id);
+
+let zipFile=null;
+let entries=[];
+let importing=false;
+
+function log(s){
+ $("report").textContent+=String(s)+"\n";
+}
+
+function sizeText(n){
+ if(n>=1024**3)return (n/1024**3).toFixed(3)+" GiB";
+ if(n>=1024**2)return (n/1024**2).toFixed(2)+" MiB";
+ if(n>=1024)return (n/1024).toFixed(2)+" KiB";
+ return n+" bytes";
+}
+
+function progress(percent,message){
+ $("progress").value=Math.max(0,Math.min(100,percent));
+ $("progressInfo").textContent=
+  percent.toFixed(1)+"%\n"+message;
+}
+
+function readU16(v,o){
+ return v.getUint16(o,true);
+}
+
+function readU32(v,o){
+ return v.getUint32(o,true);
+}
+
+async function parseZip(file){
+ const tailSize=Math.min(file.size,65557);
+ const tailStart=file.size-tailSize;
+ const tail=new DataView(
+  await file.slice(tailStart).arrayBuffer()
+ );
+
+ let eocd=-1;
+
+ for(let i=tail.byteLength-22;i>=0;i--){
+  if(readU32(tail,i)===0x06054b50){
+   eocd=i;
+   break;
+  }
+ }
+
+ if(eocd<0)throw new Error("找不到 ZIP 中央目录");
+
+ const disk=readU16(tail,eocd+4);
+ const centralDisk=readU16(tail,eocd+6);
+ const countDisk=readU16(tail,eocd+8);
+ const count=readU16(tail,eocd+10);
+ const centralSize=readU32(tail,eocd+12);
+ const centralOffset=readU32(tail,eocd+16);
+
+ if(disk!==0||centralDisk!==0||countDisk!==count){
+  throw new Error("不支持分卷 ZIP");
+ }
+
+ if(
+  count===0xffff||
+  centralSize===0xffffffff||
+  centralOffset===0xffffffff
+ ){
+  throw new Error("检测到 ZIP64，本版本需要 ZIP64 专用解析");
+ }
+
+ if(centralOffset+centralSize>file.size){
+  throw new Error("ZIP 中央目录超出文件范围");
+ }
+
+ const central=new DataView(
+  await file.slice(
+   centralOffset,
+   centralOffset+centralSize
+  ).arrayBuffer()
+ );
+
+ const decoder=new TextDecoder("utf-8");
+ const result=[];
+ let p=0;
+
+ for(let i=0;i<count;i++){
+  if(readU32(central,p)!==0x02014b50){
+   throw new Error("中央目录结构错误，条目 "+i);
+  }
+
+  const flags=readU16(central,p+8);
+  const method=readU16(central,p+10);
+  const crc=readU32(central,p+16);
+  const compressedSize=readU32(central,p+20);
+  const uncompressedSize=readU32(central,p+24);
+
+  const nameLength=readU16(central,p+28);
+  const extraLength=readU16(central,p+30);
+  const commentLength=readU16(central,p+32);
+  const localOffset=readU32(central,p+42);
+
+  if(
+   compressedSize===0xffffffff||
+   uncompressedSize===0xffffffff||
+   localOffset===0xffffffff
+  ){
+   throw new Error("发现 ZIP64 文件条目");
+  }
+
+  const nameBytes=new Uint8Array(
+   central.buffer,
+   central.byteOffset+p+46,
+   nameLength
+  );
+
+  let name=decoder.decode(nameBytes);
+
+  name=name.replace(/\\/g,"/");
+
+  if(
+   !name.endsWith("/")&&
+   !name.includes("__MACOSX/")&&
+   !name.split("/").pop().startsWith(".")&&
+   !name.endsWith("/.DS_Store")
+  ){
+   result.push({
+    name,
+    flags,
+    method,
+    crc,
+    compressedSize,
+    uncompressedSize,
+    localOffset
+   });
+  }
+
+  p+=46+nameLength+extraLength+commentLength;
+ }
+
+ return result;
+}
+
+function normalizePath(name){
+ let s=name.replace(/\\/g,"/");
+
+ while(s.startsWith("/"))s=s.slice(1);
+
+ if(s.startsWith("Upload file/")){
+  s=s.slice("Upload file/".length);
+ }
+
+ return s;
+}
+
+async function extractEntry(file,entry){
+ if(entry.flags&1){
+  throw new Error("加密 ZIP 不支持："+entry.name);
+ }
+
+ if(entry.method!==0&&entry.method!==8){
+  throw new Error(
+   "不支持的压缩方式："+entry.method+
+   " · "+entry.name
+  );
+ }
+
+ const local= new DataView(
+  await file.slice(
+   entry.localOffset,
+   entry.localOffset+30
+  ).arrayBuffer()
+ );
+
+ if(readU32(local,0)!==0x04034b50){
+  throw new Error("本地文件头错误："+entry.name);
+ }
+
+ const nameLength=readU16(local,26);
+ const extraLength=readU16(local,28);
+
+ const dataStart=
+  entry.localOffset+30+nameLength+extraLength;
+
+ const dataEnd=dataStart+entry.compressedSize;
+
+ if(dataEnd>file.size){
+  throw new Error("压缩数据超出 ZIP 范围："+entry.name);
+ }
+
+ const compressed=file.slice(dataStart,dataEnd);
+
+ let blob;
+
+ if(entry.method===0){
+  blob=compressed;
+ }else{
+  if(typeof DecompressionStream==="undefined"){
+   throw new Error("浏览器不支持 DecompressionStream");
+  }
+
+  const stream=compressed.stream().pipeThrough(
+   new DecompressionStream("deflate-raw")
+  );
+
+  blob=await new Response(stream).blob();
+ }
+
+ if(blob.size!==entry.uncompressedSize){
+  throw new Error(
+   "解压大小不匹配："+entry.name+
+   "，实际 "+blob.size+
+   "，预期 "+entry.uncompressedSize
+  );
+ }
+
+ return blob;
+}
+
+function openDB(){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(DB_NAME);
+
+  req.onupgradeneeded=()=>{
+   req.transaction.abort();
+   reject(new Error("模型数据库不存在，已阻止新建"));
+  };
+
+  req.onsuccess=()=>{
+   const db=req.result;
+
+   if(!db.objectStoreNames.contains(STORE_NAME)){
+    db.close();
+    reject(new Error("找不到 assets 数据表"));
+    return;
+   }
+
+   resolve(db);
+  };
+
+  req.onerror=()=>reject(req.error);
+  req.onblocked=()=>reject(new Error("数据库正在被占用"));
+ });
+}
+
+async function getExisting(db){
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction(STORE_NAME,"readonly");
+  const req=tx.objectStore(STORE_NAME).getAll();
+
+  req.onsuccess=()=>resolve(req.result||[]);
+  req.onerror=()=>reject(req.error);
+ });
+}
+
+async function saveRecord(db,record){
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction(STORE_NAME,"readwrite");
+
+  tx.objectStore(STORE_NAME).put(record);
+
+  tx.oncomplete=()=>resolve();
+  tx.onerror=()=>reject(tx.error);
+  tx.onabort=()=>reject(tx.error||new Error("保存中断"));
+ });
+}
+
+function classify(path){
+ const p=path.toLowerCase();
+
+ if(p.endsWith(".safetensors"))return "model";
+ if(p.includes("tokenizer")||p.includes("vocab")||
+    p.includes("merges"))return "tokenizer";
+ if(p.includes("processor"))return "processor";
+ if(p.includes("scheduler"))return "scheduler";
+ if(p.endsWith(".json")||p.endsWith(".txt")||
+    p.endsWith(".model"))return "config";
+
+ return "other";
+}
+
+async function checkSafetensors(blob,path){
+ if(!path.toLowerCase().endsWith(".safetensors")){
+  return "非 Safetensors";
+ }
+
+ if(blob.size<8)return "文件过小";
+
+ const head=new DataView(
+  await blob.slice(0,8).arrayBuffer()
+ );
+
+ const length=Number(head.getBigUint64(0,true));
+
+ if(!Number.isSafeInteger(length)||length<=0||length>blob.size-8){
+  return "Header 长度异常";
+ }
+
+ try{
+  const text=await blob.slice(8,8+length).text();
+  const json=JSON.parse(text);
+  const count=Object.keys(json).filter(
+   k=>k!=="__metadata__"
+  ).length;
+
+  return "Header PASS · Tensor "+count;
+ }catch(e){
+  return "Header FAIL · "+e.message;
+ }
+}
+
+async function importAll(){
+ if(importing||!zipFile)return;
+
+ importing=true;
+ $("start").disabled=true;
+ $("report").textContent="";
+
+ let db=null;
+ let success=0;
+ let failed=0;
+ let totalBytes=0;
+ let importedBytes=0;
+
+ try{
+  log("========== DREAMLITE V10.3 ==========");
+  log("ZIP："+zipFile.name);
+  log("ZIP 大小："+sizeText(zipFile.size));
+  log("当前 Origin："+location.origin);
+  log("");
+
+  progress(0,"正在解析 ZIP 中央目录");
+
+  entries=await parseZip(zipFile);
+
+  log("ZIP 有效文件数量："+entries.length);
+
+  const total=entries.reduce(
+   (sum,e)=>sum+e.uncompressedSize,0
+  );
+
+  log("解压总大小："+sizeText(total));
+  log("");
+
+  db=await openDB();
+
+  const existing=await getExisting(db);
+
+  log("现有模型库记录："+existing.length);
+  log("");
+
+  for(let i=0;i<entries.length;i++){
+   const entry=entries[i];
+   const path=normalizePath(entry.name);
+
+   try{
+    progress(
+     total?importedBytes/total*100:0,
+     "正在处理 "+(i+1)+"/"+entries.length+
+     "\n"+path
+    );
+
+    const blob=await extractEntry(zipFile,entry);
+
+    const headerResult=await checkSafetensors(blob,path);
+
+    const old=existing.find(x=>
+     x.relativePath===path||
+     (x.name===path.split("/").pop()&&
+      x.size===blob.size&&
+      (!x.relativePath||x.relativePath===""))
+    );
+
+    const record={
+     id:old?.id||crypto.randomUUID(),
+     name:path.split("/").pop(),
+     relativePath:path,
+     size:blob.size,
+     blob,
+     kind:classify(path),
+     added:Date.now(),
+     active:old?.active===true
+    };
+
+    await saveRecord(db,record);
+
+    success++;
+    importedBytes+=blob.size;
+    totalBytes+=blob.size;
+
+    log(
+     "PASS | "+path+
+     " | "+sizeText(blob.size)+
+     " | "+headerResult
+    );
+
+   }catch(e){
+    failed++;
+    log("FAIL | "+path+" | "+e.message);
+   }
+
+   progress(
+    (i+1)/entries.length*100,
+    "已处理 "+(i+1)+"/"+entries.length+
+    "\n成功 "+success+" · 失败 "+failed
+   );
+  }
+
+  log("");
+  log("========== IMPORT SUMMARY ==========");
+  log("ZIP 文件条目："+entries.length);
+  log("成功导入："+success);
+  log("失败："+failed);
+  log("实际保存："+sizeText(totalBytes));
+  log("数据库："+DB_NAME);
+  log("数据表："+STORE_NAME);
+
+  if(failed===0){
+   log("最终状态：ALL PASS");
+  }else{
+   log("最终状态：PARTIAL");
+  }
+
+  progress(
+   100,
+   "处理结束：成功 "+success+"，失败 "+failed
+  );
+
+ }catch(e){
+  log("");
+  log("========== IMPORT ERROR ==========");
+  log(e.stack||e.message);
+  progress(0,"导入中断："+e.message);
+
+ }finally{
+  if(db)db.close();
+  importing=false;
+  $("start").disabled=!zipFile;
+ }
+}
+
+$("zipFile").onchange=()=>{
+ const file=$("zipFile").files[0];
+
+ if(!file)return;
+
+ zipFile=file;
+
+ $("fileInfo").textContent=
+  "文件："+file.name+
+  "\n大小："+formatSize(file.size)+
+  "\n类型："+(file.type||"ZIP")+
+  "\n状态：等待导入";
+
+ $("start").disabled=false;
+ $("progress").value=0;
+ $("progressInfo").textContent="等待开始";
+ $("report").textContent="ZIP 已选择，等待导入。";
+};
+
+$("start").onclick=importAll;
+
+$("copy").onclick=async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   $("report").textContent
+  );
+  alert("报告已复制");
+ }catch(e){
+  alert("请长按报告手动复制");
+ }
+};
+
+function formatSize(n){
+ return sizeText(n);
+}
+</script>
+</body>
+</html>
