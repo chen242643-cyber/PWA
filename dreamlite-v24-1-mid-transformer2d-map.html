@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V24.1 Mid Transformer2D Map</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#1d1a29;border:1px solid #393249;
+ border-radius:13px;padding:14px;margin:12px 0
+}
+button{
+ width:100%;padding:15px;border:0;border-radius:11px;
+ background:#a78bfa;color:white;font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.5}
+#status{color:#ffcf8b;white-space:pre-wrap;line-height:1.7}
+#log{
+ white-space:pre-wrap;word-break:break-word;
+ font:12px/1.65 monospace;color:#c8f5d2;
+ max-height:70vh;overflow:auto
+}
+.pass{color:#4ade80}
+.fail{color:#fb7185}
+.warn{color:#fbbf24}
+.small{font-size:12px;color:#aaa;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V24.1</h2>
+
+<div class="card">
+<b>Mid Transformer2D 真实权重映射</b>
+<p class="small">
+读取已导入 IndexedDB 的 UNet Safetensors Header。<br>
+确认 Transformer2D 外层 6 个 Tensor。<br>
+确认内部 Transformer Block 0、1、2、3。<br>
+不重新导入模型，不下载模型。
+</p>
+<button id="run">开始 V24.1 检查</button>
+</div>
+
+<div class="card">
+<div id="status">等待开始</div>
+</div>
+
+<div class="card">
+<div id="log"></div>
+</div>
+</main>
+
+<script type="module">
+import {WebGPURuntime}
+ from "./engine/webgpu-runtime.js";
+
+const $=id=>document.getElementById(id);
+const logBox=$("log");
+
+let PASS=0;
+let FAIL=0;
+let WARN=0;
+
+function log(s,kind=""){
+ const line=document.createElement("div");
+ line.textContent=s;
+ if(kind)line.className=kind;
+ logBox.appendChild(line);
+}
+
+function pass(s){
+ PASS++;
+ log("PASS | "+s,"pass");
+}
+
+function fail(s){
+ FAIL++;
+ log("FAIL | "+s,"fail");
+}
+
+function warn(s){
+ WARN++;
+ log("WARN | "+s,"warn");
+}
+
+function assert(v,s){
+ if(!v)throw new Error(s);
+}
+
+function shapeText(t){
+ return "["+(t.shape||[]).join(",")+"]";
+}
+
+function countElements(shape){
+ return shape.reduce((a,b)=>a*b,1);
+}
+
+function isTensor(key){
+ return key!=="__metadata__";
+}
+
+async function main(){
+ $("run").disabled=true;
+ logBox.innerHTML="";
+ PASS=0;
+ FAIL=0;
+ WARN=0;
+
+ let runtime=null;
+
+ try{
+  log("========== DREAMLITE V24.1 ==========");
+  log("开始读取真实模型权重结构");
+
+  assert(window.isSecureContext,
+   "当前页面不是安全上下文");
+
+  pass("Secure Context");
+
+  assert(indexedDB,
+   "浏览器不支持 IndexedDB");
+
+  pass("IndexedDB");
+
+  assert(navigator.gpu,
+   "浏览器不支持 WebGPU");
+
+  pass("WebGPU");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  pass("Runtime 初始化");
+
+  log("Files: "+init.files);
+  log("Chunks: "+init.chunks);
+
+  const model=await runtime.readHeader(
+   "unet/diffusion_pytorch_model.safetensors"
+  );
+
+  const header=model.header;
+
+  const allKeys=Object.keys(header).filter(isTensor);
+
+  assert(allKeys.length===1075,
+   "UNet Tensor 数量不等于 1075");
+
+  pass("UNet Header：1075 Tensors");
+
+  const prefix="mid_block.attentions.0.";
+
+  const keys=allKeys
+   .filter(k=>k.startsWith(prefix))
+   .sort();
+
+  assert(keys.length===102,
+   "Transformer2D Tensor 数量异常："+keys.length);
+
+  pass("Mid Transformer2D Tensor 数量：102");
+
+  log("");
+  log("========== OUTER TRANSFORMER2D ==========");
+
+  const outer=keys.filter(k=>
+   !k.startsWith(
+    "mid_block.attentions.0.transformer_blocks."
+   )
+  );
+
+  log("Outer Tensor Count: "+outer.length);
+
+  assert(outer.length===6,
+   "Transformer2D 外层 Tensor 数量不是 6");
+
+  const expected=[
+   "norm.weight",
+   "norm.bias",
+   "proj_in.weight",
+   "proj_in.bias",
+   "proj_out.weight",
+   "proj_out.bias"
+  ];
+
+  for(const suffix of expected){
+   const key=prefix+suffix;
+   const t=header[key];
+
+   if(!t){
+    fail("缺少外层 Tensor："+key);
+    continue;
+   }
+
+   const n=countElements(t.shape);
+
+   log(
+    "OUTER | "+suffix+
+    " | shape="+shapeText(t)+
+    " | dtype="+t.dtype+
+    " | elements="+n
+   );
+
+   if(t.dtype!=="BF16"){
+    fail(suffix+" dtype 不是 BF16");
+   }else{
+    pass(suffix+" BF16");
+   }
+
+   if(!Array.isArray(t.data_offsets)||
+      t.data_offsets.length!==2){
+    fail(suffix+" offsets 异常");
+   }else{
+    const bytes=
+     t.data_offsets[1]-t.data_offsets[0];
+
+    if(bytes!==n*2){
+     fail(suffix+" 字节长度错误");
+    }else{
+     pass(suffix+" 数据字节长度");
+    }
+   }
+  }
+
+  log("");
+  log("========== TRANSFORMER BLOCKS ==========");
+
+  const blockIndices=new Set();
+
+  for(const key of keys){
+   const m=key.match(
+    /transformer_blocks\.(\d+)\./
+   );
+
+   if(m)blockIndices.add(Number(m[1]));
+  }
+
+  const indices=[...blockIndices].sort(
+   (a,b)=>a-b
+  );
+
+  log("Block Indices: "+indices.join(","));
+
+  assert(
+   indices.length===4&&
+   indices[0]===0&&
+   indices[1]===1&&
+   indices[2]===2&&
+   indices[3]===3,
+   "Transformer Block 索引不是连续 0-3"
+  );
+
+  pass("四个 Transformer Block 索引连续");
+
+  for(let i=0;i<4;i++){
+   const p=
+    prefix+"transformer_blocks."+i+".";
+
+   const group=keys.filter(k=>k.startsWith(p));
+
+   log("");
+   log("BLOCK "+i+" Tensor Count: "+group.length);
+
+   assert(group.length===24,
+    "Block "+i+" Tensor 数量异常："+group.length);
+
+   pass("Block "+i+"：24 Tensors");
+
+   const required=[
+    "norm1.weight",
+    "norm1.bias",
+    "norm2.weight",
+    "norm2.bias",
+    "norm3.weight",
+    "norm3.bias",
+    "attn1.to_q.weight",
+    "attn1.to_k.weight",
+    "attn1.to_v.weight",
+    "attn1.to_out.0.weight",
+    "attn2.to_q.weight",
+    "attn2.to_k.weight",
+    "attn2.to_v.weight",
+    "attn2.to_out.0.weight"
+   ];
+
+   for(const suffix of required){
+    const key=p+suffix;
+
+    if(!header[key]){
+     warn("Block "+i+" 未找到："+suffix);
+    }
+   }
+
+   for(const key of group){
+    const t=header[key];
+
+    log(
+     "TENSOR | "+key+
+     " | "+shapeText(t)+
+     " | "+t.dtype
+    );
+   }
+  }
+
+  log("");
+  log("========== DIMENSION CHECK ==========");
+
+  const expectedDims={
+   "norm.weight":[896],
+   "norm.bias":[896],
+   "proj_in.weight":[896,896],
+   "proj_in.bias":[896],
+   "proj_out.weight":[896,896],
+   "proj_out.bias":[896]
+  };
+
+  for(const [suffix,shape] of Object.entries(expectedDims)){
+   const key=prefix+suffix;
+   const t=header[key];
+
+   if(!t){
+    warn("无法检查维度："+suffix);
+    continue;
+   }
+
+   const same=
+    JSON.stringify(t.shape)===JSON.stringify(shape);
+
+   if(same){
+    pass(suffix+" Shape "+shapeText(t));
+   }else{
+    warn(
+     suffix+" 实际 Shape "+shapeText(t)+
+     "，预期 "+JSON.stringify(shape)
+    );
+   }
+  }
+
+  log("");
+  log("========== FINAL REPORT ==========");
+
+  log("PASS: "+PASS);
+  log("FAIL: "+FAIL);
+  log("WARN: "+WARN);
+
+  log("");
+  log("Outer Tensor Count: "+outer.length);
+  log("Transformer Blocks: "+indices.length);
+  log("Transformer2D Total: "+keys.length);
+
+  if(FAIL===0){
+   $("status").textContent=
+    "V24.1 权重映射检查完成";
+   log("RESULT: MAPPING CHECK PASSED","pass");
+  }else{
+   $("status").textContent=
+    "发现权重映射问题，请发送完整日志";
+   log("RESULT: CHECK FAILED","fail");
+  }
+
+  log("");
+  log("注意：本版本只检查真实权重名称、形状和索引。");
+  log("尚未执行完整 Mid Block GPU Forward。");
+
+ }catch(e){
+  fail("FATAL | "+(e.stack||e.message||String(e)));
+
+  $("status").textContent=
+   "检查中断："+e.message;
+
+ }finally{
+  if(runtime){
+   try{runtime.destroy()}catch(e){}
+  }
+
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",main);
+</script>
+</body>
+</html>
