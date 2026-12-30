@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V46 Architecture Audit</title>
+<style>
+:root{
+--bg:#100f18;--panel:#1c1a29;--pink:#ff83bd;
+--violet:#a78bfa;--green:#54e6a5;--red:#ff667e;
+--text:#f5f1fa;--muted:#aaa3ba
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px 16px 40px;
+background:var(--bg);color:var(--text);
+font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:16px}
+.panel{
+background:var(--panel);
+border:1px solid #393348;
+border-radius:14px;padding:15px;margin:14px 0
+}
+.hint{
+font-size:13px;color:var(--muted);line-height:1.8
+}
+.status,#log{
+background:#090811;padding:12px;
+border-radius:9px;font-size:12px;
+line-height:1.7;overflow-wrap:anywhere
+}
+#log{
+white-space:pre-wrap;font-family:monospace;
+max-height:65vh;overflow:auto
+}
+button{
+width:100%;padding:14px;margin-top:12px;
+border:0;border-radius:10px;
+background:var(--violet);
+color:#171321;font-weight:bold;font-size:15px
+}
+button:disabled{opacity:.45}
+#progress{
+height:10px;background:#090811;
+border-radius:20px;overflow:hidden
+}
+#bar{
+height:100%;width:0%;
+background:linear-gradient(90deg,#a78bfa,#ff83bd)
+}
+</style>
+</head>
+
+<body>
+
+<h1>DreamLite V46</h1>
+
+<div class="hint">
+模型真实架构配置审计<br>
+检查 Text Encoder / UNet / VAE / Scheduler 配置<br>
+检查 RMSNorm、Epsilon、RoPE、Attention 参数<br>
+读取 Safetensors Metadata<br>
+继续使用已导入 IndexedDB 的模型
+</div>
+
+<div class="panel">
+<h2>运行状态</h2>
+<div id="status" class="status">等待启动</div>
+
+<div id="progress" style="margin-top:12px">
+<div id="bar"></div>
+</div>
+
+<button id="run">开始 V46 架构核验</button>
+</div>
+
+<div class="panel">
+<h2>诊断日志</h2>
+<div id="log">等待运行……</div>
+<button id="copy">复制完整日志</button>
+</div>
+
+<div class="panel">
+<h2>审计结果</h2>
+<div id="result" class="status">尚未运行</div>
+</div>
+
+<script type="module">
+
+import {WebGPURuntime}
+from "./engine/webgpu-runtime.js?v=17.0.0";
+
+const $=id=>document.getElementById(id);
+
+let runtime=null;
+let lines=[];
+let busy=false;
+
+const MAX_CONFIG_SIZE=2*1024*1024;
+
+function log(s){
+ const line=new Date().toLocaleTimeString()+" | "+s;
+ lines.push(line);
+ $("log").textContent=lines.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log("[V46]",s);
+}
+
+function check(v,m){
+ if(!v)throw new Error(m);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("status").textContent=s;
+}
+
+function safeString(v){
+ try{
+  return JSON.stringify(v);
+ }catch(e){
+  return String(v);
+ }
+}
+
+function isConfigPath(path){
+ const p=String(path).toLowerCase();
+
+ if(!p.endsWith(".json"))return false;
+
+ const name=p.split("/").pop();
+
+ return (
+  name==="config.json"||
+  name==="model_index.json"||
+  name==="scheduler_config.json"||
+  name==="tokenizer_config.json"||
+  name==="generation_config.json"||
+  name==="preprocessor_config.json"||
+  name==="special_tokens_map.json"||
+  name==="processor_config.json"
+ );
+}
+
+function importantKey(key){
+ const k=String(key).toLowerCase();
+
+ const exact=[
+  "model_type",
+  "architectures",
+  "hidden_size",
+  "d_model",
+  "dim",
+  "intermediate_size",
+  "num_hidden_layers",
+  "num_layers",
+  "num_attention_heads",
+  "num_heads",
+  "num_key_value_heads",
+  "num_kv_heads",
+  "head_dim",
+  "rms_norm_eps",
+  "layer_norm_eps",
+  "norm_eps",
+  "epsilon",
+  "eps",
+  "rope_theta",
+  "rope_scaling",
+  "rope_parameters",
+  "partial_rotary_factor",
+  "max_position_embeddings",
+  "original_max_position_embeddings",
+  "attention_bias",
+  "mlp_bias",
+  "qk_norm",
+  "qk_layernorm",
+  "use_qk_norm",
+  "tie_word_embeddings",
+  "vocab_size",
+  "hidden_act",
+  "activation",
+  "is_encoder_decoder",
+  "text_config",
+  "transformer_layers_per_block",
+  "cross_attention_dim",
+  "block_out_channels",
+  "latent_channels",
+  "scaling_factor",
+  "shift_factor",
+  "prediction_type",
+  "beta_schedule",
+  "num_train_timesteps"
+ ];
+
+ return exact.includes(k)||
+  k.includes("norm")||
+  k.includes("rope")||
+  k.includes("attention")||
+  k.includes("head_dim");
+}
+
+function scanObject(obj,path,out,depth=0){
+ if(depth>12||obj===null||obj===undefined)return;
+
+ if(Array.isArray(obj)){
+  if(obj.length<=20){
+   for(let i=0;i<obj.length;i++){
+    scanObject(obj[i],path+"["+i+"]",out,depth+1);
+   }
+  }
+  return;
+ }
+
+ if(typeof obj!=="object")return;
+
+ for(const [key,value] of Object.entries(obj)){
+  const next=path?path+"."+key:key;
+
+  if(importantKey(key)){
+   out.push({
+    path:next,
+    value
+   });
+  }
+
+  if(value&&typeof value==="object"){
+   scanObject(value,next,out,depth+1);
+  }
+ }
+}
+
+async function readConfig(file){
+ const path=
+  file.relativePath||
+  file.path||
+  file.name;
+
+ const size=Number(
+  file.actualSize||
+  file.expectedSize||
+  0
+ );
+
+ check(size>0,"配置文件大小无效："+path);
+
+ check(
+  size<=MAX_CONFIG_SIZE,
+  "配置文件超过2MB安全读取限制："+path+
+  " ("+size+" bytes)"
+ );
+
+ const reader=runtime.getReader(file);
+
+ const bytes=await reader.read(0,size);
+
+ const text=new TextDecoder("utf-8",{fatal:true})
+  .decode(bytes);
+
+ let json;
+
+ try{
+  json=JSON.parse(text);
+ }catch(e){
+  throw new Error(
+   "JSON 解析失败："+path+" | "+e.message
+  );
+ }
+
+ return {
+  path,
+  size,
+  json
+ };
+}
+
+function printImportantConfig(path,json){
+ const found=[];
+
+ scanObject(json,"",found);
+
+ log("========== CONFIG DETAILS ==========");
+ log("CONFIG FILE | "+path);
+ log("CONFIG SIZE | "+JSON.stringify(json).length+" chars");
+
+ if(found.length===0){
+  log("INFO | 没有发现已识别的架构字段");
+  return;
+ }
+
+ const seen=new Set();
+
+ for(const item of found){
+  const key=item.path+"="+safeString(item.value);
+
+  if(seen.has(key))continue;
+  seen.add(key);
+
+  log("CONFIG KEY | "+item.path+
+   " = "+safeString(item.value));
+ }
+}
+
+function inspectArchitecture(configs){
+ log("========== ARCHITECTURE SUMMARY ==========");
+
+ const all=[];
+
+ for(const c of configs){
+  const found=[];
+  scanObject(c.json,"",found);
+
+  for(const item of found){
+   all.push({
+    file:c.path,
+    path:item.path,
+    value:item.value
+   });
+  }
+ }
+
+ const selected=all.filter(x=>{
+  const p=x.path.toLowerCase();
+
+  return (
+   p.includes("model_type")||
+   p.includes("architectures")||
+   p.includes("rms_norm_eps")||
+   p.includes("layer_norm_eps")||
+   p.includes("norm_eps")||
+   p.includes("rope_theta")||
+   p.includes("rope_scaling")||
+   p.includes("rope_parameters")||
+   p.includes("num_hidden_layers")||
+   p.includes("num_attention_heads")||
+   p.includes("num_key_value_heads")||
+   p.includes("head_dim")||
+   p.includes("hidden_size")||
+   p.includes("intermediate_size")||
+   p.includes("qk_norm")||
+   p.includes("qk_layernorm")
+  );
+ });
+
+ for(const x of selected){
+  log("ARCH | "+x.file+
+   " | "+x.path+
+   " = "+safeString(x.value));
+ }
+
+ const models=selected.filter(x=>
+  /model_type|architectures/i.test(x.path)
+ );
+
+ const eps=selected.filter(x=>
+  /rms_norm_eps|layer_norm_eps|norm_eps|epsilon/i.test(x.path)
+ );
+
+ const rope=selected.filter(x=>
+  /rope_theta|rope_scaling|rope_parameters/i.test(x.path)
+ );
+
+ log("ARCHITECTURE IDENTIFIERS："+models.length);
+ log("NORM EPSILON FIELDS："+eps.length);
+ log("ROPE CONFIG FIELDS："+rope.length);
+
+ if(models.length===0){
+  log("WARNING | 没有从配置中找到明确模型架构标识");
+ }
+
+ if(eps.length===0){
+  log("WARNING | 配置没有明确提供 RMSNorm epsilon");
+ }
+
+ if(rope.length===0){
+  log("WARNING | 配置没有明确提供 RoPE 参数");
+ }
+}
+
+function inspectMetadata(model){
+ log("========== SAFETENSORS METADATA ==========");
+
+ const metadata=model.header.__metadata__;
+
+ if(!metadata){
+  log("INFO | Safetensors 没有 __metadata__");
+  return;
+ }
+
+ for(const [key,value] of Object.entries(metadata)){
+  log("METADATA | "+key+" = "+String(value));
+ }
+}
+
+async function run(){
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+ lines=[];
+ $("log").textContent="";
+ $("result").textContent="正在检查……";
+
+ try{
+  log("========== DREAMLITE V46 ==========");
+
+  check(window.isSecureContext,
+   "需要 HTTPS 安全上下文");
+
+  check(navigator.gpu,
+   "当前浏览器不支持 WebGPU");
+
+  check(window.indexedDB,
+   "IndexedDB 不可用");
+
+  log("PASS | Secure Context");
+  log("PASS | WebGPU API");
+  log("PASS | IndexedDB API");
+
+  progress(5,"初始化本地 Runtime");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  check(init.success,"Runtime 初始化失败");
+
+  log("PASS | Runtime 初始化");
+  log("模型文件："+init.files);
+  log("模型分块："+init.chunks);
+  log("GPU maxBufferSize："+init.limits.maxBufferSize);
+  log("GPU maxStorageBufferBindingSize："+
+   init.limits.maxStorageBufferBindingSize);
+
+  progress(12,"读取 IndexedDB 文件清单");
+
+  const manifest=runtime.getModelManifest();
+
+  check(manifest.length>0,
+   "IndexedDB 没有模型文件");
+
+  log("========== LOCAL MODEL MANIFEST ==========");
+  log("文件总数："+manifest.length);
+
+  for(const f of manifest){
+   log("FILE | "+f.path+
+    " | size="+f.size+
+    " | chunks="+f.chunks+
+    " | status="+f.status);
+  }
+
+  const candidates=manifest.filter(f=>
+   isConfigPath(f.path)
+  );
+
+  log("========== CONFIG FILE DISCOVERY ==========");
+  log("发现候选配置文件："+candidates.length);
+
+  if(candidates.length===0){
+   log("WARNING | IndexedDB 中没有发现标准 JSON 配置文件");
+  }
+
+  progress(22,"读取本地配置文件");
+
+  const configs=[];
+  const errors=[];
+
+  for(let i=0;i<candidates.length;i++){
+   const item=candidates[i];
+
+   progress(
+    22+Math.round((i+1)/Math.max(1,candidates.length)*45),
+    "读取配置 "+(i+1)+"/"+candidates.length
+   );
+
+   try{
+    const file=runtime.findFile(item.path);
+
+    check(file,"Runtime 找不到文件："+item.path);
+
+    const result=await readConfig(file);
+
+    configs.push(result);
+
+    log("PASS | JSON 配置读取："+result.path);
+    log("SIZE | "+result.size+" bytes");
+
+    printImportantConfig(result.path,result.json);
+
+   }catch(e){
+    errors.push({
+     path:item.path,
+     error:e.message
+    });
+
+    log("FAIL | "+item.path+" | "+e.message);
+   }
+  }
+
+  progress(72,"读取 Text Encoder Safetensors Metadata");
+
+  const textModel=await runtime.readHeader(
+   "text_encoder/model.safetensors"
+  );
+
+  check(textModel,
+   "无法读取 Text Encoder Safetensors Header");
+
+  log("PASS | Text Encoder Safetensors Header");
+  log("Tensor 数量："+textModel.tensorCount);
+  log("Header 长度："+textModel.headerLength);
+
+  inspectMetadata(textModel);
+
+  progress(82,"核对模型架构字段");
+
+  inspectArchitecture(configs);
+
+  progress(90,"生成审计结论");
+
+  log("========== V46 AUDIT SUMMARY ==========");
+  log("配置文件发现："+candidates.length);
+  log("成功解析配置："+configs.length);
+  log("配置读取错误："+errors.length);
+
+  const textConfig=configs.filter(c=>
+   /(^|\/)text_encoder\/config\.json$/i.test(c.path)
+  );
+
+  const rootConfig=configs.filter(c=>
+   /(^|\/)config\.json$/i.test(c.path)
+  );
+
+  const hasModelType=configs.some(c=>{
+   const found=[];
+   scanObject(c.json,"",found);
+   return found.some(x=>
+    /model_type|architectures/i.test(x.path)
+   );
+  });
+
+  const hasNormEps=configs.some(c=>{
+   const found=[];
+   scanObject(c.json,"",found);
+   return found.some(x=>
+    /rms_norm_eps|layer_norm_eps|norm_eps/i.test(x.path)
+   );
+  });
+
+  const hasRope=configs.some(c=>{
+   const found=[];
+   scanObject(c.json,"",found);
+   return found.some(x=>
+    /rope_theta|rope_scaling|rope_parameters/i.test(x.path)
+   );
+  });
+
+  log("Text Encoder config.json："+textConfig.length);
+  log("其他 config.json："+rootConfig.length);
+  log("模型架构标识："+(hasModelType?"FOUND":"NOT FOUND"));
+  log("Norm epsilon："+(hasNormEps?"FOUND":"NOT FOUND"));
+  log("RoPE 配置："+(hasRope?"FOUND":"NOT FOUND"));
+
+  log("========== V46 FINISHED ==========");
+
+  const conclusion=[];
+
+  conclusion.push(
+   "配置文件："+configs.length+"/"+candidates.length+" 成功读取"
+  );
+
+  conclusion.push(
+   "Text Encoder config："+(textConfig.length?"找到":"未找到")
+  );
+
+  conclusion.push(
+   "架构标识："+(hasModelType?"找到":"未找到")
+  );
+
+  conclusion.push(
+   "Norm epsilon："+(hasNormEps?"找到":"未找到")
+  );
+
+  conclusion.push(
+   "RoPE 参数："+(hasRope?"找到":"未找到")
+  );
+
+  $("result").textContent=conclusion.join("\n");
+
+  progress(100,"V46 审计完成");
+
+  log("注意：配置字段可以帮助识别架构，");
+  log("但配置文件未必明确写出 RMSNorm 的权重公式。");
+  log("不能仅凭模型名称或权重分布确认使用 weight 还是 1+weight。");
+
+ }catch(e){
+  log("FAIL | "+(e.stack||e.message||String(e)));
+  $("result").textContent="审计失败："+e.message;
+  progress(100,"审计失败");
+ }finally{
+  busy=false;
+  $("run").disabled=false;
+
+  if(runtime){
+   try{
+    runtime.destroy();
+   }catch(e){}
+   runtime=null;
+  }
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ const content=lines.join("\n");
+
+ try{
+  await navigator.clipboard.writeText(content);
+  $("status").textContent="完整日志已复制";
+ }catch(e){
+  const area=document.createElement("textarea");
+  area.value=content;
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand("copy");
+  area.remove();
+  $("status").textContent="已尝试复制日志";
+ }
+});
+
+</script>
+</body>
+</html>
