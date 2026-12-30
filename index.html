@@ -9,422 +9,403 @@
 <link rel="manifest" href="manifest.webmanifest">
 <title>全能 AI 生成工具</title>
 <style>
-  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; padding: 0; }
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    background: #0f172a; color: #e5e7eb;
-    padding-bottom: calc(72px + env(safe-area-inset-bottom));
-  }
-  header {
-    padding: 14px 16px; background: #111827; position: sticky; top: 0; z-index: 10;
-    border-bottom: 1px solid #1f2937;
-    display: flex; justify-content: space-between; align-items: center;
-    padding-top: calc(14px + env(safe-area-inset-top));
-  }
-  header h1 { font-size: 17px; margin: 0; }
-  .badge { font-size: 12px; color: #93c5fd; }
-  main { padding: 12px; }
-  .tab { display: none; }
-  .tab.active { display: block; }
-  #messages { display: flex; flex-direction: column; gap: 10px; min-height: 50vh; padding-bottom: 70px; }
-  .msg {
-    max-width: 88%; padding: 10px 12px; border-radius: 14px;
-    white-space: pre-wrap; line-height: 1.5; font-size: 15px;
-    word-break: break-word;
-  }
-  .user { align-self: flex-end; background: #2563eb; color: #fff; }
-  .assistant { align-self: flex-start; background: #1f2937; color: #e5e7eb; }
-  .composer {
-    position: fixed; left: 0; right: 0; bottom: calc(62px + env(safe-area-inset-bottom));
-    padding: 8px 10px; background: #0f172a; border-top: 1px solid #1f2937;
-    display: flex; gap: 8px; z-index: 15;
-  }
-  textarea, input, select {
-    width: 100%; background: #111827; color: #e5e7eb;
-    border: 1px solid #374151; border-radius: 12px;
-    padding: 10px; font-size: 15px; outline: none;
-  }
-  textarea { resize: none; height: 44px; }
-  button {
-    border: 0; border-radius: 12px; padding: 10px 14px;
-    font-size: 15px; background: #2563eb; color: #fff; font-weight: 600;
-  }
-  button:disabled { opacity: .5; }
-  button.secondary { background: #374151; }
-  nav {
-    position: fixed; left: 0; right: 0; bottom: 0;
-    height: calc(62px + env(safe-area-inset-bottom));
-    padding-bottom: env(safe-area-inset-bottom);
-    background: #111827; border-top: 1px solid #1f2937;
-    display: flex; z-index: 20;
-  }
-  nav button {
-    flex: 1; background: transparent; color: #9ca3af; border-radius: 0;
-    font-size: 12px; display: flex; align-items: center; justify-content: center;
-  }
-  nav button.active { color: #60a5fa; }
-  .card {
-    background: #111827; border: 1px solid #1f2937;
-    border-radius: 14px; padding: 12px; margin-bottom: 12px;
-  }
-  .row { display: flex; gap: 8px; align-items: center; }
-  .row > * { flex: 1; }
-  label { display: block; font-size: 13px; color: #9ca3af; margin: 10px 0 5px; }
-  .tpl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .tpl-grid button { background: #1f2937; text-align: left; }
-  #imageResult img { width: 100%; border-radius: 12px; margin-top: 10px; }
-  .hint { color: #9ca3af; font-size: 12px; line-height: 1.6; }
-  .toast {
-    position: fixed; left: 50%; bottom: 100px; transform: translateX(-50%);
-    background: #111827; border: 1px solid #374151; padding: 8px 14px;
-    border-radius: 999px; font-size: 13px; display: none; z-index: 50;
-  }
-  a.link-btn {
-    display: block; text-align: center; text-decoration: none;
-    background: #1f2937; color: #93c5fd; padding: 12px;
-    border-radius: 12px; margin-top: 10px;
-  }
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+background:#0f172a;color:#e5e7eb;
+padding-bottom:calc(72px + env(safe-area-inset-bottom))
+}
+header{
+padding:14px 16px;background:#111827;position:sticky;top:0;z-index:10;
+border-bottom:1px solid #1f2937;
+display:flex;justify-content:space-between;align-items:center;
+padding-top:calc(14px + env(safe-area-inset-top))
+}
+header h1{font-size:17px;margin:0}
+.badge{font-size:12px;color:#93c5fd}
+main{padding:12px}
+.tab{display:none}
+.tab.active{display:block}
+#messages{
+display:flex;flex-direction:column;gap:10px;
+min-height:50vh;padding-bottom:70px
+}
+.msg{
+max-width:88%;padding:10px 12px;border-radius:14px;
+white-space:pre-wrap;line-height:1.5;font-size:15px;
+word-break:break-word
+}
+.user{align-self:flex-end;background:#2563eb;color:#fff}
+.assistant{align-self:flex-start;background:#1f2937;color:#e5e7eb}
+.composer{
+position:fixed;left:0;right:0;
+bottom:calc(62px + env(safe-area-inset-bottom));
+padding:8px 10px;background:#0f172a;
+border-top:1px solid #1f2937;
+display:flex;gap:8px;z-index:15
+}
+textarea,input,select{
+width:100%;background:#111827;color:#e5e7eb;
+border:1px solid #374151;border-radius:12px;
+padding:10px;font-size:15px;outline:none
+}
+textarea{resize:none;height:44px}
+button{
+border:0;border-radius:12px;padding:10px 14px;
+font-size:15px;background:#2563eb;color:#fff;font-weight:600
+}
+button:disabled{opacity:.5}
+button.secondary{background:#374151}
+nav{
+position:fixed;left:0;right:0;bottom:0;
+height:calc(62px + env(safe-area-inset-bottom));
+padding-bottom:env(safe-area-inset-bottom);
+background:#111827;border-top:1px solid #1f2937;
+display:flex;z-index:20
+}
+nav button{
+flex:1;background:transparent;color:#9ca3af;
+border-radius:0;font-size:12px;
+display:flex;align-items:center;justify-content:center
+}
+nav button.active{color:#60a5fa}
+.card{
+background:#111827;border:1px solid #1f2937;
+border-radius:14px;padding:12px;margin-bottom:12px
+}
+.row{display:flex;gap:8px;align-items:center}
+.row>*{flex:1}
+label{display:block;font-size:13px;color:#9ca3af;margin:10px 0 5px}
+.tpl-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.tpl-grid button{background:#1f2937;text-align:left}
+#imageResult img{width:100%;border-radius:12px;margin-top:10px}
+.hint{color:#9ca3af;font-size:12px;line-height:1.6}
+.toast{
+position:fixed;left:50%;bottom:100px;transform:translateX(-50%);
+background:#111827;border:1px solid #374151;
+padding:8px 14px;border-radius:999px;
+font-size:13px;display:none;z-index:50
+}
+a.link-btn{
+display:block;text-align:center;text-decoration:none;
+background:#1f2937;color:#93c5fd;
+padding:12px;border-radius:12px;margin-top:10px
+}
 </style>
 </head>
 <body>
+
 <header>
-  <h1>全能 AI 生成工具</h1>
-  <span class="badge" id="statusBadge">免费在线</span>
+<h1>全能 AI 生成工具</h1>
+<span class="badge" id="statusBadge">免费在线</span>
 </header>
 
 <main>
-  <section id="tab-chat" class="tab active">
-    <div id="messages"></div>
-  </section>
 
-  <section id="tab-templates" class="tab">
-    <div class="card">
-      <div class="hint">点模板会填入输入框，回到对话页再修改发送。</div>
-      <div class="tpl-grid" id="templateGrid" style="margin-top:10px"></div>
-    </div>
-  </section>
+<section id="tab-chat" class="tab active">
+<div id="messages"></div>
+</section>
 
-  <section id="tab-image" class="tab">
-    <div class="card">
-      <label>图片提示词</label>
-      <textarea id="imagePrompt" style="height:90px" placeholder="例如：一只穿宇航服的柴犬，超写实摄影，电影感光效，8k高清"></textarea>
-      <div style="height:10px"></div>
-      <button id="imageBtn" onclick="generateImage()">生成写实图片</button>
-      <div id="imageResult" class="hint" style="margin-top:10px"></div>
-      <div class="hint" style="margin-top:10px">
-        免费模式使用 Pollinations 的 flux-realism 模型并强制去水印。首次生成可能需要 10~30 秒。
-      </div>
-    </div>
-  </section>
+<section id="tab-templates" class="tab">
+<div class="card">
+<div class="hint">点模板会填入输入框，回到对话页再修改发送。</div>
+<div class="tpl-grid" id="templateGrid" style="margin-top:10px"></div>
+</div>
+</section>
 
-  <section id="tab-settings" class="tab">
-    <div class="card">
-      <label>API Key（留空 = 免费在线模式）</label>
-      <input id="apiKey" type="password" placeholder="留空直接用免费模式">
-      <label>自定义 Base URL（填了 Key 才生效）</label>
-      <input id="baseURL" placeholder="https://api.openai.com">
-      <label>聊天模型（填了 Key 才生效）</label>
-      <input id="model" placeholder="gpt-4o-mini">
-      <label>免费/付费生图模型</label>
-      <input id="imageModel" placeholder="flux-realism">
-      <label>系统提示词</label>
-      <textarea id="systemPrompt" style="height:80px"></textarea>
-      <div style="height:12px"></div>
-      <div class="row">
-        <button onclick="saveSettings()">保存设置</button>
-        <button class="secondary" onclick="clearHistory()">清空历史</button>
-      </div>
-      <div class="hint" style="margin-top:12px">
-        默认留空即可聊天和生图。若免费接口限流，可去 enter.pollinations.ai 获取免费 Key，Base URL 填 https://gen.pollinations.ai。
-      </div>
-    </div>
+<section id="tab-image" class="tab">
+<div class="card">
+<label>图片提示词</label>
+<textarea id="imagePrompt" style="height:90px"
+placeholder="例如：一只穿宇航服的柴犬，超写实摄影，电影感光效，8k高清"></textarea>
+<div style="height:10px"></div>
+<button id="imageBtn" onclick="generateImage()">生成写实图片</button>
+<div id="imageResult" class="hint" style="margin-top:10px"></div>
+<div class="hint" style="margin-top:10px">
+本地 DreamLite 模型需要完成推理引擎连接后才能真正生成图片。
+</div>
+</div>
+</section>
 
-    <div class="card">
-      <label>本地能力检测</label>
-      <a class="link-btn" href="./dreamlite-v39-full-resnet-chain.html?v=39">
-        打开 WebGPU / 本地 AI 检测页
-      </a>
-    </div>
-  </section>
+<section id="tab-settings" class="tab">
+<div class="card">
+<label>API Key（留空 = 免费在线模式）</label>
+<input id="apiKey" type="password" placeholder="留空直接用免费模式">
+
+<label>自定义 Base URL（填了 Key 才生效）</label>
+<input id="baseURL" placeholder="https://api.openai.com">
+
+<label>聊天模型（填了 Key 才生效）</label>
+<input id="model" placeholder="gpt-4o-mini">
+
+<label>免费/付费生图模型</label>
+<input id="imageModel" placeholder="flux-realism">
+
+<label>系统提示词</label>
+<textarea id="systemPrompt" style="height:80px"></textarea>
+
+<div style="height:12px"></div>
+<div class="row">
+<button onclick="saveSettings()">保存设置</button>
+<button class="secondary" onclick="clearHistory()">清空历史</button>
+</div>
+
+<div class="hint" style="margin-top:12px">
+设置区域保留原有配置界面。
+</div>
+</div>
+
+<div class="card">
+<label>本地能力检测</label>
+<a class="link-btn" href="./dreamlite-v39-full-resnet-chain.html?v=39">
+打开 WebGPU / 本地 AI 检测页
+</a>
+</div>
+</section>
+
 </main>
 
 <div class="composer" id="composer">
-  <textarea id="chatInput" placeholder="输入内容..."></textarea>
-  <button id="sendBtn" onclick="sendChat()">发送</button>
+<textarea id="chatInput" placeholder="输入内容..."></textarea>
+<button id="sendBtn" onclick="sendChat()">发送</button>
 </div>
 
 <nav>
-  <button class="active" data-tab="chat" onclick="switchTab('chat', this)">对话</button>
-  <button data-tab="templates" onclick="switchTab('templates', this)">模板</button>
-  <button data-tab="image" onclick="switchTab('image', this)">图片</button>
-  <button data-tab="settings" onclick="switchTab('settings', this)">设置</button>
+<button class="active" data-tab="chat" onclick="switchTab('chat',this)">对话</button>
+<button data-tab="templates" onclick="switchTab('templates',this)">模板</button>
+<button data-tab="image" onclick="switchTab('image',this)">图片</button>
+<button data-tab="settings" onclick="switchTab('settings',this)">设置</button>
 </nav>
 
 <div class="toast" id="toast"></div>
 
 <script>
-const LS = {
-  baseURL: 'baseURL',
-  apiKey: 'apiKey',
-  model: 'model',
-  imageModel: 'imageModel',
-  systemPrompt: 'systemPrompt',
-  messages: 'messages'
+const LS={
+baseURL:'baseURL',
+apiKey:'apiKey',
+model:'model',
+imageModel:'imageModel',
+systemPrompt:'systemPrompt',
+messages:'messages'
 };
 
-const cfg = {
-  baseURL: localStorage.getItem(LS.baseURL) || 'https://api.openai.com',
-  apiKey: localStorage.getItem(LS.apiKey) || '',
-  model: localStorage.getItem(LS.model) || 'gpt-4o-mini',
-  imageModel: localStorage.getItem(LS.imageModel) || 'flux-realism',
-  systemPrompt: localStorage.getItem(LS.systemPrompt) || '你是一个全能型 AI 助手，回答准确、简洁、实用。'
+const cfg={
+baseURL:localStorage.getItem(LS.baseURL)||'https://api.openai.com',
+apiKey:localStorage.getItem(LS.apiKey)||'',
+model:localStorage.getItem(LS.model)||'gpt-4o-mini',
+imageModel:localStorage.getItem(LS.imageModel)||'flux-realism',
+systemPrompt:localStorage.getItem(LS.systemPrompt)||
+'你是一个全能型 AI 助手，回答准确、简洁、实用。'
 };
 
-let messages = [];
-try {
-  messages = JSON.parse(localStorage.getItem(LS.messages) || '[]');
-} catch (e) {}
+let messages=[];
+try{
+messages=JSON.parse(localStorage.getItem(LS.messages)||'[]');
+}catch(e){}
 
-if (!Array.isArray(messages) || messages.length === 0) {
-  messages = [{ role: 'system', content: cfg.systemPrompt }];
+if(!Array.isArray(messages)||messages.length===0){
+messages=[{role:'system',content:cfg.systemPrompt}];
 }
 
-let busy = false;
+let busy=false;
 
-function apiUrl(path) {
-  let base = cfg.baseURL.trim().replace(/\/+$/, '');
-  if (base.endsWith('/v1')) return base + path;
-  return base + '/v1' + path;
+function apiUrl(path){
+let base=cfg.baseURL.trim().replace(/\/+$/,'');
+if(base.endsWith('/v1'))return base+path;
+return base+'/v1'+path;
 }
 
-function isFreeMode() {
-  return !cfg.apiKey.trim();
+function isFreeMode(){
+return !cfg.apiKey.trim();
 }
 
-function toast(text) {
-  const el = document.getElementById('toast');
-  el.textContent = text;
-  el.style.display = 'block';
-  setTimeout(() => el.style.display = 'none', 1800);
+function toast(text){
+const el=document.getElementById('toast');
+el.textContent=text;
+el.style.display='block';
+setTimeout(()=>el.style.display='none',1800);
 }
 
-function switchTab(name, btn) {
-  document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
-  const target = document.getElementById('tab-' + name);
-  if (target) target.classList.add('active');
+function switchTab(name,btn){
+document.querySelectorAll('.tab').forEach(el=>el.classList.remove('active'));
+const target=document.getElementById('tab-'+name);
+if(target)target.classList.add('active');
 
-  document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
-  if (btn) btn.classList.add('active');
+document.querySelectorAll('nav button').forEach(el=>el.classList.remove('active'));
+if(btn)btn.classList.add('active');
 
-  const composer = document.getElementById('composer');
-  composer.style.display = name === 'chat' ? 'flex' : 'none';
+const composer=document.getElementById('composer');
+composer.style.display=name==='chat'?'flex':'none';
 
-  if (name === 'chat') {
-    setTimeout(() => window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' }), 50);
-  }
+if(name==='chat'){
+setTimeout(()=>window.scrollTo({
+top:document.body.scrollHeight,
+behavior:'smooth'
+}),50);
+}
 }
 
-function saveMessages() {
-  localStorage.setItem(LS.messages, JSON.stringify(messages));
+function saveMessages(){
+localStorage.setItem(LS.messages,JSON.stringify(messages));
 }
 
-function renderMessages() {
-  const box = document.getElementById('messages');
-  box.innerHTML = '';
-  messages.filter(m => m.role !== 'system').forEach(m => {
-    const div = document.createElement('div');
-    div.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
-    div.textContent = m.content;
-    box.appendChild(div);
-  });
-  window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+function renderMessages(){
+const box=document.getElementById('messages');
+box.innerHTML='';
+
+messages.filter(m=>m.role!=='system').forEach(m=>{
+const div=document.createElement('div');
+div.className='msg '+(m.role==='user'?'user':'assistant');
+div.textContent=m.content;
+box.appendChild(div);
+});
+
+window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'});
 }
 
-function updateBusy() {
-  const btn = document.getElementById('sendBtn');
-  btn.disabled = busy;
-  btn.textContent = busy ? '生成中' : '发送';
+function updateBusy(){
+const btn=document.getElementById('sendBtn');
+btn.disabled=busy;
+btn.textContent=busy?'生成中':'发送';
 }
 
-async function sendChat() {
-  const input = document.getElementById('chatInput');
-  const text = input.value.trim();
-  if (!text || busy) return;
+async function sendChat(){
+const input=document.getElementById('chatInput');
+const text=input.value.trim();
 
-  input.value = '';
-  messages.push({ role: 'user', content: text });
-  saveMessages();
-  renderMessages();
+if(!text||busy)return;
 
-  busy = true;
-  updateBusy();
+input.value='';
+messages.push({role:'user',content:text});
+saveMessages();
+renderMessages();
 
-  try {
-    const free = isFreeMode();
-    const url = free
-      ? 'https://text.pollinations.ai/openai'
-      : apiUrl('/chat/completions');
+busy=true;
+updateBusy();
 
-    const headers = { 'Content-Type': 'application/json' };
-    if (!free) headers['Authorization'] = 'Bearer ' + cfg.apiKey.trim();
+try{
+const free=isFreeMode();
+const url=free
+?'https://text.pollinations.ai/openai'
+:apiUrl('/chat/completions');
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: free ? 'openai' : cfg.model,
-        messages: messages.map(m => ({ role: m.role, content: m.content }))
-      })
-    });
+const headers={'Content-Type':'application/json'};
+if(!free)headers['Authorization']='Bearer '+cfg.apiKey.trim();
 
-    const data = await res.json().catch(() => null);
-    if (!res.ok) {
-      throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
-    }
+const res=await fetch(url,{
+method:'POST',
+headers,
+body:JSON.stringify({
+model:free?'openai':cfg.model,
+messages:messages.map(m=>({role:m.role,content:m.content}))
+})
+});
 
-    const reply = data?.choices?.[0]?.message?.content || '(空回复)';
-    messages.push({ role: 'assistant', content: reply });
-  } catch (e) {
-    messages.push({
-      role: 'assistant',
-      content: '请求失败：' + e.message + '\n\n如果免费接口限流或跨域失败，可到设置里填免费 Key，Base URL 填 https://gen.pollinations.ai'
-    });
-  }
+const data=await res.json().catch(()=>null);
 
-  busy = false;
-  saveMessages();
-  renderMessages();
-  updateBusy();
+if(!res.ok){
+throw new Error((data&&data.error&&data.error.message)||('HTTP '+res.status));
 }
 
-async function generateImage() {
-  const prompt = document.getElementById('imagePrompt').value.trim();
-  const box = document.getElementById('imageResult');
-  const btn = document.getElementById('imageBtn');
-  if (!prompt) return toast('先写图片提示词');
+const reply=data?.choices?.[0]?.message?.content||'(空回复)';
+messages.push({role:'assistant',content:reply});
 
-  box.innerHTML = '<div class="hint">生成中，请稍等...</div>';
-  btn.disabled = true;
-
-  try {
-    if (isFreeMode()) {
-      const model = encodeURIComponent(cfg.imageModel || 'flux-realism');
-      const url = 'https://image.pollinations.ai/prompt/' +
-        encodeURIComponent(prompt) +
-        '?model=' + model +
-        '&nologo=true' +
-        '&width=1024&height=1024' +
-        '&seed=' + Date.now();
-
-      await new Promise((resolve, reject) => {
-        const img = new Image();
-        img.crossOrigin = 'anonymous';
-        img.onload = () => {
-          box.innerHTML = '';
-          box.appendChild(img);
-          resolve();
-        };
-        img.onerror = () => reject(new Error('图片加载失败或接口限流'));
-        img.src = url;
-      });
-      return;
-    }
-
-    const res = await fetch(apiUrl('/images/generations'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer ' + cfg.apiKey.trim()
-      },
-      body: JSON.stringify({
-        model: cfg.imageModel || 'flux-realism',
-        prompt,
-        n: 1,
-        size: '1024x1024'
-      })
-    });
-
-    const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error((data && data.error && data.error.message) || ('HTTP ' + res.status));
-
-    const item = data?.data?.[0];
-    const src = item?.b64_json
-      ? 'data:image/png;base64,' + item.b64_json
-      : item?.url;
-    if (!src) throw new Error('接口没有返回图片');
-
-    box.innerHTML = '<img src="' + src + '" alt="生成图片">';
-  } catch (e) {
-    box.innerHTML = '<div class="hint">生成失败：' + e.message + '</div>';
-  } finally {
-    btn.disabled = false;
-  }
+}catch(e){
+messages.push({
+role:'assistant',
+content:'请求失败：'+e.message
+});
 }
 
-function saveSettings() {
-  cfg.baseURL = document.getElementById('baseURL').value.trim() || 'https://api.openai.com';
-  cfg.apiKey = document.getElementById('apiKey').value.trim();
-  cfg.model = document.getElementById('model').value.trim() || 'gpt-4o-mini';
-  cfg.imageModel = document.getElementById('imageModel').value.trim() || 'flux-realism';
-  cfg.systemPrompt = document.getElementById('systemPrompt').value.trim() || '你是一个全能型 AI 助手，回答准确、简洁、实用。';
-
-  localStorage.setItem(LS.baseURL, cfg.baseURL);
-  localStorage.setItem(LS.apiKey, cfg.apiKey);
-  localStorage.setItem(LS.model, cfg.model);
-  localStorage.setItem(LS.imageModel, cfg.imageModel);
-  localStorage.setItem(LS.systemPrompt, cfg.systemPrompt);
-
-  if (messages.length === 0 || messages[0].role !== 'system') {
-    messages.unshift({ role: 'system', content: cfg.systemPrompt });
-  } else {
-    messages[0].content = cfg.systemPrompt;
-  }
-
-  saveMessages();
-  document.getElementById('statusBadge').textContent = isFreeMode() ? '免费在线' : '自定义 API';
-  toast('已保存');
+busy=false;
+saveMessages();
+renderMessages();
+updateBusy();
 }
 
-function clearHistory() {
-  messages = [{ role: 'system', content: cfg.systemPrompt }];
-  saveMessages();
-  renderMessages();
-  toast('历史已清空');
+async function generateImage(){
+const prompt=document.getElementById('imagePrompt').value.trim();
+const box=document.getElementById('imageResult');
+const btn=document.getElementById('imageBtn');
+
+if(!prompt)return toast('先写图片提示词');
+
+box.innerHTML='<div class="hint">本地 DreamLite 推理引擎尚未完成连接。</div>';
+toast('当前版本仅进行本地模型检查');
 }
 
-const templates = [
-  { name: '写作', prompt: '请帮我写一篇结构清晰、语言自然的文章，主题是：' },
-  { name: '翻译', prompt: '请把下面内容翻译成中文，保留原意：' },
-  { name: '总结', prompt: '请总结下面内容的要点，用 5 条以内：' },
-  { name: '代码', prompt: '请帮我写代码并解释关键步骤，需求是：' },
-  { name: '写实图片词', prompt: '请把下面想法改写成超写实摄影风格的图片提示词，包含光线、镜头、细节：' },
-  { name: '润色', prompt: '请润色下面文字，使其更通顺专业：' }
+function saveSettings(){
+cfg.baseURL=document.getElementById('baseURL').value.trim()||'https://api.openai.com';
+cfg.apiKey=document.getElementById('apiKey').value.trim();
+cfg.model=document.getElementById('model').value.trim()||'gpt-4o-mini';
+cfg.imageModel=document.getElementById('imageModel').value.trim()||'flux-realism';
+cfg.systemPrompt=document.getElementById('systemPrompt').value.trim()||
+'你是一个全能型 AI 助手，回答准确、简洁、实用。';
+
+localStorage.setItem(LS.baseURL,cfg.baseURL);
+localStorage.setItem(LS.apiKey,cfg.apiKey);
+localStorage.setItem(LS.model,cfg.model);
+localStorage.setItem(LS.imageModel,cfg.imageModel);
+localStorage.setItem(LS.systemPrompt,cfg.systemPrompt);
+
+if(messages.length===0||messages[0].role!=='system'){
+messages.unshift({role:'system',content:cfg.systemPrompt});
+}else{
+messages[0].content=cfg.systemPrompt;
+}
+
+saveMessages();
+document.getElementById('statusBadge').textContent=
+isFreeMode()?'免费在线':'自定义 API';
+
+toast('已保存');
+}
+
+function clearHistory(){
+messages=[{role:'system',content:cfg.systemPrompt}];
+saveMessages();
+renderMessages();
+toast('历史已清空');
+}
+
+const templates=[
+{name:'写作',prompt:'请帮我写一篇结构清晰、语言自然的文章，主题是：'},
+{name:'翻译',prompt:'请把下面内容翻译成中文，保留原意：'},
+{name:'总结',prompt:'请总结下面内容的要点，用 5 条以内：'},
+{name:'代码',prompt:'请帮我写代码并解释关键步骤，需求是：'},
+{name:'写实图片词',prompt:'请把下面想法改写成超写实摄影风格的图片提示词，包含光线、镜头、细节：'},
+{name:'润色',prompt:'请润色下面文字，使其更通顺专业：'}
 ];
 
-function renderTemplates() {
-  const grid = document.getElementById('templateGrid');
-  grid.innerHTML = '';
-  templates.forEach(t => {
-    const btn = document.createElement('button');
-    btn.textContent = t.name;
-    btn.onclick = () => {
-      document.getElementById('chatInput').value = t.prompt;
-      const chatBtn = document.querySelector('nav button[data-tab="chat"]');
-      switchTab('chat', chatBtn);
-      document.getElementById('chatInput').focus();
-    };
-    grid.appendChild(btn);
-  });
+function renderTemplates(){
+const grid=document.getElementById('templateGrid');
+grid.innerHTML='';
+
+templates.forEach(t=>{
+const btn=document.createElement('button');
+btn.textContent=t.name;
+
+btn.onclick=()=>{
+document.getElementById('chatInput').value=t.prompt;
+const chatBtn=document.querySelector('nav button[data-tab="chat"]');
+switchTab('chat',chatBtn);
+document.getElementById('chatInput').focus();
+};
+
+grid.appendChild(btn);
+});
 }
 
-function initSettingsUI() {
-  document.getElementById('baseURL').value = cfg.baseURL;
-  document.getElementById('apiKey').value = cfg.apiKey;
-  document.getElementById('model').value = cfg.model;
-  document.getElementById('imageModel').value = cfg.imageModel;
-  document.getElementById('systemPrompt').value = cfg.systemPrompt;
-  document.getElementById('statusBadge').textContent = isFreeMode() ? '免费在线' : '自定义 API';
+function initSettingsUI(){
+document.getElementById('baseURL').value=cfg.baseURL;
+document.getElementById('apiKey').value=cfg.apiKey;
+document.getElementById('model').value=cfg.model;
+document.getElementById('imageModel').value=cfg.imageModel;
+document.getElementById('systemPrompt').value=cfg.systemPrompt;
+
+document.getElementById('statusBadge').textContent=
+isFreeMode()?'免费在线':'自定义 API';
 }
 
 renderTemplates();
@@ -432,13 +413,15 @@ initSettingsUI();
 renderMessages();
 updateBusy();
 
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js?v=2').catch(() => {});
-  });
+if('serviceWorker' in navigator){
+window.addEventListener('load',()=>{
+navigator.serviceWorker.register('./sw.js?v=2').catch(()=>{});
+});
 }
 </script>
 
-<script type="module" src="./engine/dreamlite-local.js?v=1.2.0"></script>
+<!-- DreamLite Local Bridge V1.4 -->
+<script type="module" src="./engine/dreamlite-local.js?v=1.4.0"></script>
+
 </body>
 </html>
