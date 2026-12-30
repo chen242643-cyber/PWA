@@ -1,14 +1,11 @@
 /**
- * DreamLite Local BPE Tokenizer V1.2.0
+ * DreamLite Local BPE Tokenizer V1.2.1
  *
- * 修复：
- * 1. 使用模型实际声明的 Split 正则表达式
- * 2. 修复数字逐个匹配
- * 3. 修复标点前缀及换行处理
- * 4. 修复 BPE merges 字符串解析
- * 5. 区分 Added Token 与 Special Token
- * 6. 检查 Added Token ID
- * 7. 暴露分词结构诊断接口
+ * V1.2.1:
+ * 1. 使用 Set 优化 Vocab ID 重复检查，避免 O(n²)
+ * 2. 保留现有本地 BPE / ByteLevel 功能
+ * 3. 区分 Added Token 与 Special Token
+ * 4. 检查 Token ID 是否超出 Embedding 范围
  *
  * Local only
  * No API
@@ -19,7 +16,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.2.0";
+const VERSION = "1.2.1";
 
 const $ = id => document.getElementById(id);
 
@@ -225,21 +222,6 @@ function normalizeText(text,node){
 /* =====================================================
    MODEL SPLIT REGEX
 ===================================================== */
-
-/*
- * 对应 tokenizer.json:
- *
- * (?i:'s|'t|'re|'ve|'m|'ll|'d)
- * |[^\r\n\p{L}\p{N}]?\p{L}+
- * |\p{N}
- * | ?[^\s\p{L}\p{N}]+[\r\n]*
- * |\s*[\r\n]+
- * |\s+(?!\S)
- * |\s+
- *
- * JavaScript 不支持正则局部 (?i:...)，
- * 所以整体使用 i 标志。
- */
 
 const MODEL_SPLIT_REGEX =
 /(?:'s|'t|'re|'ve|'m|'ll|'d)|(?:[^\r\n\p{L}\p{N}]?\p{L}+)|(?:\p{N})|(?: ?[^\s\p{L}\p{N}]+[\r\n]*)|(?:\s*[\r\n]+)|(?:\s+(?!\S))|(?:\s+)/giu;
@@ -467,7 +449,15 @@ function createTokenizer(json,config){
         "模型启用了 ByteFallback，当前实现尚未支持"
     );
 
+    /*
+     * V1.2.1 性能修复：
+     * 使用 Set 检查重复 ID。
+     * 原来的 [...vocab.values()].includes(id)
+     * 会反复遍历词表，导致 O(n²)。
+     */
+
     const vocab=new Map();
+    const vocabIds=new Set();
 
     for(const [token,value] of Object.entries(model.vocab||{})){
 
@@ -478,11 +468,11 @@ function createTokenizer(json,config){
             "Vocab ID 非法："+token
         );
 
-        assert(
-            ![...vocab.values()].includes(id),
-            "Vocab ID 重复："+id
-        );
+        if(vocabIds.has(id)){
+            throw new Error("Vocab ID 重复："+id);
+        }
 
+        vocabIds.add(id);
         vocab.set(token,id);
     }
 
@@ -796,7 +786,7 @@ async function runTokenizer(){
 
     const output=$("dreamliteTokenizerLog");
 
-    if(output)output.textContent="开始 Tokenizer V1.2 检查……";
+    if(output)output.textContent="开始 Tokenizer V1.2.1 检查……";
 
     try{
 
@@ -946,15 +936,15 @@ async function runTokenizer(){
 
         log("PASS | GPT-2 ByteLevel 映射");
 
-        log("PASS | 模型 Split 正则表达式");
+        log("PASS | Vocab ID Set 重复检查");
 
         log("PASS | Added Token ID 检查");
 
         log("PASS | Token ID Embedding 范围检查");
 
-        log("INFO | 当前仍未与 Hugging Face 标准输出逐项对照");
+        log("INFO | 尚未与 Hugging Face 标准输出逐项对照");
 
-        log("INFO | 当前仍不能证明完整 Text Encoder 前向");
+        log("INFO | 尚不能证明完整 Text Encoder 前向");
 
         log("========== TOKENIZER V"+VERSION+" COMPLETE ==========");
 
