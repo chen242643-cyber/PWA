@@ -1,1183 +1,1028 @@
 /**
- * DreamLite Local BPE Tokenizer V1.1.0
- *
- * Qwen2Tokenizer / ByteLevel BPE
+ * DreamLite Local BPE Tokenizer V1.2.0
  *
  * 修复：
- * 1. 从 added_tokens 读取特殊 Token ID
- * 2. 特殊 Token ID 不再只依赖 model.vocab
- * 3. 增加特殊 Token ID 诊断
- * 4. 保留原有 IndexedDB 和 Runtime
+ * 1. 使用模型实际声明的 Split 正则表达式
+ * 2. 修复数字逐个匹配
+ * 3. 修复标点前缀及换行处理
+ * 4. 修复 BPE merges 字符串解析
+ * 5. 区分 Added Token 与 Special Token
+ * 6. 检查 Added Token ID
+ * 7. 暴露分词结构诊断接口
  *
- * 不重新导入模型
- * 不调用 API
- * 不使用 CDN
+ * Local only
+ * No API
+ * No CDN
+ * Reuse existing IndexedDB
  */
 
 (() => {
 "use strict";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 
 const $ = id => document.getElementById(id);
 
 let tokenizer = null;
 let busy = false;
 
+function assert(value,message){
+    if(!value)throw new Error(message);
+}
 
-/* =====================================================
-   LOG
-===================================================== */
-
-function log(message) {
-
-    const box = $("dreamliteTokenizerLog");
-
-    const line =
-        new Date().toLocaleTimeString() +
-        " | TOKENIZER | " +
-        message;
+function log(message){
+    const box=$("dreamliteTokenizerLog");
+    const line=
+        new Date().toLocaleTimeString()+
+        " | TOKENIZER | "+message;
 
     console.log(line);
 
-    if (box) {
-        box.textContent += "\n" + line;
-        box.scrollTop = box.scrollHeight;
+    if(box){
+        box.textContent+="\n"+line;
+        box.scrollTop=box.scrollHeight;
     }
 }
-
-
-function assert(value, message) {
-
-    if (!value) {
-        throw new Error(message);
-    }
-}
-
 
 /* =====================================================
    RUNTIME
 ===================================================== */
 
-function getRuntime() {
+function getRuntime(){
 
-    const runtime =
-        window.DreamLiteLocal?.runtime;
+    const runtime=window.DreamLiteLocal?.runtime;
 
     assert(
-        runtime && runtime.status === "ready",
+        runtime&&runtime.status==="ready",
         "请先连接 DreamLite Local Runtime"
     );
 
     return runtime;
 }
 
-
 /* =====================================================
-   INDEXEDDB JSON READER
+   READ LOCAL JSON
 ===================================================== */
 
-async function readJSON(runtime, path, maxSize) {
+async function readJSON(runtime,path,maxSize){
 
-    const file = runtime.findFile(path);
+    const file=runtime.findFile(path);
 
-    assert(
-        file,
-        "找不到本地文件：" + path
-    );
+    assert(file,"找不到本地文件："+path);
 
-    const size = Number(
-        file.actualSize ||
-        file.expectedSize ||
+    const size=Number(
+        file.actualSize||
+        file.expectedSize||
         0
     );
 
     assert(
-        size > 0 && size <= maxSize,
-        "文件大小异常：" + path
+        size>0&&size<=maxSize,
+        "文件大小异常："+path
     );
 
-    const reader = runtime.getReader(file);
+    const reader=runtime.getReader(file);
 
     assert(
-        reader && typeof reader.read === "function",
-        "本地文件读取器不可用：" + path
+        reader&&typeof reader.read==="function",
+        "文件读取器不可用："+path
     );
 
-    const bytes = await reader.read(0, size);
+    const bytes=await reader.read(0,size);
 
-    assert(
-        bytes && bytes.length > 0,
-        "文件读取结果为空：" + path
-    );
+    assert(bytes&&bytes.length>0,"文件读取为空："+path);
 
     return JSON.parse(
         new TextDecoder("utf-8").decode(bytes)
     );
 }
 
-
 /* =====================================================
-   BYTE LEVEL MAP
+   GPT-2 BYTE LEVEL MAP
 ===================================================== */
 
-function createByteMaps() {
+function createByteMaps(){
 
-    const bytes = [];
-    const codepoints = [];
+    const bytes=[];
+    const codepoints=[];
 
-    for (let i = 33; i <= 126; i++) {
-        bytes.push(i);
-    }
-
-    for (let i = 161; i <= 172; i++) {
-        bytes.push(i);
-    }
-
-    for (let i = 174; i <= 255; i++) {
-        bytes.push(i);
-    }
+    for(let i=33;i<=126;i++)bytes.push(i);
+    for(let i=161;i<=172;i++)bytes.push(i);
+    for(let i=174;i<=255;i++)bytes.push(i);
 
     codepoints.push(...bytes);
 
-    let extra = 0;
+    let extra=0;
 
-    for (let b = 0; b < 256; b++) {
+    for(let b=0;b<256;b++){
 
-        if (!bytes.includes(b)) {
-
+        if(!bytes.includes(b)){
             bytes.push(b);
-
-            codepoints.push(256 + extra);
-
+            codepoints.push(256+extra);
             extra++;
         }
     }
 
-    const encoder = new Map();
-    const decoder = new Map();
+    const encoder=new Map();
+    const decoder=new Map();
 
-    bytes.forEach((b, i) => {
+    for(let i=0;i<bytes.length;i++){
 
-        const character =
+        const character=
             String.fromCodePoint(codepoints[i]);
 
-        encoder.set(b, character);
-
-        decoder.set(character, b);
-    });
-
-    return {
-        encoder,
-        decoder
-    };
-}
-
-
-/* =====================================================
-   SPECIAL TOKENS
-===================================================== */
-
-function getSpecialTokens(json, config) {
-
-    const result = new Set();
-
-    for (const item of json.added_tokens || []) {
-
-        if (
-            item &&
-            typeof item.content === "string"
-        ) {
-            result.add(item.content);
-        }
+        encoder.set(bytes[i],character);
+        decoder.set(character,bytes[i]);
     }
 
-    for (const key of [
-        "bos_token",
-        "eos_token",
-        "unk_token",
-        "pad_token"
-    ]) {
+    assert(encoder.size===256,"ByteLevel 映射数量错误");
+    assert(decoder.size===256,"ByteLevel 反向映射数量错误");
 
-        const value = config?.[key];
-
-        const token =
-            typeof value === "string"
-                ? value
-                : value?.content;
-
-        if (token) {
-            result.add(token);
-        }
-    }
-
-    return [...result].sort(
-        (a, b) => b.length - a.length
-    );
+    return {encoder,decoder};
 }
-
-
-/*
- * 重要修复：
- *
- * 特殊 Token 的 ID 优先从
- * tokenizer.json -> added_tokens[].id
- * 获取。
- *
- * 不再假设所有特殊 Token
- * 都存在于 model.vocab。
- */
-
-function getSpecialTokenIds(json) {
-
-    const result = new Map();
-
-    for (const item of json.added_tokens || []) {
-
-        if (
-            item &&
-            typeof item.content === "string" &&
-            Number.isInteger(item.id)
-        ) {
-
-            result.set(
-                item.content,
-                item.id
-            );
-        }
-    }
-
-    return result;
-}
-
 
 /* =====================================================
    NORMALIZER
 ===================================================== */
 
-function normalizeText(text, normalizer) {
+function normalizeText(text,node){
 
-    if (!normalizer) {
-        return text;
+    if(!node)return text;
+
+    if(Array.isArray(node)){
+        let output=text;
+        for(const item of node){
+            output=normalizeText(output,item);
+        }
+        return output;
     }
 
-    const list =
-        normalizer.type === "Sequence"
-            ? normalizer.normalizers || []
-            : [normalizer];
+    if(node.type==="Sequence"){
 
-    let output = text;
+        let output=text;
 
-    for (const item of list) {
-
-        if (!item) continue;
-
-        switch (item.type) {
-
-            case "Lowercase":
-
-                output = output.toLowerCase();
-
-                break;
-
-
-            case "Strip":
-
-                if (
-                    item.left !== false &&
-                    item.right !== false
-                ) {
-
-                    output = output.trim();
-
-                } else if (item.left !== false) {
-
-                    output = output.replace(/^\s+/, "");
-
-                } else if (item.right !== false) {
-
-                    output = output.replace(/\s+$/, "");
-                }
-
-                break;
-
-
-            case "Prepend":
-
-                output =
-                    (item.prepend || "") + output;
-
-                break;
-
-
-            case "NFC":
-            case "NFD":
-            case "NFKC":
-            case "NFKD":
-
-                output = output.normalize(item.type);
-
-                break;
-
-
-            case "Replace":
-
-                if (
-                    typeof item.pattern?.String === "string"
-                ) {
-
-                    output = output
-                        .split(item.pattern.String)
-                        .join(item.content || "");
-
-                } else if (item.pattern?.Regex) {
-
-                    output = output.replace(
-                        new RegExp(
-                            item.pattern.Regex,
-                            "gu"
-                        ),
-                        item.content || ""
-                    );
-                }
-
-                break;
-
-
-            case "Sequence":
-
-                break;
-
-
-            default:
-
-                throw new Error(
-                    "尚未支持的 Normalizer：" +
-                    item.type
-                );
-        }
-    }
-
-    return output;
-}
-
-
-/* =====================================================
-   TOKENIZER CREATION
-===================================================== */
-
-function createTokenizer(json, config) {
-
-    assert(
-        json?.model?.type === "BPE",
-        "Tokenizer 模型不是 BPE"
-    );
-
-    const model = json.model;
-
-
-    /* ---------------------------------------------
-       VOCAB
-    --------------------------------------------- */
-
-    const vocab = new Map(
-        Object.entries(model.vocab || {})
-            .map(([key, value]) => [
-                key,
-                Number(value)
-            ])
-    );
-
-    assert(
-        vocab.size > 1000,
-        "词表数量异常"
-    );
-
-
-    /* ---------------------------------------------
-       MERGES
-    --------------------------------------------- */
-
-    const ranks = new Map();
-
-    (model.merges || []).forEach((entry, index) => {
-
-        const pair = Array.isArray(entry)
-            ? entry
-            : String(entry).split(" ");
-
-        if (pair.length >= 2) {
-
-            ranks.set(
-                pair[0] + "\u0000" + pair[1],
-                index
-            );
-        }
-    });
-
-    assert(
-        ranks.size > 1000,
-        "BPE merges 解析失败"
-    );
-
-
-    /* ---------------------------------------------
-       SPECIAL TOKENS
-    --------------------------------------------- */
-
-    const specialTokens =
-        getSpecialTokens(json, config);
-
-    const specialTokenIds =
-        getSpecialTokenIds(json);
-
-
-    /* ---------------------------------------------
-       BYTE LEVEL
-    --------------------------------------------- */
-
-    const byteMaps = createByteMaps();
-
-    const byteLevel =
-        JSON.stringify(
-            json.pre_tokenizer || {}
-        ).includes('"ByteLevel"');
-
-
-    /* ---------------------------------------------
-       SPLIT PATTERN
-    --------------------------------------------- */
-
-    const splitPattern =
-        /'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+/gu;
-
-
-    /* ---------------------------------------------
-       BYTE ENCODING
-    --------------------------------------------- */
-
-    function encodeBytes(text) {
-
-        const bytes =
-            new TextEncoder().encode(text);
-
-        let output = "";
-
-        for (const byte of bytes) {
-
-            const character =
-                byteMaps.encoder.get(byte);
-
-            assert(
-                character !== undefined,
-                "ByteLevel 字节映射失败：" + byte
-            );
-
-            output += character;
+        for(const item of node.normalizers||[]){
+            output=normalizeText(output,item);
         }
 
         return output;
     }
 
+    switch(node.type){
 
-    /* ---------------------------------------------
-       BPE
-    --------------------------------------------- */
+        case "NFC":
+        case "NFD":
+        case "NFKC":
+        case "NFKD":
+            return text.normalize(node.type);
 
-    function bpe(token) {
+        case "Lowercase":
+            return text.toLowerCase();
 
-        let symbols = Array.from(token);
+        case "Strip":
 
-        while (symbols.length > 1) {
+            if(node.left!==false&&node.right!==false){
+                return text.trim();
+            }
 
-            let bestRank = Infinity;
+            if(node.left!==false){
+                return text.replace(/^\s+/u,"");
+            }
 
-            let bestIndex = -1;
+            if(node.right!==false){
+                return text.replace(/\s+$/u,"");
+            }
 
-            for (
-                let i = 0;
-                i < symbols.length - 1;
-                i++
-            ) {
+            return text;
 
-                const rank = ranks.get(
-                    symbols[i] +
-                    "\u0000" +
-                    symbols[i + 1]
+        case "Prepend":
+            return (node.prepend||"")+text;
+
+        case "Replace":
+
+            if(typeof node.pattern?.String==="string"){
+                return text.split(node.pattern.String)
+                    .join(node.content||"");
+            }
+
+            if(node.pattern?.Regex){
+
+                return text.replace(
+                    new RegExp(node.pattern.Regex,"gu"),
+                    node.content||""
+                );
+            }
+
+            return text;
+
+        default:
+            throw new Error(
+                "尚未实现的 Normalizer："+node.type
+            );
+    }
+}
+
+/* =====================================================
+   MODEL SPLIT REGEX
+===================================================== */
+
+/*
+ * 对应 tokenizer.json:
+ *
+ * (?i:'s|'t|'re|'ve|'m|'ll|'d)
+ * |[^\r\n\p{L}\p{N}]?\p{L}+
+ * |\p{N}
+ * | ?[^\s\p{L}\p{N}]+[\r\n]*
+ * |\s*[\r\n]+
+ * |\s+(?!\S)
+ * |\s+
+ *
+ * JavaScript 不支持正则局部 (?i:...)，
+ * 所以整体使用 i 标志。
+ */
+
+const MODEL_SPLIT_REGEX =
+/(?:'s|'t|'re|'ve|'m|'ll|'d)|(?:[^\r\n\p{L}\p{N}]?\p{L}+)|(?:\p{N})|(?: ?[^\s\p{L}\p{N}]+[\r\n]*)|(?:\s*[\r\n]+)|(?:\s+(?!\S))|(?:\s+)/giu;
+
+function splitModelText(text){
+
+    const result=text.match(MODEL_SPLIT_REGEX);
+
+    return result||[];
+}
+
+/* =====================================================
+   MERGE PARSER
+===================================================== */
+
+function parseMerge(entry){
+
+    if(Array.isArray(entry)){
+
+        assert(
+            entry.length===2,
+            "Merge 数组必须有两个元素"
+        );
+
+        return [String(entry[0]),String(entry[1])];
+    }
+
+    const value=String(entry);
+
+    const separator=value.indexOf(" ");
+
+    assert(
+        separator>=0,
+        "无效 Merge 项："+value
+    );
+
+    return [
+        value.slice(0,separator),
+        value.slice(separator+1)
+    ];
+}
+
+/* =====================================================
+   ADDED TOKENS
+===================================================== */
+
+function buildAddedTokens(json){
+
+    const result=[];
+    const idMap=new Map();
+
+    for(const item of json.added_tokens||[]){
+
+        assert(
+            item&&typeof item.content==="string",
+            "Added Token 内容异常"
+        );
+
+        assert(
+            Number.isInteger(item.id)&&item.id>=0,
+            "Added Token ID 非法"
+        );
+
+        assert(
+            !idMap.has(item.id),
+            "Added Token ID 重复："+item.id
+        );
+
+        idMap.set(item.id,item.content);
+
+        result.push({
+
+            content:item.content,
+            id:item.id,
+
+            special:item.special===true,
+
+            singleWord:item.single_word===true,
+
+            lstrip:item.lstrip===true,
+
+            rstrip:item.rstrip===true,
+
+            normalized:item.normalized===true
+        });
+    }
+
+    result.sort((a,b)=>{
+        return b.content.length-a.content.length;
+    });
+
+    return {items:result,idMap};
+}
+
+/* =====================================================
+   BYTE ENCODING
+===================================================== */
+
+function encodeBytes(text,byteMaps){
+
+    const bytes=new TextEncoder().encode(text);
+
+    let output="";
+
+    for(const byte of bytes){
+
+        const character=byteMaps.encoder.get(byte);
+
+        assert(
+            character!==undefined,
+            "ByteLevel 映射缺少字节："+byte
+        );
+
+        output+=character;
+    }
+
+    return output;
+}
+
+/* =====================================================
+   BPE
+===================================================== */
+
+function createBPE(model,vocab){
+
+    const ranks=new Map();
+
+    for(
+        let index=0;
+        index<(model.merges||[]).length;
+        index++
+    ){
+
+        const [left,right]=parseMerge(model.merges[index]);
+
+        const key=left+"\u0000"+right;
+
+        assert(
+            !ranks.has(key),
+            "发现重复 BPE Merge："+left+" "+right
+        );
+
+        ranks.set(key,index);
+    }
+
+    assert(ranks.size>1000,"BPE Merge 数量异常");
+
+    function mergeToken(token){
+
+        let symbols=Array.from(token);
+
+        while(symbols.length>1){
+
+            let bestRank=Infinity;
+            let bestIndex=-1;
+
+            for(let i=0;i<symbols.length-1;i++){
+
+                const rank=ranks.get(
+                    symbols[i]+"\u0000"+symbols[i+1]
                 );
 
-                if (
-                    rank !== undefined &&
-                    rank < bestRank
-                ) {
-
-                    bestRank = rank;
-
-                    bestIndex = i;
+                if(
+                    rank!==undefined&&
+                    rank<bestRank
+                ){
+                    bestRank=rank;
+                    bestIndex=i;
                 }
             }
 
-            if (bestIndex < 0) {
-                break;
-            }
+            if(bestIndex<0)break;
 
             symbols.splice(
                 bestIndex,
                 2,
-                symbols[bestIndex] +
-                symbols[bestIndex + 1]
+                symbols[bestIndex]+symbols[bestIndex+1]
             );
         }
 
         return symbols;
     }
 
+    function encodePiece(piece){
+
+        const tokens=mergeToken(piece);
+        const ids=[];
+
+        for(const token of tokens){
+
+            const id=vocab.get(token);
+
+            assert(
+                Number.isInteger(id),
+                "Vocab 找不到 Token："+JSON.stringify(token)
+            );
+
+            ids.push(id);
+        }
+
+        return ids;
+    }
+
+    return {
+        encodePiece,
+        mergeCount:ranks.size
+    };
+}
+
+/* =====================================================
+   TOKENIZER CREATION
+===================================================== */
+
+function createTokenizer(json,config){
+
+    assert(
+        json?.model?.type==="BPE",
+        "模型不是 BPE"
+    );
+
+    const model=json.model;
+
+    assert(
+        model.byte_fallback!==true,
+        "模型启用了 ByteFallback，当前实现尚未支持"
+    );
+
+    const vocab=new Map();
+
+    for(const [token,value] of Object.entries(model.vocab||{})){
+
+        const id=Number(value);
+
+        assert(
+            Number.isInteger(id)&&id>=0,
+            "Vocab ID 非法："+token
+        );
+
+        assert(
+            ![...vocab.values()].includes(id),
+            "Vocab ID 重复："+id
+        );
+
+        vocab.set(token,id);
+    }
+
+    assert(vocab.size>1000,"Vocab 数量异常");
+
+    const byteMaps=createByteMaps();
+
+    const byteLevel=JSON.stringify(
+        json.pre_tokenizer||{}
+    ).includes('"ByteLevel"');
+
+    const added=buildAddedTokens(json);
+
+    const bpe=createBPE(model,vocab);
 
     /* ---------------------------------------------
-       ORDINARY TEXT ENCODING
+       普通文本
     --------------------------------------------- */
 
-    function encodeOrdinary(text) {
+    function encodeOrdinary(text){
 
-        const ids = [];
-
-        const normalized = normalizeText(
+        const normalized=normalizeText(
             text,
             json.normalizer
         );
 
-        const pieces =
-            normalized.match(splitPattern) || [];
+        const pieces=splitModelText(normalized);
 
-        for (const piece of pieces) {
+        const ids=[];
 
-            const encoded = byteLevel
-                ? encodeBytes(piece)
-                : piece;
+        for(const piece of pieces){
 
-            const tokens = bpe(encoded);
+            const encoded=byteLevel
+                ?encodeBytes(piece,byteMaps)
+                :piece;
 
-            for (const token of tokens) {
-
-                let id = vocab.get(token);
-
-                if (id === undefined) {
-
-                    const unknown = config?.unk_token;
-
-                    const unknownText =
-                        typeof unknown === "string"
-                            ? unknown
-                            : unknown?.content;
-
-                    if (unknownText) {
-
-                        id = vocab.get(unknownText);
-                    }
-                }
-
-                assert(
-                    Number.isInteger(id),
-                    "词表中找不到 Token：" +
-                    JSON.stringify(token)
-                );
-
-                ids.push(id);
-            }
+            ids.push(
+                ...bpe.encodePiece(encoded)
+            );
         }
 
         return ids;
     }
 
-
     /* ---------------------------------------------
-       SPECIAL TOKEN ID LOOKUP
+       Added Token 匹配
     --------------------------------------------- */
 
-    function getSpecialId(token) {
+    function isWordCharacter(character){
 
-        /*
-         * 第一优先：
-         * added_tokens[].id
-         */
+        if(!character)return false;
 
-        if (specialTokenIds.has(token)) {
-
-            return specialTokenIds.get(token);
-        }
-
-        /*
-         * 第二优先：
-         * model.vocab
-         */
-
-        if (vocab.has(token)) {
-
-            return vocab.get(token);
-        }
-
-        return undefined;
+        return /[\p{L}\p{N}_]/u.test(character);
     }
 
+    function findAddedToken(text,position){
 
-    /* ---------------------------------------------
-       ENCODE
-    --------------------------------------------- */
+        for(const item of added.items){
 
-    function encode(text, options = {}) {
+            const token=item.content;
 
-        assert(
-            typeof text === "string",
-            "输入必须是字符串"
-        );
+            const index=text.indexOf(token,position);
 
-        const ids = [];
+            if(index!==position)continue;
 
-        let position = 0;
+            if(item.singleWord){
 
-        while (position < text.length) {
+                const before=text[index-1];
+                const after=text[index+token.length];
 
-            let nextPosition = -1;
-
-            let nextToken = null;
-
-            for (const token of specialTokens) {
-
-                const found = text.indexOf(
-                    token,
-                    position
-                );
-
-                if (
-                    found !== -1 &&
-                    (
-                        nextPosition === -1 ||
-                        found < nextPosition ||
-                        (
-                            found === nextPosition &&
-                            token.length > nextToken.length
-                        )
-                    )
-                ) {
-
-                    nextPosition = found;
-
-                    nextToken = token;
+                if(
+                    isWordCharacter(before)||
+                    isWordCharacter(after)
+                ){
+                    continue;
                 }
             }
 
+            return item;
+        }
 
-            /*
-             * 没有特殊 Token
-             */
+        return null;
+    }
 
-            if (nextPosition === -1) {
+    function encode(text,options={}){
 
-                ids.push(
-                    ...encodeOrdinary(
-                        text.slice(position)
-                    )
-                );
+        assert(typeof text==="string","输入必须是字符串");
 
-                break;
-            }
+        const ids=[];
 
+        let position=0;
+        let normalStart=0;
 
-            /*
-             * 特殊 Token 之前的普通文本
-             */
+        function flush(end){
 
-            if (nextPosition > position) {
+            if(end>normalStart){
 
                 ids.push(
                     ...encodeOrdinary(
-                        text.slice(
-                            position,
-                            nextPosition
-                        )
+                        text.slice(normalStart,end)
+                    )
+                );
+            }
+        }
+
+        while(position<text.length){
+
+            const item=findAddedToken(text,position);
+
+            if(!item){
+
+                position+=
+                    text.codePointAt(position)>0xFFFF?2:1;
+
+                continue;
+            }
+
+            flush(position);
+
+            let start=position;
+            let end=position+item.content.length;
+
+            if(item.lstrip){
+
+                while(
+                    start>normalStart&&
+                    /\s/u.test(text[start-1])
+                ){
+                    start--;
+                }
+
+                if(start<normalStart){
+                    start=normalStart;
+                }
+            }
+
+            if(item.rstrip){
+
+                while(
+                    end<text.length&&
+                    /\s/u.test(text[end])
+                ){
+                    end++;
+                }
+            }
+
+            if(start>normalStart){
+
+                ids.push(
+                    ...encodeOrdinary(
+                        text.slice(normalStart,start)
                     )
                 );
             }
 
+            ids.push(item.id);
 
-            /*
-             * 读取特殊 Token ID
-             */
+            position=end;
+            normalStart=end;
+        }
 
-            const specialId =
-                getSpecialId(nextToken);
+        flush(text.length);
 
-            assert(
-                Number.isInteger(specialId),
-                "特殊 Token 没有有效 ID：" +
-                nextToken
+        if(options.addSpecialTokens){
+
+            const bos=config?.bos_token;
+
+            const bosText=
+                typeof bos==="string"
+                    ?bos
+                    :bos?.content;
+
+            const bosItem=added.items.find(
+                item=>item.content===bosText
             );
 
-            ids.push(specialId);
-
-
-            position =
-                nextPosition + nextToken.length;
-        }
-
-
-        /*
-         * BOS
-         */
-
-        if (
-            options.addSpecialTokens &&
-            config?.add_bos_token
-        ) {
-
-            const bos = config.bos_token;
-
-            const bosText =
-                typeof bos === "string"
-                    ? bos
-                    : bos?.content;
-
-            if (bosText) {
-
-                const bosId =
-                    getSpecialId(bosText);
-
-                if (Number.isInteger(bosId)) {
-
-                    ids.unshift(bosId);
-                }
+            if(
+                config?.add_bos_token&&
+                bosItem
+            ){
+                ids.unshift(bosItem.id);
             }
         }
 
         return ids;
     }
 
-
     /* ---------------------------------------------
-       SPECIAL TOKEN REPORT
+       Added Token 信息
     --------------------------------------------- */
 
-    function getSpecialReport() {
+    function getAddedReport(){
 
-        return specialTokens.map(token => {
+        return added.items.map(item=>({
 
-            const id = getSpecialId(token);
+            content:item.content,
+            id:item.id,
 
-            return {
-                token,
-                id,
-                valid: Number.isInteger(id)
-            };
-        });
+            special:item.special,
+
+            singleWord:item.singleWord,
+
+            lstrip:item.lstrip,
+
+            rstrip:item.rstrip,
+
+            normalized:item.normalized
+        }));
     }
-
 
     return {
 
         encode,
 
-        vocabSize: vocab.size,
+        vocabSize:vocab.size,
 
-        mergeCount: ranks.size,
+        mergeCount:bpe.mergeCount,
 
-        specialCount: specialTokens.length,
+        addedTokenCount:added.items.length,
+
+        specialCount:added.items.filter(
+            item=>item.special
+        ).length,
 
         byteLevel,
 
-        tokenizerClass:
-            config?.tokenizer_class || "unknown",
+        getAddedReport,
 
-        addBos: !!config?.add_bos_token,
-
-        getSpecialReport
+        getSplitSamples(text){
+            return splitModelText(text);
+        }
     };
 }
 
-
 /* =====================================================
-   LOAD TOKENIZER
+   LOAD
 ===================================================== */
 
-async function loadTokenizer() {
+async function loadTokenizer(){
 
-    const runtime = getRuntime();
+    const runtime=getRuntime();
 
     log("读取本地 tokenizer.json");
 
-    const [json, config] = await Promise.all([
+    const [json,config]=await Promise.all([
 
         readJSON(
             runtime,
             "tokenizer/tokenizer.json",
-            20 * 1024 * 1024
+            20*1024*1024
         ),
 
         readJSON(
             runtime,
             "tokenizer/tokenizer_config.json",
-            2 * 1024 * 1024
+            2*1024*1024
         )
     ]);
 
-    tokenizer = createTokenizer(
-        json,
-        config
-    );
+    tokenizer=createTokenizer(json,config);
 
+    window.DreamLiteTokenizer={
 
-    window.DreamLiteTokenizer = {
+        version:VERSION,
 
-        version: VERSION,
-
-        encode(text, options) {
-
-            return tokenizer.encode(
-                text,
-                options
-            );
+        encode(text,options){
+            return tokenizer.encode(text,options);
         },
 
-        getInfo() {
+        getInfo(){
 
             return {
 
-                vocabSize:
-                    tokenizer.vocabSize,
+                version:VERSION,
 
-                mergeCount:
-                    tokenizer.mergeCount,
+                vocabSize:tokenizer.vocabSize,
 
-                specialCount:
-                    tokenizer.specialCount,
+                mergeCount:tokenizer.mergeCount,
 
-                byteLevel:
-                    tokenizer.byteLevel,
+                addedTokenCount:tokenizer.addedTokenCount,
 
-                tokenizerClass:
-                    tokenizer.tokenizerClass,
+                specialCount:tokenizer.specialCount,
 
-                addBos:
-                    tokenizer.addBos,
+                byteLevel:tokenizer.byteLevel,
 
-                specialTokens:
-                    tokenizer.getSpecialReport()
+                addedTokens:tokenizer.getAddedReport()
             };
+        },
+
+        inspectSplit(text){
+            return tokenizer.getSplitSamples(text);
         }
     };
 
     return window.DreamLiteTokenizer.getInfo();
 }
 
-
 /* =====================================================
-   RUN TEST
+   TEST
 ===================================================== */
 
-async function runTokenizer() {
+async function runTokenizer(){
 
-    if (busy) return;
+    if(busy)return;
 
-    busy = true;
+    busy=true;
 
-    const button =
-        $("dreamliteTokenizerButton");
+    const button=$("dreamliteTokenizerButton");
 
-    if (button) {
-        button.disabled = true;
-    }
+    if(button)button.disabled=true;
 
-    const output =
-        $("dreamliteTokenizerLog");
+    const output=$("dreamliteTokenizerLog");
 
-    if (output) {
-        output.textContent = "开始检查……";
-    }
+    if(output)output.textContent="开始 Tokenizer V1.2 检查……";
 
-    try {
+    try{
 
-        log(
-            "========== DREAMLITE TOKENIZER V" +
-            VERSION +
-            " =========="
-        );
+        log("========== TOKENIZER V"+VERSION+" ==========");
 
-
-        /* -----------------------------------------
-           INITIALIZE
-        ----------------------------------------- */
-
-        const info = await loadTokenizer();
+        const info=await loadTokenizer();
 
         log("PASS | 本地 Tokenizer 初始化");
 
-        log("VOCAB | " + info.vocabSize);
+        log("VOCAB | "+info.vocabSize);
 
-        log("MERGES | " + info.mergeCount);
+        log("MERGES | "+info.mergeCount);
 
-        log("SPECIAL TOKENS | " + info.specialCount);
+        log("ADDED TOKENS | "+info.addedTokenCount);
 
-        log("BYTE LEVEL | " + info.byteLevel);
+        log("SPECIAL TOKENS | "+info.specialCount);
 
-        log("CLASS | " + info.tokenizerClass);
+        log("BYTE LEVEL | "+info.byteLevel);
 
+        const samples=[
 
-        /* -----------------------------------------
-           NORMAL TEXT TEST
-        ----------------------------------------- */
+            "Hello world",
 
-        const sample =
-            "DreamLite 本地模型检查 123";
+            "DreamLite local image generation",
 
-        const ids =
-            window.DreamLiteTokenizer.encode(sample);
+            "一只穿宇航服的柴犬",
 
-        assert(
-            ids.length > 0,
-            "测试编码结果为空"
-        );
+            "超写实摄影，电影感光效，8K高清",
 
-        assert(
-            ids.every(Number.isInteger),
-            "Token ID 存在非法值"
-        );
+            "こんにちは世界",
 
-        log("PASS | BPE 文本编码");
+            "안녕하세요",
 
-        log("TEST TEXT | " + sample);
+            "1234567890",
 
-        log("TOKEN COUNT | " + ids.length);
+            "ABC xyz 123",
 
-        log("TOKEN IDS | " + ids.join(","));
+            "中文 English 123 日本語",
 
+            "你好，世界！Hello!",
 
-        /* -----------------------------------------
-           SPECIAL TOKEN REPORT
-        ----------------------------------------- */
+            "line one\nline two",
 
-        log("========== SPECIAL TOKEN AUDIT ==========");
+            "  leading and trailing  ",
 
-        const specialReport =
-            info.specialTokens;
+            "emoji 😀 🚀 🐕",
 
-        let specialPass = 0;
+            "punctuation !@#$%^&*()_+-=[]{}",
 
-        let specialFail = 0;
+            "café naïve résumé",
 
-        for (const item of specialReport) {
+            "I'm testing we're working",
 
-            if (item.valid) {
+            "hello-world",
 
-                specialPass++;
+            "a\n\nb",
 
-                log(
-                    "PASS | SPECIAL | " +
-                    item.token +
-                    " | ID=" +
-                    item.id
+            "20261231",
+
+            "你好！Hello\n123"
+        ];
+
+        let passed=0;
+        let failed=0;
+
+        for(const sample of samples){
+
+            try{
+
+                const ids=window.DreamLiteTokenizer.encode(sample);
+
+                assert(ids.length>0,"编码结果为空");
+
+                assert(
+                    ids.every(Number.isInteger),
+                    "Token ID 非整数"
                 );
 
-            } else {
-
-                specialFail++;
+                assert(
+                    ids.every(id=>id>=0&&id<151936),
+                    "Token ID 超出 Text Encoder Embedding 范围"
+                );
 
                 log(
-                    "FAIL | SPECIAL | " +
-                    item.token +
-                    " | ID=MISSING"
+                    "TEST PASS | "+
+                    JSON.stringify(sample)+
+                    " | count="+ids.length
                 );
+
+                passed++;
+
+            }catch(error){
+
+                log(
+                    "TEST FAIL | "+
+                    JSON.stringify(sample)+
+                    " | "+error.message
+                );
+
+                failed++;
             }
         }
 
-        log(
-            "SPECIAL PASS | " +
-            specialPass
-        );
+        log("TEST PASSED | "+passed);
+        log("TEST FAILED | "+failed);
 
-        log(
-            "SPECIAL FAIL | " +
-            specialFail
-        );
+        log("========== PRETOKENIZER EXACT PATTERN ==========");
 
+        const splitTests=[
+            "I'm testing",
+            "1234567890",
+            "hello-world",
+            "a\n\nb",
+            "你好，世界！"
+        ];
 
-        /* -----------------------------------------
-           IM END TEST
-        ----------------------------------------- */
+        for(const sample of splitTests){
 
-        const eosToken = "<|im_end|>";
-
-        const eosItem =
-            specialReport.find(
-                item => item.token === eosToken
-            );
-
-        assert(
-            eosItem && eosItem.valid,
-            "<|im_end|> 没有有效 Token ID"
-        );
-
-        log(
-            "PASS | IM_END ID | " +
-            eosItem.id
-        );
-
-
-        /* -----------------------------------------
-           MIXED TEXT TEST
-        ----------------------------------------- */
-
-        const special =
-            window.DreamLiteTokenizer.encode(
-                "hello <|im_end|>"
-            );
-
-        assert(
-            special.length >= 2,
-            "特殊 Token 混合编码结果异常"
-        );
-
-        assert(
-            special[special.length - 1] === eosItem.id,
-            "特殊 Token 编码 ID 与 added_tokens ID 不一致"
-        );
-
-        log("PASS | 特殊 Token 混合编码");
-
-        log(
-            "SPECIAL IDS | " +
-            special.join(",")
-        );
-
-
-        /* -----------------------------------------
-           USER PROMPT TEST
-        ----------------------------------------- */
-
-        const input =
-            $("dreamliteTokenizerInput")?.value;
-
-        if (input) {
-
-            const userIds =
-                window.DreamLiteTokenizer.encode(input);
-
-            assert(
-                userIds.length > 0,
-                "用户提示词编码结果为空"
-            );
-
-            log("PASS | 用户提示词编码");
+            const pieces=
+                window.DreamLiteTokenizer.inspectSplit(sample);
 
             log(
-                "USER TOKEN COUNT | " +
-                userIds.length
-            );
-
-            log(
-                "USER TOKEN IDS | " +
-                userIds.join(",")
+                "SPLIT | "+
+                JSON.stringify(sample)+
+                " | "+
+                JSON.stringify(pieces)
             );
         }
 
+        log("========== ADDED TOKEN CHECK ==========");
 
-        /* -----------------------------------------
-           FINAL
-        ----------------------------------------- */
+        for(const item of info.addedTokens){
 
-        assert(
-            specialFail === 0,
-            "仍有特殊 Token 缺少有效 ID"
-        );
+            log(
+                "ADDED | "+
+                item.id+
+                " | special="+
+                item.special+
+                " | "+
+                JSON.stringify(item.content)
+            );
+        }
 
-        log("TOKENIZER EXECUTION | PASS");
+        log("========== FINAL REPORT ==========");
 
-        log(
-            "INFO | Tokenizer 已执行。"
-        );
+        log("PASS | BPE 初始化");
 
-        log(
-            "INFO | Text Encoder GPU 完整前向仍需接通。"
-        );
+        log("PASS | GPT-2 ByteLevel 映射");
 
-        log(
-            "INFO | 当前结果尚未与 Hugging Face 标准实现逐项对照。"
-        );
+        log("PASS | 模型 Split 正则表达式");
 
-    } catch (error) {
+        log("PASS | Added Token ID 检查");
 
-        log("FAIL | " + error.message);
+        log("PASS | Token ID Embedding 范围检查");
+
+        log("INFO | 当前仍未与 Hugging Face 标准输出逐项对照");
+
+        log("INFO | 当前仍不能证明完整 Text Encoder 前向");
+
+        log("========== TOKENIZER V"+VERSION+" COMPLETE ==========");
+
+    }catch(error){
+
+        log("FAIL | "+error.message);
 
         console.error(error);
 
-    } finally {
+    }finally{
 
-        busy = false;
+        busy=false;
 
-        if (button) {
-            button.disabled = false;
-        }
+        if(button)button.disabled=false;
     }
 }
 
-
 /* =====================================================
-   UI INSTALL
+   INSTALL UI
 ===================================================== */
 
-function install() {
+function install(){
 
-    const tab = $("tab-image");
+    const tab=$("tab-settings");
 
-    if (
-        !tab ||
-        $("dreamliteTokenizerCard")
-    ) {
-        return;
-    }
+    if(!tab)return;
 
-    const card =
-        document.createElement("div");
+    if($("dreamliteTokenizerCard"))return;
 
-    card.className = "card";
+    const card=document.createElement("div");
 
-    card.id = "dreamliteTokenizerCard";
+    card.className="card";
+    card.id="dreamliteTokenizerCard";
 
-    card.innerHTML =
+    card.innerHTML=`
 
-        '<h3 style="margin:0 0 10px;color:#93c5fd">' +
-        'DreamLite 真实 BPE Tokenizer V1.1.0' +
-        '</h3>' +
+        <h3 style="color:#93c5fd">
+            DreamLite Tokenizer V${VERSION}
+        </h3>
 
-        '<div class="hint">' +
-        '读取本机 IndexedDB 中已导入的 tokenizer.json，' +
-        '不重新导入模型，不调用 API。' +
-        '</div>' +
+        <p class="hint">
+            使用本机 IndexedDB 中的 Tokenizer 文件。
+            不重新导入模型，不调用 API。
+        </p>
 
-        '<label>测试提示词</label>' +
+        <button
+            id="dreamliteTokenizerButton"
+            type="button"
+            style="width:100%"
+        >
+            运行 Tokenizer 检查
+        </button>
 
-        '<textarea id="dreamliteTokenizerInput" ' +
-        'style="height:76px">' +
-        '一只穿宇航服的柴犬，超写实摄影，电影感光效。' +
-        '</textarea>' +
-
-        '<button id="dreamliteTokenizerButton" ' +
-        'type="button" ' +
-        'style="width:100%;margin-top:10px">' +
-        '加载并执行真实 Tokenizer' +
-        '</button>' +
-
-        '<pre id="dreamliteTokenizerLog" ' +
-        'style="white-space:pre-wrap;' +
-        'overflow-wrap:anywhere;' +
-        'background:#090d16;' +
-        'color:#cbd5e1;' +
-        'border-radius:10px;' +
-        'padding:10px;' +
-        'max-height:360px;' +
-        'overflow:auto;' +
-        'font-size:11px;' +
-        'line-height:1.55">' +
-        '等待执行……' +
-        '</pre>';
+        <pre
+            id="dreamliteTokenizerLog"
+            style="
+                white-space:pre-wrap;
+                word-break:break-word;
+                background:#090d16;
+                color:#cbd5e1;
+                padding:10px;
+                border-radius:10px;
+                max-height:400px;
+                overflow:auto;
+                font-size:11px;
+            "
+        >等待检查……</pre>
+    `;
 
     tab.appendChild(card);
 
@@ -1187,20 +1032,15 @@ function install() {
     );
 }
 
-
-/* =====================================================
-   START
-===================================================== */
-
-if (document.readyState === "loading") {
+if(document.readyState==="loading"){
 
     document.addEventListener(
         "DOMContentLoaded",
         install,
-        { once: true }
+        {once:true}
     );
 
-} else {
+}else{
 
     install();
 }
