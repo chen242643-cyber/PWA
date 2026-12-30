@@ -1,14 +1,17 @@
 /**
  * DreamLite AutoencoderTiny WebGPU Decoder
- * V1.0
+ * V1.1
  *
- * Real VAE weights from existing IndexedDB.
- * Reuses existing WebGPURuntime and GPU Device.
+ * 修复：
+ * 1. layers.6 / 11 / 16 投影卷积没有 Bias
+ * 2. 自动识别可选 Bias
+ * 3. 复用现有 Runtime 和 GPU Device
+ * 4. 不重新初始化 IndexedDB
+ * 5. 不重新导入模型
  *
- * No API.
- * No server.
- * No model download.
- * No IndexedDB reinitialization.
+ * 注意：
+ * 使用测试 Latent 验证 VAE Decoder，
+ * 不代表已经接通提示词生图。
  */
 
 "use strict";
@@ -52,10 +55,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let plane = p.width * p.height;
-
   let oc = index / plane;
   let pixel = index % plane;
-
   let y = pixel / p.width;
   let x = pixel % p.width;
 
@@ -64,7 +65,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var ic = 0u; ic < p.inChannels; ic++) {
     for (var ky = 0u; ky < 3u; ky++) {
       for (var kx = 0u; kx < 3u; kx++) {
-
         let iy = i32(y) + i32(ky) - 1;
         let ix = i32(x) + i32(kx) - 1;
 
@@ -209,7 +209,13 @@ function vaeCreateBuffer(device, set, data, usage) {
 
   vaeAssert(
     size <= device.limits.maxBufferSize,
-    "GPU Buffer 超过设备最大容量：" + size
+    "GPU Buffer 超过最大容量：" + size
+  );
+
+  vaeAssert(
+    size <= device.limits.maxStorageBufferBindingSize ||
+    !(usage & GPUBufferUsage.STORAGE),
+    "GPU Storage Buffer 超过绑定限制：" + size
   );
 
   const buffer = device.createBuffer({
@@ -271,21 +277,14 @@ function vaeDispatch(
   });
 
   const encoder = device.createCommandEncoder();
-
   const pass = encoder.beginComputePass();
 
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, bindGroup);
-
-  pass.dispatchWorkgroups(
-    Math.ceil(count / 64)
-  );
-
+  pass.dispatchWorkgroups(Math.ceil(count / 64));
   pass.end();
 
-  device.queue.submit([
-    encoder.finish()
-  ]);
+  device.queue.submit([encoder.finish()]);
 }
 
 async function vaeWait(device) {
@@ -313,9 +312,7 @@ async function vaeReadGPU(device, buffer, count) {
       byteLength
     );
 
-    device.queue.submit([
-      encoder.finish()
-    ]);
+    device.queue.submit([encoder.finish()]);
 
     await staging.mapAsync(GPUMapMode.READ);
 
@@ -332,10 +329,11 @@ async function vaeReadGPU(device, buffer, count) {
   }
 }
 
-/**
- * 读取真实 Tensor。
- */
-async function vaeReadWeight(runtime, name, expectedShape) {
+async function vaeReadWeight(
+  runtime,
+  name,
+  expectedShape
+) {
   const info = await runtime.getTensorInfo(
     VAE_PATH,
     name
@@ -350,14 +348,21 @@ async function vaeReadWeight(runtime, name, expectedShape) {
     "]"
   );
 
-  return runtime.readTensor(
+  const tensor = await runtime.readTensor(
     VAE_PATH,
     name
   );
+
+  vaeAssert(
+    tensor.data instanceof Float32Array,
+    "权重数据不是 Float32Array：" + name
+  );
+
+  return tensor;
 }
 
 /**
- * VAE GPU Decoder
+ * 真实 AutoencoderTiny Decoder GPU 测试
  */
 export async function runVAEProbe(
   runtime,
@@ -365,10 +370,19 @@ export async function runVAEProbe(
 ) {
   vaeAssert(runtime, "Runtime 不存在");
   vaeAssert(runtime.device, "GPU Device 不存在");
+  vaeAssert(
+    runtime.status === "ready",
+    "Runtime 尚未处于 ready 状态"
+  );
 
   const device = runtime.device;
-
   const allocated = new Set();
+
+  let current = null;
+  let width = 2;
+  let height = 2;
+  let channels = 4;
+  let operations = 0;
 
   const convPipeline = vaePipeline(
     device,
@@ -385,20 +399,48 @@ export async function runVAEProbe(
     WGSL_UPSAMPLE
   );
 
-  let current = null;
+  /*
+   * 只读取 Header，不重新初始化 Runtime。
+   */
+  const model = await runtime.readHeader(VAE_PATH);
 
-  let width = 2;
-  let height = 2;
-  let channels = 4;
+  vaeAssert(
+    model.tensorCount === 134,
+    "VAE Tensor 数量不是预期的 134"
+  );
 
-  let operations = 0;
+  async function readBias(layer, outputChannels) {
+    const name =
+      "decoder.layers." + layer + ".bias";
+
+    const item = model.header[name];
+
+    /*
+     * AutoencoderTiny 的投影卷积
+     * layers.6 / 11 / 16 没有 Bias。
+     */
+    if (!item) {
+      return new Float32Array(outputChannels);
+    }
+
+    vaeAssert(
+      item.shape.join(",") === String(outputChannels),
+      "Bias Shape 错误：" + name
+    );
+
+    const tensor = await runtime.readTensor(
+      VAE_PATH,
+      name
+    );
+
+    return tensor.data;
+  }
 
   try {
     onProgress("初始化测试 Latent");
 
     /*
-     * [1,4,2,2]
-     * 这是测试输入，不是提示词生成的 Latent。
+     * 测试输入 [1,4,2,2]
      */
     const latent = new Float32Array([
       0.10, 0.20, 0.30, 0.40,
@@ -429,9 +471,6 @@ export async function runVAEProbe(
       const weightName =
         "decoder.layers." + layer + ".weight";
 
-      const biasName =
-        "decoder.layers." + layer + ".bias";
-
       const expectedShape =
         layer === 0
           ? [64, 4, 3, 3]
@@ -445,19 +484,9 @@ export async function runVAEProbe(
         expectedShape
       );
 
-      const biasInfo = await runtime.getTensorInfo(
-        VAE_PATH,
-        biasName
-      );
-
-      vaeAssert(
-        biasInfo.shape.join(",") === String(outputChannels),
-        "Bias Shape 错误：" + biasName
-      );
-
-      const bias = await runtime.readTensor(
-        VAE_PATH,
-        biasName
+      const bias = await readBias(
+        layer,
+        outputChannels
       );
 
       const count =
@@ -472,7 +501,7 @@ export async function runVAEProbe(
       const biasBuffer = vaeStorage(
         device,
         allocated,
-        bias.data
+        bias
       );
 
       const outputBuffer = vaeStorage(
@@ -500,26 +529,11 @@ export async function runVAEProbe(
         device,
         convPipeline,
         [
-          {
-            binding: 0,
-            resource: { buffer: current }
-          },
-          {
-            binding: 1,
-            resource: { buffer: weightBuffer }
-          },
-          {
-            binding: 2,
-            resource: { buffer: biasBuffer }
-          },
-          {
-            binding: 3,
-            resource: { buffer: outputBuffer }
-          },
-          {
-            binding: 4,
-            resource: { buffer: params }
-          }
+          { binding: 0, resource: { buffer: current } },
+          { binding: 1, resource: { buffer: weightBuffer } },
+          { binding: 2, resource: { buffer: biasBuffer } },
+          { binding: 3, resource: { buffer: outputBuffer } },
+          { binding: 4, resource: { buffer: params } }
         ],
         count
       );
@@ -533,15 +547,10 @@ export async function runVAEProbe(
 
       current = outputBuffer;
       channels = outputChannels;
-
       operations++;
     }
 
     async function residualBlock(layer) {
-      /*
-       * 保存残差分支。
-       * 不能在第一层卷积后销毁原始输入。
-       */
       const count = channels * width * height;
 
       const skip = vaeStorage(
@@ -560,13 +569,8 @@ export async function runVAEProbe(
         count * 4
       );
 
-      device.queue.submit([
-        copyEncoder.finish()
-      ]);
-
+      device.queue.submit([copyEncoder.finish()]);
       await vaeWait(device);
-
-      const prefix = "decoder.layers." + layer;
 
       await convolution(
         layer + ".conv.0",
@@ -605,22 +609,10 @@ export async function runVAEProbe(
         device,
         addPipeline,
         [
-          {
-            binding: 0,
-            resource: { buffer: current }
-          },
-          {
-            binding: 1,
-            resource: { buffer: skip }
-          },
-          {
-            binding: 2,
-            resource: { buffer: output }
-          },
-          {
-            binding: 3,
-            resource: { buffer: params }
-          }
+          { binding: 0, resource: { buffer: current } },
+          { binding: 1, resource: { buffer: skip } },
+          { binding: 2, resource: { buffer: output } },
+          { binding: 3, resource: { buffer: params } }
         ],
         count
       );
@@ -632,7 +624,6 @@ export async function runVAEProbe(
       vaeDestroy(allocated, params);
 
       current = output;
-
       operations++;
     }
 
@@ -667,18 +658,9 @@ export async function runVAEProbe(
         device,
         upPipeline,
         [
-          {
-            binding: 0,
-            resource: { buffer: current }
-          },
-          {
-            binding: 1,
-            resource: { buffer: output }
-          },
-          {
-            binding: 2,
-            resource: { buffer: params }
-          }
+          { binding: 0, resource: { buffer: current } },
+          { binding: 1, resource: { buffer: output } },
+          { binding: 2, resource: { buffer: params } }
         ],
         count
       );
@@ -689,10 +671,8 @@ export async function runVAEProbe(
       vaeDestroy(allocated, params);
 
       current = output;
-
       width = newWidth;
       height = newHeight;
-
       operations++;
 
       await convolution(
@@ -704,60 +684,41 @@ export async function runVAEProbe(
     }
 
     /*
-     * 官方 DecoderTiny 顺序。
+     * 官方 DecoderTiny 网络结构。
      */
 
     onProgress("初始卷积 0");
-
-    await convolution(
-      0,
-      4,
-      64,
-      true
-    );
+    await convolution(0, 4, 64, true);
 
     onProgress("残差块 2、3、4");
-
     await residualBlock("2");
     await residualBlock("3");
     await residualBlock("4");
 
     onProgress("第一次上采样");
-
     await upsampleAndConv(6);
 
     onProgress("残差块 7、8、9");
-
     await residualBlock("7");
     await residualBlock("8");
     await residualBlock("9");
 
     onProgress("第二次上采样");
-
     await upsampleAndConv(11);
 
     onProgress("残差块 12、13、14");
-
     await residualBlock("12");
     await residualBlock("13");
     await residualBlock("14");
 
     onProgress("第三次上采样");
-
     await upsampleAndConv(16);
 
     onProgress("最后残差块 17");
-
     await residualBlock("17");
 
     onProgress("RGB 输出卷积");
-
-    await convolution(
-      18,
-      64,
-      3,
-      false
-    );
+    await convolution(18, 64, 3, false);
 
     await vaeWait(device);
 
@@ -771,7 +732,6 @@ export async function runVAEProbe(
 
     let min = Infinity;
     let max = -Infinity;
-
     let nan = 0;
     let inf = 0;
 
@@ -780,8 +740,7 @@ export async function runVAEProbe(
     );
 
     /*
-     * 官方输出映射：
-     * x * 2 - 1
+     * 官方输出映射：x * 2 - 1
      */
     for (let i = 0; i < count; i++) {
       let value = output[i] * 2 - 1;
@@ -821,6 +780,8 @@ export async function runVAEProbe(
     vaeAssert(nan === 0, "输出包含 NaN");
     vaeAssert(inf === 0, "输出包含 Infinity");
 
+    onProgress("VAE Decoder GPU 计算完成");
+
     return {
       success: true,
       width,
@@ -847,7 +808,7 @@ export async function runVAEProbe(
 }
 
 /**
- * 自动在原 DreamLite 面板添加解码按钮。
+ * 在原有 DreamLite 面板添加测试按钮。
  */
 function installVAEButton() {
   const card = document.getElementById(
@@ -893,8 +854,6 @@ function installVAEButton() {
       return;
     }
 
-    const runtime = state.runtime;
-
     button.disabled = true;
     button.textContent = "GPU 解码执行中……";
 
@@ -924,7 +883,7 @@ function installVAEButton() {
       log("开始真实 VAE GPU Decoder");
 
       const decoded = await runVAEProbe(
-        runtime,
+        state.runtime,
         log
       );
 
@@ -938,9 +897,7 @@ function installVAEButton() {
       );
 
       log("PASS | RGB 输出");
-
       log("GPU 操作数：" + decoded.operations);
-
       log("NaN：" + decoded.nan);
       log("Infinity：" + decoded.inf);
 
@@ -973,7 +930,7 @@ function installVAEButton() {
       const note = document.createElement("p");
 
       note.textContent =
-        "测试 Latent 的 VAE 解码结果，不是提示词生成图片。";
+        "这是测试 Latent 的 VAE 解码结果，不是提示词生成图片。";
 
       result.appendChild(note);
 
