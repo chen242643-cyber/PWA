@@ -297,7 +297,6 @@ div.textContent=message.content;
 
 box.appendChild(div);
 });
-
 }
 
 function updateBusy(){
@@ -451,8 +450,8 @@ updateBusy();
 
 /*
  * DreamLite Service Worker V4
- * 强制更新缓存版本，避免 Safari 继续运行旧脚本。
  */
+
 if("serviceWorker" in navigator){
 window.addEventListener("load",()=>{
 navigator.serviceWorker.register("./sw.js?v=4")
@@ -487,6 +486,9 @@ console.warn("Service Worker 注册失败",error);
 
 <!-- DreamLite Model Inventory V1.1 -->
 <script src="./engine/dreamlite-model-inventory.js?v=1.1.0"></script>
+
+<!-- DreamLite Local BPE Tokenizer V1.0 -->
+<script src="./engine/dreamlite-tokenizer.js?v=1.0.0"></script>
 
 </body>
 </html>
