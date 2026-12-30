@@ -1,24 +1,15 @@
 /**
- * DreamLite Tokenizer Compatibility Audit V1.1.0
- *
- * 完整检查：
- * 1. tokenizer.json
- * 2. tokenizer_config.json
- * 3. BPE vocab / merges
- * 4. Pre-tokenizer
- * 5. Normalizer
- * 6. Decoder
- * 7. Post Processor
- * 8. Added Tokens ID
- * 9. Vocab ID 范围和连续性
- * 10. Text Encoder vocab 对照
- * 11. Tokenizer 多语言执行测试
+ * DreamLite Tokenizer Compatibility Audit V1.2.0
  *
  * 修复：
- * Math.max(...vocabIds) 导致 Safari 参数溢出。
+ * 1. Special Token 只统计 special:true
+ * 2. 单独验证 Special Token 的实际编码 ID
+ * 3. 读取 Text Encoder Safetensors Header
+ * 4. 检查真实 Embedding Tensor shape
  *
  * 只读取现有 IndexedDB。
  * 不重新导入模型。
+ * 不读取 4GB 权重正文。
  * 不调用 API。
  * 不修改原始模型。
  */
@@ -26,7 +17,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 
 const $ = id => document.getElementById(id);
 
@@ -253,7 +244,7 @@ function getAddedTokenStats(json) {
 
     for (const item of items) {
 
-        if (item.special) {
+        if (item.special === true) {
             specialCount++;
         }
 
@@ -297,7 +288,7 @@ function getAddedTokenStats(json) {
 
 /* =====================================================
    VOCAB ID RANGE
-   Safari-safe: no spread Math.max/min
+   Safari-safe
 ===================================================== */
 
 function inspectVocabIds(json) {
@@ -306,11 +297,8 @@ function inspectVocabIds(json) {
         json.model?.vocab || {};
 
     let count = 0;
-
     let min = Infinity;
-
     let max = -1;
-
     let invalid = 0;
 
     const seen = new Set();
@@ -351,11 +339,6 @@ function inspectVocabIds(json) {
     if (count === 0) {
         min = -1;
     }
-
-    /*
-     * 检查 ID 是否连续。
-     * 不创建超大数组。
-     */
 
     let missing = 0;
 
@@ -437,7 +420,6 @@ function testTokenizer() {
     ];
 
     let passed = 0;
-
     let failed = 0;
 
     for (const sample of samples) {
@@ -492,6 +474,210 @@ function testTokenizer() {
 
 
 /* =====================================================
+   EMBEDDING HEADER AUDIT
+   只读取 Safetensors Header
+===================================================== */
+
+async function inspectEmbedding(runtime, textConfig, tokenizerMaxId) {
+
+    const report = {
+
+        fileFound: false,
+
+        headerRead: false,
+
+        tensorFound: false,
+
+        shape: null,
+
+        rows: null,
+
+        columns: null,
+
+        configVocabSize: Number(
+            textConfig?.vocab_size || 0
+        ),
+
+        configHiddenSize: Number(
+            textConfig?.hidden_size || 0
+        ),
+
+        rowDifference: null,
+
+        passed: false,
+
+        error: null
+    };
+
+    log("");
+    log("========== EMBEDDING TENSOR SHAPE ==========");
+
+    try {
+
+        const embeddingFile = runtime.findFile(
+            "text_encoder/model.safetensors"
+        );
+
+        assert(
+            embeddingFile,
+            "找不到 text_encoder/model.safetensors"
+        );
+
+        report.fileFound = true;
+
+        log(
+            "PASS | Text Encoder Safetensors 文件定位"
+        );
+
+        assert(
+            typeof runtime.readHeader === "function",
+            "Runtime 不支持 Safetensors Header 读取"
+        );
+
+        const headerResult = await runtime.readHeader(
+            "text_encoder/model.safetensors"
+        );
+
+        assert(
+            headerResult &&
+            headerResult.header,
+            "Safetensors Header 结构异常"
+        );
+
+        report.headerRead = true;
+
+        log(
+            "PASS | Safetensors Header 读取（未读取权重正文）"
+        );
+
+        const candidates = Object.entries(
+            headerResult.header
+        ).filter(([name, info]) => {
+
+            return (
+                name !== "__metadata__" &&
+                /(^|\.)embed_tokens\.weight$/.test(name) &&
+                info &&
+                Array.isArray(info.shape)
+            );
+
+        });
+
+        assert(
+            candidates.length > 0,
+            "Header 中找不到 embed_tokens.weight"
+        );
+
+        const [tensorName, tensorInfo] =
+            candidates[0];
+
+        const shape =
+            tensorInfo.shape.map(Number);
+
+        assert(
+            shape.length === 2 &&
+            shape.every(Number.isInteger) &&
+            shape.every(value => value > 0),
+            "Embedding Tensor shape 无效"
+        );
+
+        report.tensorFound = true;
+
+        report.tensorName = tensorName;
+
+        report.shape = shape;
+
+        report.rows = shape[0];
+
+        report.columns = shape[1];
+
+        report.rowDifference =
+            shape[0] - report.configVocabSize;
+
+        log(
+            "PASS | EMBEDDING TENSOR | " +
+            tensorName
+        );
+
+        log(
+            "EMBEDDING SHAPE | [" +
+            shape.join(", ") +
+            "]"
+        );
+
+        log(
+            "CONFIG VOCAB SIZE | " +
+            report.configVocabSize
+        );
+
+        log(
+            "EMBEDDING ROWS | " +
+            shape[0]
+        );
+
+        log(
+            "EMBEDDING HIDDEN SIZE | " +
+            shape[1]
+        );
+
+        log(
+            "CONFIG HIDDEN SIZE | " +
+            report.configHiddenSize
+        );
+
+        log(
+            "EMBEDDING ROWS MINUS CONFIG VOCAB | " +
+            report.rowDifference
+        );
+
+        const rowsMatch =
+            shape[0] === report.configVocabSize;
+
+        const columnsMatch =
+            shape[1] === report.configHiddenSize;
+
+        report.passed =
+            rowsMatch && columnsMatch;
+
+        log(
+            rowsMatch
+                ? "PASS | Embedding 行数与 config vocab_size 一致"
+                : "WARN | Embedding 行数与 config vocab_size 不一致"
+        );
+
+        log(
+            columnsMatch
+                ? "PASS | Embedding 列数与 config hidden_size 一致"
+                : "FAIL | Embedding 列数与 config hidden_size 不一致"
+        );
+
+        if (
+            rowsMatch &&
+            tokenizerMaxId < shape[0]
+        ) {
+
+            log(
+                "INFO | Embedding 行数比 Tokenizer 最大 ID + 1 多 " +
+                (shape[0] - (tokenizerMaxId + 1)) +
+                "；只报告数量，不推断这些行的用途"
+            );
+        }
+
+    } catch (error) {
+
+        report.error = error.message;
+
+        log(
+            "WAIT | Embedding Header 核验未完成 | " +
+            error.message
+        );
+    }
+
+    return report;
+}
+
+
+/* =====================================================
    MAIN AUDIT
 ===================================================== */
 
@@ -515,7 +701,9 @@ async function run() {
         $("dreamliteCompatLog");
 
     if (output) {
-        output.textContent = "开始兼容性审计……";
+
+        output.textContent =
+            "开始兼容性审计……";
     }
 
     try {
@@ -776,7 +964,7 @@ async function run() {
 
         let vocabDifference = null;
 
-        let tokenizerMaxId = Math.max(
+        const tokenizerMaxId = Math.max(
             vocabInfo.max,
             added.maxId
         );
@@ -846,6 +1034,18 @@ async function run() {
                 error.message
             );
         }
+
+
+        /* ---------------------------------------------
+           EMBEDDING TENSOR
+        --------------------------------------------- */
+
+        const embeddingReport =
+            await inspectEmbedding(
+                runtime,
+                textConfig,
+                tokenizerMaxId
+            );
 
 
         /* ---------------------------------------------
@@ -932,16 +1132,37 @@ async function run() {
         const tokenizer =
             window.DreamLiteTokenizer;
 
-        const specialReport =
-            tokenizer.getInfo?.().specialTokens || [];
+        // 只使用 tokenizer.json 中明确标记 special:true 的项目。
+        const declaredSpecialTokens =
+            (json.added_tokens || []).filter(
+                item => item.special === true
+            );
 
         let specialPass = 0;
 
         let specialFail = 0;
 
-        for (const item of specialReport) {
+        for (const item of declaredSpecialTokens) {
 
-            if (item.valid) {
+            let encoded = [];
+
+            try {
+
+                encoded = tokenizer.encode(
+                    item.content
+                );
+
+            } catch (error) {
+
+                // 当前 Token 记为失败，继续审计其他 Token。
+            }
+
+            const valid =
+                Number.isInteger(item.id) &&
+                encoded.length === 1 &&
+                encoded[0] === item.id;
+
+            if (valid) {
 
                 specialPass++;
 
@@ -951,13 +1172,30 @@ async function run() {
             }
 
             log(
-                (item.valid ? "PASS" : "FAIL") +
+                (valid ? "PASS" : "FAIL") +
                 " | SPECIAL | " +
-                item.token +
-                " | ID=" +
-                item.id
+                item.content +
+                " | EXPECTED_ID=" +
+                item.id +
+                " | ENCODED=" +
+                encoded.join(",")
             );
         }
+
+        const declaredNonSpecialCount =
+            (json.added_tokens || []).filter(
+                item => item.special !== true
+            ).length;
+
+        log(
+            "DECLARED SPECIAL TOKEN COUNT | " +
+            declaredSpecialTokens.length
+        );
+
+        log(
+            "DECLARED NON-SPECIAL ADDED TOKEN COUNT | " +
+            declaredNonSpecialCount
+        );
 
         log(
             "SPECIAL PASS | " +
@@ -1009,9 +1247,16 @@ async function run() {
         );
 
         log(
+            specialPass === added.specialCount &&
             specialFail === 0
-                ? "PASS | 特殊 Token ID 检查"
-                : "FAIL | 特殊 Token ID 检查"
+                ? "PASS | special=true Token ID 与实际编码逐项一致"
+                : "FAIL | special=true Token ID 检查"
+        );
+
+        log(
+            embeddingReport.passed
+                ? "PASS | Embedding Tensor shape 与 config 一致"
+                : "WAIT | Embedding Tensor shape 尚未完全核实"
         );
 
         log(
@@ -1068,7 +1313,23 @@ async function run() {
                     hiddenSize: textConfig.hidden_size,
                     vocabDifference
                 }
-                : null
+                : null,
+
+            specialTokenAudit: {
+
+                declaredSpecialCount:
+                    added.specialCount,
+
+                passed:
+                    specialPass,
+
+                failed:
+                    specialFail,
+
+                declaredNonSpecialCount
+            },
+
+            embeddingReport
         };
 
     } catch (error) {
@@ -1121,12 +1382,12 @@ function install() {
     card.innerHTML = `
 
         <h3 style="color:#93c5fd;margin:0 0 10px">
-            DreamLite Tokenizer 兼容性审计 V1.1.0
+            DreamLite Tokenizer 兼容性审计 V1.2.0
         </h3>
 
         <div class="hint">
             检查本地 Tokenizer 配置、BPE 词表、
-            Added Tokens、Text Encoder 词表大小
+            Added Tokens、Text Encoder Embedding
             和多语言编码。
             不重新导入模型。
         </div>
