@@ -1,28 +1,33 @@
 /**
  * DreamLite WebGPU Runtime
- * Version: 17.0.0
+ * Version: 18.0.0
  *
- * 功能：
- * 1. 连接 dreamlite-chunk-store-v1
- * 2. 读取本地模型文件清单
- * 3. 分块读取 Safetensors Header
- * 4. 按需读取单个 Tensor
- * 5. BF16 / F16 / F32 转换
- * 6. 初始化 WebGPU
- * 7. 执行 GPU 计算测试
- *
- * 不会一次性加载整个模型。
- * 当前版本尚未实现完整 DreamLite 生图前向推理。
+ * V18:
+ * 1. IndexedDB 数据库结构诊断
+ * 2. 检查 objectStoreNames
+ * 3. 检查 files / chunks 数据表
+ * 4. 详细输出 transaction 错误
+ * 5. 不删除、不重建、不清空已有数据库
+ * 6. 保留 Safetensors 分块读取和 GPU 功能
  */
 
 "use strict";
 
 const DB_NAME = "dreamlite-chunk-store-v1";
-
 const EXPECTED_UNET_SIZE = 780074688;
 
 function assert(value, message) {
   if (!value) throw new Error(message);
+}
+
+function errorDetails(error) {
+  if (!error) return "未知错误";
+
+  return [
+    "name=" + (error.name || "Unknown"),
+    "message=" + (error.message || String(error)),
+    "code=" + (error.code || 0)
+  ].join(" | ");
 }
 
 function normalizePath(value) {
@@ -40,43 +45,218 @@ function filePath(file) {
   );
 }
 
+/**
+ * 安全打开数据库。
+ * 不指定版本，避免触发不必要的数据库升级。
+ */
 function openDatabase() {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME);
+    let request;
+
+    try {
+      request = indexedDB.open(DB_NAME);
+    } catch (error) {
+      reject(new Error(
+        "IndexedDB open 调用失败：" + errorDetails(error)
+      ));
+      return;
+    }
 
     request.onsuccess = () => {
-      resolve(request.result);
+      const db = request.result;
+
+      if (!db) {
+        reject(new Error("IndexedDB 返回空数据库对象"));
+        return;
+      }
+
+      db.onversionchange = () => {
+        console.warn(
+          "[DreamLite] IndexedDB versionchange，数据库连接需要关闭"
+        );
+        try {
+          db.close();
+        } catch (_) {}
+      };
+
+      resolve(db);
     };
 
     request.onerror = () => {
-      reject(request.error || new Error("IndexedDB 打开失败"));
+      reject(new Error(
+        "IndexedDB 打开失败：" +
+        errorDetails(request.error)
+      ));
     };
 
     request.onblocked = () => {
-      reject(new Error("IndexedDB 被其他操作阻塞"));
+      reject(new Error(
+        "IndexedDB 打开被阻塞：可能有其他页面正在升级数据库"
+      ));
     };
   });
 }
 
+/**
+ * 获取数据库结构。
+ */
+function inspectDatabase(db) {
+  const stores = [];
+
+  for (let i = 0; i < db.objectStoreNames.length; i++) {
+    stores.push(db.objectStoreNames.item(i));
+  }
+
+  return {
+    name: db.name,
+    version: db.version,
+    stores,
+    hasFiles: db.objectStoreNames.contains("files"),
+    hasChunks: db.objectStoreNames.contains("chunks")
+  };
+}
+
+/**
+ * 检查数据库结构。
+ *
+ * 注意：
+ * 这里绝不自动创建或删除数据表。
+ */
+function validateDatabaseSchema(db) {
+  const info = inspectDatabase(db);
+
+  console.info("[DreamLite DB] 数据库名称：", info.name);
+  console.info("[DreamLite DB] 数据库版本：", info.version);
+  console.info("[DreamLite DB] 数据表：", info.stores);
+
+  if (!info.hasFiles || !info.hasChunks) {
+    const missing = [];
+
+    if (!info.hasFiles) missing.push("files");
+    if (!info.hasChunks) missing.push("chunks");
+
+    throw new Error(
+      "IndexedDB 数据库结构不匹配。" +
+      "缺少数据表：" + missing.join(", ") +
+      "。实际数据表：" +
+      (info.stores.join(", ") || "(空)") +
+      "。为保护模型数据，本程序没有创建、删除或重建数据库。"
+    );
+  }
+
+  return info;
+}
+
+/**
+ * 安全读取一个数据表。
+ */
 function getAllRecords(db, storeName) {
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(
-      storeName,
-      "readonly"
-    );
+    let transaction;
+    let request;
 
-    const request = transaction
-      .objectStore(storeName)
-      .getAll();
+    try {
+      if (!db.objectStoreNames.contains(storeName)) {
+        throw new Error(
+          "数据库缺少数据表：" + storeName
+        );
+      }
+
+      transaction = db.transaction(
+        [storeName],
+        "readonly"
+      );
+
+      request = transaction
+        .objectStore(storeName)
+        .getAll();
+
+    } catch (error) {
+      reject(new Error(
+        "创建 " + storeName +
+        " readonly transaction 失败：" +
+        errorDetails(error)
+      ));
+      return;
+    }
+
+    let result = null;
+    let requestFinished = false;
 
     request.onsuccess = () => {
-      resolve(request.result || []);
+      result = request.result || [];
+      requestFinished = true;
     };
 
     request.onerror = () => {
-      reject(request.error);
+      reject(new Error(
+        storeName + " getAll 失败：" +
+        errorDetails(request.error)
+      ));
     };
+
+    transaction.oncomplete = () => {
+      resolve(result || []);
+    };
+
+    transaction.onerror = () => {
+      reject(new Error(
+        storeName + " transaction error：" +
+        errorDetails(transaction.error)
+      ));
+    };
+
+    transaction.onabort = () => {
+      reject(new Error(
+        storeName + " transaction abort：" +
+        errorDetails(transaction.error)
+      ));
+    };
+
+    /*
+     * 防止某些浏览器请求成功但事务完成事件异常。
+     * 正常情况下由 transaction.oncomplete 返回。
+     */
+    transaction.addEventListener("complete", () => {
+      if (!requestFinished) {
+        console.warn(
+          "[DreamLite DB] transaction 完成，但请求结果未标记"
+        );
+      }
+    });
   });
+}
+
+/**
+ * 读取两个数据表。
+ * 分开创建事务，避免一次事务创建失败时无法区分问题。
+ */
+async function readDatabaseRecords(db) {
+  const schema = validateDatabaseSchema(db);
+
+  console.info("[DreamLite DB] 开始读取 files");
+
+  const files = await getAllRecords(db, "files");
+
+  console.info(
+    "[DreamLite DB] files 读取完成：",
+    files.length
+  );
+
+  console.info("[DreamLite DB] 开始读取 chunks");
+
+  const chunks = await getAllRecords(db, "chunks");
+
+  console.info(
+    "[DreamLite DB] chunks 读取完成：",
+    chunks.length
+  );
+
+  return {
+    schema,
+    files,
+    chunks
+  };
 }
 
 function getBlob(value) {
@@ -106,6 +286,7 @@ function getBlob(value) {
 class ChunkReader {
   constructor(file, chunks) {
     this.file = file;
+
     this.size = Number(
       file.actualSize ||
       file.expectedSize ||
@@ -240,19 +421,21 @@ function decodeTensor(bytes, dtype, count) {
     for (let i = 0; i < count; i++) {
       output[i] = view.getFloat32(i * 4, true);
     }
+
   } else if (dtype === "BF16") {
     assert(bytes.length === count * 2, "BF16 长度错误");
 
+    const temp = new ArrayBuffer(4);
+    const tempView = new DataView(temp);
+
     for (let i = 0; i < count; i++) {
       const bits = view.getUint16(i * 2, true) << 16;
-
-      const temp = new ArrayBuffer(4);
-      const tempView = new DataView(temp);
 
       tempView.setUint32(0, bits, true);
 
       output[i] = tempView.getFloat32(0, true);
     }
+
   } else if (dtype === "F16") {
     assert(bytes.length === count * 2, "F16 长度错误");
 
@@ -267,10 +450,12 @@ function decodeTensor(bytes, dtype, count) {
         output[i] =
           sign * Math.pow(2, -14) *
           (fraction / 1024);
+
       } else if (exponent === 31) {
         output[i] = fraction
           ? NaN
           : sign * Infinity;
+
       } else {
         output[i] =
           sign *
@@ -278,6 +463,7 @@ function decodeTensor(bytes, dtype, count) {
           (1 + fraction / 1024);
       }
     }
+
   } else {
     throw new Error("暂不支持 Tensor 类型：" + dtype);
   }
@@ -293,6 +479,8 @@ export class WebGPURuntime {
     this.options = options;
 
     this.db = null;
+    this.databaseInfo = null;
+
     this.files = [];
     this.chunks = [];
 
@@ -330,38 +518,60 @@ export class WebGPURuntime {
     this.status = "initializing";
 
     try {
+      console.info("========== DREAMLITE RUNTIME V18 ==========");
+
+      console.info("[1/5] 打开 IndexedDB");
+
       this.db = await openDatabase();
 
-      const transaction = this.db.transaction(
-        ["files", "chunks"],
-        "readonly"
+      console.info("[2/5] 检查数据库结构");
+
+      const databaseResult = await readDatabaseRecords(
+        this.db
       );
 
-      const fileRequest = transaction
-        .objectStore("files")
-        .getAll();
+      this.databaseInfo = databaseResult.schema;
 
-      const chunkRequest = transaction
-        .objectStore("chunks")
-        .getAll();
+      this.files = databaseResult.files;
+      this.chunks = databaseResult.chunks;
 
-      const [files, chunks] = await Promise.all([
-        new Promise((resolve, reject) => {
-          fileRequest.onsuccess = () => resolve(fileRequest.result || []);
-          fileRequest.onerror = () => reject(fileRequest.error);
-        }),
-        new Promise((resolve, reject) => {
-          chunkRequest.onsuccess = () => resolve(chunkRequest.result || []);
-          chunkRequest.onerror = () => reject(chunkRequest.error);
-        })
-      ]);
+      console.info(
+        "[DreamLite DB] 数据库版本：",
+        this.databaseInfo.version
+      );
 
-      this.files = files;
-      this.chunks = chunks;
+      console.info(
+        "[DreamLite DB] 数据表：",
+        this.databaseInfo.stores.join(", ")
+      );
+
+      console.info(
+        "[DreamLite DB] 模型文件：",
+        this.files.length
+      );
+
+      console.info(
+        "[DreamLite DB] 模型分块：",
+        this.chunks.length
+      );
+
+      assert(
+        this.files.length > 0,
+        "files 数据表为空，没有找到模型文件"
+      );
+
+      assert(
+        this.chunks.length > 0,
+        "chunks 数据表为空，没有找到模型分块"
+      );
+
+      console.info("[3/5] 请求 GPU Adapter");
 
       this.adapter = await navigator.gpu.requestAdapter();
 
       assert(this.adapter, "无法获取 GPU Adapter");
+
+      console.info("[4/5] 请求 GPU Device");
 
       this.device = await this.adapter.requestDevice();
 
@@ -386,12 +596,16 @@ export class WebGPURuntime {
         }
       });
 
+      console.info("[5/5] Runtime 初始化完成");
+
       this.status = "ready";
 
       return {
         success: true,
         message: "DreamLite 本地运行时初始化成功",
         database: DB_NAME,
+        databaseVersion: this.databaseInfo.version,
+        objectStores: this.databaseInfo.stores,
         files: this.files.length,
         chunks: this.chunks.length,
         webgpu: true,
@@ -401,15 +615,24 @@ export class WebGPURuntime {
             this.device.limits.maxStorageBufferBindingSize
         }
       };
+
     } catch (error) {
       this.status = "error";
+
+      console.error(
+        "[DreamLite Runtime] 初始化失败：",
+        error
+      );
+
+      console.error(
+        "[DreamLite Runtime] 错误详情：",
+        errorDetails(error)
+      );
+
       throw error;
     }
   }
 
-  /**
-   * 初始化别名
-   */
   async initialize() {
     return this.init();
   }
@@ -468,10 +691,21 @@ export class WebGPURuntime {
 
     const first = await reader.read(0, 8);
 
-    const view = new DataView(first.buffer);
+    const view = new DataView(
+      first.buffer,
+      first.byteOffset,
+      first.byteLength
+    );
 
     const headerLength = Number(
       view.getBigUint64(0, true)
+    );
+
+    assert(
+      Number.isSafeInteger(headerLength) &&
+      headerLength > 0 &&
+      headerLength <= 20 * 1024 * 1024,
+      "Safetensors Header 长度异常"
     );
 
     const headerBytes = await reader.read(
@@ -544,8 +778,16 @@ export class WebGPURuntime {
       "Tensor 元素数量超出安全范围"
     );
 
-    const start = model.dataStart + item.data_offsets[0];
-    const end = model.dataStart + item.data_offsets[1];
+    const offsets = item.data_offsets;
+
+    assert(
+      Array.isArray(offsets) &&
+      offsets.length === 2,
+      "Tensor data_offsets 格式错误"
+    );
+
+    const start = model.dataStart + offsets[0];
+    const end = model.dataStart + offsets[1];
 
     const byteLength = end - start;
 
@@ -628,8 +870,6 @@ export class WebGPURuntime {
 
   /**
    * 加载模型元数据
-   *
-   * 这里只读取 Header，不会将 5GB 权重全部载入内存。
    */
   async loadModel(config = {}) {
     assert(this.device, "请先初始化 GPU");
@@ -651,6 +891,7 @@ export class WebGPURuntime {
       this.status = "ready";
 
       return result;
+
     } catch (error) {
       this.status = "error";
       throw error;
@@ -816,6 +1057,9 @@ export class WebGPURuntime {
     outputBuffer.destroy();
     readBuffer.destroy();
 
+    this.gpuBuffers.delete(outputBuffer);
+    this.gpuBuffers.delete(readBuffer);
+
     return {
       success: passed,
       input: Array.from(input),
@@ -825,11 +1069,7 @@ export class WebGPURuntime {
   }
 
   /**
-   * 生图接口占位保护
-   *
-   * 不伪造生成结果。
-   * 完整 UNet / Text Encoder / Scheduler / VAE
-   * 接通后再实现这里。
+   * 生图接口保护
    */
   async generate(options = {}) {
     throw new Error(
@@ -843,6 +1083,7 @@ export class WebGPURuntime {
     return {
       status: this.status,
       databaseConnected: !!this.db,
+      databaseInfo: this.databaseInfo,
       webgpuReady: !!this.device,
       modelLoaded: !!this.model,
       modelWeightsFullyLoaded: false,
@@ -881,9 +1122,11 @@ export class WebGPURuntime {
 
     this.files = [];
     this.chunks = [];
+
     this.readers.clear();
     this.headers.clear();
 
+    this.databaseInfo = null;
     this.model = null;
     this.status = "disposed";
   }
