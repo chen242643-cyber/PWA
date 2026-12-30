@@ -1,14 +1,14 @@
 /**
  * DreamLite Model Inventory
- * Tokenizer + UNet + Scheduler
- * Local IndexedDB only
  * V1.1.0
+ * Local IndexedDB only
  *
- * FIX:
- * - Recognize merges.txt.txt
- * - Recognize merges.txt
- * - Inspect merges embedded in tokenizer.json
- * - Never modify or re-import model data
+ * Fix:
+ * 1. Recognize merges.txt.txt
+ * 2. Recognize merges.txt
+ * 3. Inspect tokenizer.json BPE merges
+ * 4. Reuse existing Runtime
+ * 5. Never modify model files
  */
 
 (() => {
@@ -44,13 +44,23 @@
   function findFirst(runtime, paths) {
     for (const path of paths) {
       const file = runtime.findFile(path);
-      if (file) return { path, file };
+
+      if (file) {
+        return {
+          path,
+          file
+        };
+      }
     }
 
     return null;
   }
 
-  async function readJSON(runtime, path, maxSize = 20 * 1024 * 1024) {
+  async function readJSON(
+    runtime,
+    path,
+    maxSize = 20 * 1024 * 1024
+  ) {
     const file = runtime.findFile(path);
 
     if (!file) return null;
@@ -62,10 +72,13 @@
     );
 
     if (!size || size > maxSize) {
-      throw new Error("JSON 文件大小异常：" + path);
+      throw new Error(
+        "JSON 文件大小异常：" + path
+      );
     }
 
     const reader = runtime.getReader(file);
+
     const bytes = await reader.read(0, size);
 
     return JSON.parse(
@@ -78,6 +91,12 @@
 
     running = true;
 
+    const output = $("dreamliteInventoryLog");
+
+    if (output) {
+      output.textContent = "开始检查……";
+    }
+
     try {
       const local = window.DreamLiteLocal;
       const runtime = local?.runtime;
@@ -88,7 +107,9 @@
         "请先连接 DreamLite Local Runtime"
       );
 
-      log("========== MODEL INVENTORY V1.1 ==========");
+      log(
+        "========== MODEL INVENTORY V1.1 =========="
+      );
 
       log("PASS | 复用现有 IndexedDB");
       log("PASS | 复用现有 GPU Runtime");
@@ -96,7 +117,7 @@
       log("PASS | 不修改原始模型文件");
 
       /*
-       * 1. 文件清单
+       * 1. 本地文件清单
        */
 
       const manifest = runtime.getModelManifest();
@@ -121,7 +142,7 @@
       }
 
       /*
-       * 2. Tokenizer 文件
+       * 2. Tokenizer 文件检查
        */
 
       log("========== TOKENIZER INVENTORY ==========");
@@ -162,11 +183,13 @@
             size +
             " bytes"
           );
+        } else {
+          log("MISSING | " + path);
         }
       }
 
       /*
-       * 3. 正确识别 merges 文件名
+       * 3. 自动识别 merges 文件
        */
 
       log("========== BPE MERGES CHECK ==========");
@@ -178,30 +201,49 @@
 
       let hasMerges = false;
       let mergesActualPath = null;
+      let mergesSize = 0;
 
       if (mergesFile) {
         hasMerges = true;
         mergesActualPath = mergesFile.path;
+
+        mergesSize = Number(
+          mergesFile.file.actualSize ||
+          mergesFile.file.expectedSize ||
+          0
+        );
 
         log(
           "PASS | BPE MERGES 文件已找到 | " +
           mergesActualPath
         );
 
-        if (mergesActualPath.endsWith("merges.txt.txt")) {
+        log(
+          "MERGES SIZE | " +
+          mergesSize +
+          " bytes"
+        );
+
+        if (
+          mergesActualPath.endsWith(
+            "merges.txt.txt"
+          )
+        ) {
           log(
-            "INFO | 检测到双扩展名，按 merges.txt 有效文件处理"
+            "INFO | 双扩展名识别成功，按 merges.txt 有效文件处理"
           );
         }
       } else {
-        log("WARN | 外部 merges 文件未找到");
+        log("FAIL | 外部 BPE merges 文件未找到");
       }
 
       /*
-       * 4. Tokenizer JSON 内部结构
+       * 4. 检查 tokenizer.json
        */
 
-      log("========== TOKENIZER JSON STRUCTURE ==========");
+      log(
+        "========== TOKENIZER JSON STRUCTURE =========="
+      );
 
       const tokenizerJSON = await readJSON(
         runtime,
@@ -215,19 +257,20 @@
       if (tokenizerJSON) {
         const model = tokenizerJSON.model || {};
 
-        tokenizerModelType = model.type || "UNKNOWN";
+        tokenizerModelType =
+          model.type || "UNKNOWN";
 
         embeddedVocab = Object.keys(
           model.vocab || {}
         ).length;
 
-        embeddedMerges = Array.isArray(model.merges)
+        embeddedMerges = Array.isArray(
+          model.merges
+        )
           ? model.merges.length
           : 0;
 
-        log(
-          "PASS | tokenizer.json 已解析"
-        );
+        log("PASS | tokenizer.json 已解析");
 
         log(
           "TOKENIZER MODEL TYPE | " +
@@ -258,7 +301,9 @@
           );
         }
       } else {
-        log("MISSING | tokenizer/tokenizer.json");
+        log(
+          "MISSING | tokenizer/tokenizer.json"
+        );
       }
 
       /*
@@ -285,10 +330,14 @@
           "TOKENIZER ADD BOS | " +
           tokenizerConfig.add_bos_token
         );
+      } else {
+        log(
+          "MISSING | tokenizer/tokenizer_config.json"
+        );
       }
 
       /*
-       * 6. UNet Config
+       * 6. UNet 配置
        */
 
       log("========== UNET CONFIG ==========");
@@ -329,7 +378,7 @@
       }
 
       /*
-       * 7. Scheduler
+       * 7. Scheduler 配置
        */
 
       log("========== SCHEDULER CONFIG ==========");
@@ -340,7 +389,9 @@
       );
 
       if (schedulerConfig) {
-        for (const key of Object.keys(schedulerConfig)) {
+        for (
+          const key of Object.keys(schedulerConfig)
+        ) {
           log(
             "SCHEDULER | " +
             key +
@@ -349,23 +400,33 @@
           );
         }
 
-        log("PASS | Scheduler 配置已读取");
+        log(
+          "PASS | Scheduler 配置已读取"
+        );
       } else {
-        log("MISSING | scheduler/scheduler_config.json");
+        log(
+          "MISSING | scheduler/scheduler_config.json"
+        );
       }
 
       /*
-       * 8. 最终结果
+       * 8. 汇总
        */
 
       const hasTokenizerJSON =
-        !!runtime.findFile("tokenizer/tokenizer.json");
+        !!runtime.findFile(
+          "tokenizer/tokenizer.json"
+        );
 
       const hasVocab =
-        !!runtime.findFile("tokenizer/vocab.json");
+        !!runtime.findFile(
+          "tokenizer/vocab.json"
+        );
 
       const hasTokenizerConfig =
-        !!runtime.findFile("tokenizer/tokenizer_config.json");
+        !!runtime.findFile(
+          "tokenizer/tokenizer_config.json"
+        );
 
       const tokenizerReady =
         hasTokenizerJSON &&
@@ -380,52 +441,75 @@
 
       log(
         "TOKENIZER JSON | " +
-        (hasTokenizerJSON ? "AVAILABLE" : "MISSING")
+        (hasTokenizerJSON
+          ? "AVAILABLE"
+          : "MISSING")
       );
 
       log(
         "VOCAB JSON | " +
-        (hasVocab ? "AVAILABLE" : "MISSING")
+        (hasVocab
+          ? "AVAILABLE"
+          : "MISSING")
       );
 
       log(
         "MERGES FILE | " +
-        (hasMerges ? "AVAILABLE" : "MISSING")
+        (hasMerges
+          ? "AVAILABLE"
+          : "MISSING")
+      );
+
+      log(
+        "MERGES ACTUAL PATH | " +
+        (mergesActualPath || "NONE")
       );
 
       log(
         "EMBEDDED MERGES | " +
-        (embeddedMerges > 0 ? "AVAILABLE" : "NOT CONFIRMED")
+        (embeddedMerges > 0
+          ? "AVAILABLE"
+          : "NOT CONFIRMED")
       );
 
       log(
         "TOKENIZER CONFIG | " +
-        (hasTokenizerConfig ? "AVAILABLE" : "MISSING")
+        (hasTokenizerConfig
+          ? "AVAILABLE"
+          : "MISSING")
       );
 
       log(
         "TOKENIZER STRUCTURE | " +
-        (tokenizerReady ? "PASS" : "INCOMPLETE")
+        (tokenizerReady
+          ? "PASS"
+          : "INCOMPLETE")
       );
 
       log(
         "UNET CONFIG | " +
-        (unetConfig ? "AVAILABLE" : "MISSING")
+        (unetConfig
+          ? "AVAILABLE"
+          : "MISSING")
       );
 
       log(
         "SCHEDULER CONFIG | " +
-        (schedulerConfig ? "AVAILABLE" : "MISSING")
+        (schedulerConfig
+          ? "AVAILABLE"
+          : "MISSING")
       );
 
       const result = {
         version: VERSION,
         success: true,
         fileCount: manifest.length,
+        tokenizerFiles,
         hasTokenizerJSON,
         hasVocab,
         hasMerges,
         mergesActualPath,
+        mergesSize,
         embeddedMerges,
         embeddedVocab,
         tokenizerModelType,
@@ -434,7 +518,8 @@
         schedulerConfig
       };
 
-      window.DreamLiteModelInventoryResult = result;
+      window.DreamLiteModelInventoryResult =
+        result;
 
       log("INVENTORY COMPLETE");
 
@@ -442,13 +527,19 @@
 
     } catch (error) {
       log("FAIL | " + error.message);
+
       console.error(error);
+
       throw error;
 
     } finally {
       running = false;
     }
   }
+
+  /*
+   * 安装检查面板
+   */
 
   function install() {
     const tab = $("tab-image");
@@ -511,21 +602,28 @@
     tab.appendChild(card);
 
     $("dreamliteInventoryButton")
-      .addEventListener("click", async event => {
-        const button = event.currentTarget;
+      .addEventListener(
+        "click",
+        async event => {
+          const button = event.currentTarget;
 
-        button.disabled = true;
-        button.textContent = "正在读取本地模型……";
+          button.disabled = true;
+          button.textContent =
+            "正在读取本地模型……";
 
-        try {
-          await run();
-          button.textContent = "检查完成";
-        } catch (error) {
-          button.textContent = "检查失败";
-        } finally {
-          button.disabled = false;
+          try {
+            await run();
+
+            button.textContent = "检查完成";
+
+          } catch (error) {
+            button.textContent = "检查失败";
+
+          } finally {
+            button.disabled = false;
+          }
         }
-      });
+      );
 
     return true;
   }
