@@ -1,0 +1,562 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V45 RMSNorm Audit</title>
+<style>
+:root{
+--bg:#100f18;--panel:#1c1a29;--pink:#ff83bd;
+--violet:#a78bfa;--green:#54e6a5;--red:#ff667e;
+--text:#f5f1fa;--muted:#aaa3ba
+}
+*{box-sizing:border-box}
+body{
+margin:0;padding:18px 16px 40px;background:var(--bg);
+color:var(--text);font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:16px}
+.panel{
+background:var(--panel);border:1px solid #393348;
+border-radius:14px;padding:15px;margin:14px 0
+}
+.hint{font-size:13px;color:var(--muted);line-height:1.8}
+.status,#log{
+background:#090811;padding:12px;border-radius:9px;
+font-size:12px;line-height:1.7;overflow-wrap:anywhere
+}
+#log{
+white-space:pre-wrap;font-family:monospace;
+max-height:65vh;overflow:auto
+}
+button{
+width:100%;padding:14px;margin-top:12px;border:0;
+border-radius:10px;background:var(--violet);
+color:#171321;font-weight:bold;font-size:15px
+}
+button:disabled{opacity:.45}
+#progress{height:10px;background:#090811;border-radius:20px;overflow:hidden}
+#bar{height:100%;width:0;background:linear-gradient(90deg,#a78bfa,#ff83bd)}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V45</h1>
+
+<div class="hint">
+RMSNorm 双公式数值审计<br>
+公式 A：x × scale × weight<br>
+公式 B：x × scale × (1 + weight)<br>
+检查全部 28 层归一化权重<br>
+使用真实 Embedding 测试 Layer 0 Input RMSNorm<br>
+继续使用已导入 IndexedDB 的模型
+</div>
+
+<div class="panel">
+<h2>运行状态</h2>
+<div id="status" class="status">等待启动</div>
+<div id="progress" style="margin-top:12px">
+<div id="bar"></div>
+</div>
+<button id="run">开始 V45 审计</button>
+</div>
+
+<div class="panel">
+<h2>诊断日志</h2>
+<div id="log">等待运行……</div>
+<button id="copy">复制完整日志</button>
+</div>
+
+<div class="panel">
+<h2>审计结果</h2>
+<div id="result" class="status">尚未运行</div>
+</div>
+
+<script type="module">
+import {WebGPURuntime}
+from "./engine/webgpu-runtime.js?v=17.0.0";
+
+const H=2048;
+const EPS=1e-6;
+
+const TOKENS=[
+102292,108541,116076,3837,104427,104166,
+113788,9370,100237,108141,3837,100267,
+101385,104040,3837,107245,104449,1773
+];
+
+const T=TOKENS.length;
+
+const $=id=>document.getElementById(id);
+let lines=[];
+let runtime=null;
+let busy=false;
+
+function log(s){
+ const line=new Date().toLocaleTimeString()+" | "+s;
+ lines.push(line);
+ $("log").textContent=lines.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log("[V45]",s);
+}
+
+function check(v,m){
+ if(!v)throw Error(m);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("status").textContent=s;
+}
+
+function stats(a){
+ let min=Infinity,max=-Infinity,sum=0,sq=0,bad=0;
+ let minAt=-1,maxAt=-1;
+
+ for(let i=0;i<a.length;i++){
+  const v=a[i];
+
+  if(!Number.isFinite(v)){
+   bad++;
+   continue;
+  }
+
+  if(v<min){min=v;minAt=i}
+  if(v>max){max=v;maxAt=i}
+
+  sum+=v;
+  sq+=v*v;
+ }
+
+ const n=a.length-bad;
+
+ return {
+  min,max,
+  mean:n?sum/n:NaN,
+  rms:n?Math.sqrt(sq/n):NaN,
+  bad,minAt,maxAt
+ };
+}
+
+function report(name,a){
+ const s=stats(a);
+
+ log("STAT | "+name+
+  " | min="+s.min+" @"+s.minAt+
+  " | max="+s.max+" @"+s.maxAt+
+  " | mean="+s.mean+
+  " | RMS="+s.rms+
+  " | NaN/Inf="+s.bad);
+
+ check(s.bad===0,name+" 存在 NaN/Inf");
+
+ return s;
+}
+
+function decodeBF16(bytes){
+ check(bytes.byteLength%2===0,"BF16 字节长度错误");
+
+ const dv=new DataView(
+  bytes.buffer,bytes.byteOffset,bytes.byteLength
+ );
+
+ const out=new Float32Array(bytes.byteLength/2);
+
+ for(let i=0;i<out.length;i++){
+  const bits=dv.getUint16(i*2,true)<<16;
+  const b=new ArrayBuffer(4);
+  const d=new DataView(b);
+
+  d.setUint32(0,bits,true);
+  out[i]=d.getFloat32(0,true);
+ }
+
+ return out;
+}
+
+function sizeOf(shape){
+ return shape.reduce((a,b)=>a*b,1);
+}
+
+async function readTensor(model,name,shape){
+ const item=model.header[name];
+
+ check(item,"缺少 Tensor："+name);
+ check(item.dtype==="BF16",
+  name+" dtype 不符合预期："+item.dtype);
+
+ check(
+  JSON.stringify(item.shape)===JSON.stringify(shape),
+  name+" Shape 不符合预期："+JSON.stringify(item.shape)
+ );
+
+ const start=model.dataStart+item.data_offsets[0];
+ const end=model.dataStart+item.data_offsets[1];
+
+ check(end>start,"Tensor 数据范围错误："+name);
+
+ const bytes=await model.reader.read(start,end-start);
+ const out=decodeBF16(bytes);
+
+ check(out.length===sizeOf(shape),
+  "Tensor 解码长度错误："+name);
+
+ return out;
+}
+
+async function readEmbedding(model){
+ const item=model.header[
+  "model.language_model.embed_tokens.weight"
+ ];
+
+ check(item,"缺少 Embedding Tensor");
+ check(item.dtype==="BF16","Embedding dtype 错误");
+ check(item.shape[1]===H,"Embedding hidden size 错误");
+
+ const out=new Float32Array(T*H);
+
+ for(let t=0;t<T;t++){
+  const id=TOKENS[t];
+
+  check(id<item.shape[0],"Token ID 越界");
+
+  const pos=model.dataStart+
+   item.data_offsets[0]+id*H*2;
+
+  const bytes=await model.reader.read(pos,H*2);
+  const row=decodeBF16(bytes);
+
+  out.set(row,t*H);
+ }
+
+ return out;
+}
+
+function analyzeWeight(name,w){
+ const s=report(name,w);
+
+ let nearZero=0;
+ let negative=0;
+ let positive=0;
+ let nearOne=0;
+ let absSum=0;
+
+ for(const v of w){
+  if(Math.abs(v)<0.01)nearZero++;
+  if(v<0)negative++;
+  if(v>0)positive++;
+  if(Math.abs(v-1)<0.1)nearOne++;
+  absSum+=Math.abs(v);
+ }
+
+ log("WEIGHT PROFILE | "+name+
+  " | negative="+negative+
+  " | positive="+positive+
+  " | nearZero(<0.01)="+nearZero+
+  " | nearOne(|x-1|<0.1)="+nearOne+
+  " | meanAbs="+(absSum/w.length));
+
+ log("WEIGHT OFFSET PROFILE | "+name+
+  " | 1+weight min="+(1+s.min)+
+  " | 1+weight max="+(1+s.max));
+
+ return s;
+}
+
+function applyNorm(x,w,offset){
+ const out=new Float32Array(x.length);
+
+ for(let t=0;t<T;t++){
+  const base=t*H;
+  let ss=0;
+
+  for(let i=0;i<H;i++){
+   const v=x[base+i];
+   ss+=v*v;
+  }
+
+  const scale=1/Math.sqrt(ss/H+EPS);
+
+  for(let i=0;i<H;i++){
+   const gamma=offset?(1+w[i]):w[i];
+   out[base+i]=x[base+i]*scale*gamma;
+  }
+ }
+
+ return out;
+}
+
+function compare(a,b,name){
+ check(a.length===b.length,"比较数组长度错误");
+
+ let maxAbs=0;
+ let maxAt=-1;
+ let sumSq=0;
+ let sumA=0;
+ let sumB=0;
+
+ for(let i=0;i<a.length;i++){
+  const d=Math.abs(a[i]-b[i]);
+
+  if(d>maxAbs){
+   maxAbs=d;
+   maxAt=i;
+  }
+
+  sumSq+=d*d;
+  sumA+=a[i]*a[i];
+  sumB+=b[i]*b[i];
+ }
+
+ const rmsDiff=Math.sqrt(sumSq/a.length);
+ const rmsA=Math.sqrt(sumA/a.length);
+ const rmsB=Math.sqrt(sumB/a.length);
+
+ log("FORMULA DIFFERENCE | "+name+
+  " | maxAbs="+maxAbs+
+  " @"+maxAt+
+  " | RMS difference="+rmsDiff+
+  " | RMS A="+rmsA+
+  " | RMS B="+rmsB);
+
+ return {maxAbs,maxAt,rmsDiff,rmsA,rmsB};
+}
+
+function channelTrace(name,a,channel){
+ const v=a[channel];
+
+ log("CHANNEL TRACE | "+name+
+  " | channel="+channel+
+  " | value="+v);
+}
+
+function tokenTrace(name,a){
+ const base=0;
+
+ channelTrace(name,a.subarray(base,base+H),425);
+}
+
+async function run(){
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+ lines=[];
+ $("log").textContent="";
+
+ try{
+  log("========== DREAMLITE V45 ==========");
+
+  check(window.isSecureContext,"需要 HTTPS 安全上下文");
+  check(navigator.gpu,"WebGPU 不可用");
+  check(window.indexedDB,"IndexedDB 不可用");
+
+  log("PASS | Secure Context");
+  log("PASS | WebGPU API");
+  log("PASS | IndexedDB API");
+
+  runtime=new WebGPURuntime();
+  const init=await runtime.init();
+
+  check(init.success,"Runtime 初始化失败");
+
+  log("PASS | Runtime 初始化");
+  log("模型文件："+init.files);
+  log("模型分块："+init.chunks);
+  log("GPU maxBufferSize："+init.limits.maxBufferSize);
+  log("GPU maxStorageBufferBindingSize："+init.limits.maxStorageBufferBindingSize);
+
+  progress(5,"读取模型 Header");
+
+  const model=await runtime.readHeader(
+   "text_encoder/model.safetensors"
+  );
+
+  check(model,"Safetensors Header 读取失败");
+
+  log("PASS | Safetensors Header");
+  log("Tensor 数量："+model.tensorCount);
+
+  progress(10,"读取真实 Embedding");
+
+  const embedding=await readEmbedding(model);
+
+  report("Real Embedding",embedding);
+
+  const firstNormName=
+   "model.language_model.layers.0.input_layernorm.weight";
+
+  const firstNorm=await readTensor(
+   model,firstNormName,[H]
+  );
+
+  analyzeWeight(firstNormName,firstNorm);
+
+  log("========== LAYER 0 REAL INPUT TEST ==========");
+
+  const formulaA=applyNorm(embedding,firstNorm,false);
+  const formulaB=applyNorm(embedding,firstNorm,true);
+
+  const sa=report(
+   "FORMULA A | x * scale * weight",
+   formulaA
+  );
+
+  const sb=report(
+   "FORMULA B | x * scale * (1+weight)",
+   formulaB
+  );
+
+  compare(formulaA,formulaB,"Layer 0 Input RMSNorm");
+
+  const aToken0=formulaA.subarray(0,H);
+  const bToken0=formulaB.subarray(0,H);
+
+  tokenTrace("Formula A Token0",aToken0);
+  tokenTrace("Formula B Token0",bToken0);
+
+  log("FORMULA A Channel425="+aToken0[425]);
+  log("FORMULA B Channel425="+bToken0[425]);
+
+  progress(20,"检查 28 层归一化权重");
+
+  let total=0;
+  let negativeWeights=0;
+  let nearZeroWeights=0;
+  let nearOneWeights=0;
+
+  const records=[];
+
+  for(let layer=0;layer<28;layer++){
+   const names=[
+    "model.language_model.layers."+layer+
+    ".input_layernorm.weight",
+
+    "model.language_model.layers."+layer+
+    ".post_attention_layernorm.weight"
+   ];
+
+   for(const name of names){
+    const w=await readTensor(model,name,[H]);
+    const s=analyzeWeight(name,w);
+
+    let neg=0;
+    let zero=0;
+    let one=0;
+
+    for(const v of w){
+     if(v<0)neg++;
+     if(Math.abs(v)<0.01)zero++;
+     if(Math.abs(v-1)<0.1)one++;
+    }
+
+    negativeWeights+=neg;
+    nearZeroWeights+=zero;
+    nearOneWeights+=one;
+    total+=w.length;
+
+    records.push({
+     name,
+     min:s.min,
+     max:s.max,
+     mean:s.mean,
+     rms:s.rms,
+     negative:neg,
+     nearZero:zero,
+     nearOne:one
+    });
+   }
+
+   progress(
+    20+Math.round((layer+1)/28*75),
+    "检查第 "+(layer+1)+" / 28 层"
+   );
+
+   await new Promise(r=>setTimeout(r,0));
+  }
+
+  log("========== GLOBAL NORM WEIGHT SUMMARY ==========");
+  log("检查 Tensor 数量："+records.length);
+  log("检查权重元素："+total);
+  log("负数权重总数："+negativeWeights);
+  log("接近零权重总数："+nearZeroWeights);
+  log("接近 1 权重总数："+nearOneWeights);
+
+  for(const r of records){
+   log("LAYER SUMMARY | "+r.name+
+    " | min="+r.min+
+    " | max="+r.max+
+    " | mean="+r.mean+
+    " | RMS="+r.rms+
+    " | negative="+r.negative+
+    " | nearZero="+r.nearZero+
+    " | nearOne="+r.nearOne);
+  }
+
+  log("========== CHANNEL 425 CROSS LAYER ==========");
+
+  for(let layer=0;layer<28;layer++){
+   const names=[
+    "model.language_model.layers."+layer+
+    ".input_layernorm.weight",
+
+    "model.language_model.layers."+layer+
+    ".post_attention_layernorm.weight"
+   ];
+
+   for(const name of names){
+    const w=await readTensor(model,name,[H]);
+
+    log("CHANNEL425 | "+name+
+     " | rawWeight="+w[425]+
+     " | offsetWeight="+(1+w[425]));
+   }
+  }
+
+  log("========== V45 FINISHED ==========");
+  log("PASS | 28 层归一化权重读取完成");
+  log("PASS | 双公式真实 Embedding 对照完成");
+  log("PASS | Channel 425 跨层权重检查完成");
+  log("注意：权重分布不能单独证明模型使用哪种公式");
+  log("尚未根据官方架构配置确认 RMSNorm 语义");
+  log("尚未执行完整 28 层双分支推理");
+
+  $("result").textContent=
+   "V45 完成。请复制日志。重点查看 FORMULA DIFFERENCE、"+
+   "GLOBAL NORM WEIGHT SUMMARY 和 CHANNEL425。";
+
+  progress(100,"V45 审计完成");
+
+ }catch(e){
+  log("========== V45 FAILED ==========");
+  log(e.stack||e.message||String(e));
+
+  $("status").textContent="运行中断";
+  $("result").textContent="错误："+e.message;
+
+ }finally{
+  if(runtime){
+   try{runtime.destroy()}catch(e){}
+   runtime=null;
+  }
+
+  busy=false;
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText(lines.join("\n"));
+  $("result").textContent="完整日志已复制";
+ }catch(e){
+  $("result").textContent="复制失败："+e.message;
+ }
+});
+</script>
+</body>
+</html>
