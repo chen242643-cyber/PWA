@@ -327,7 +327,6 @@ updateBusy();
 async function generateImage(){
 const prompt=document.getElementById('imagePrompt').value.trim();
 const box=document.getElementById('imageResult');
-const btn=document.getElementById('imageBtn');
 
 if(!prompt)return toast('先写图片提示词');
 
@@ -422,6 +421,9 @@ navigator.serviceWorker.register('./sw.js?v=2').catch(()=>{});
 
 <!-- DreamLite Local Bridge V1.4 -->
 <script type="module" src="./engine/dreamlite-local.js?v=1.4.0"></script>
+
+<!-- DreamLite VAE Decoder V1.1 -->
+<script type="module" src="./engine/dreamlite-vae-decoder.js?v=1.1.0"></script>
 
 </body>
 </html>
