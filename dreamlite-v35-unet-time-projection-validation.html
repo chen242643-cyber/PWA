@@ -1,0 +1,700 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V35 UNet Time Projection</title>
+<style>
+body{
+  margin:0;padding:18px;
+  background:#100f18;color:#eee;
+  font:14px -apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#ff83bd}
+button{
+  background:#a78bfa;color:white;border:0;
+  border-radius:10px;padding:14px;width:100%;
+  font-size:15px
+}
+button:disabled{opacity:.5}
+pre{
+  white-space:pre-wrap;word-break:break-word;
+  background:#191725;padding:14px;
+  border-radius:10px;line-height:1.55;font-size:12px
+}
+small{color:#aaa}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V35</h2>
+<p>真实 UNet 时间投影层 GPU 验证</p>
+<p><small>使用已导入 IndexedDB 的模型，不重新导入。</small></p>
+
+<button id="run">开始 V35 验证</button>
+<pre id="log">等待运行...</pre>
+
+<script type="module">
+
+import WebGPURuntime from "./engine/webgpu-runtime.js";
+
+const $=id=>document.getElementById(id);
+const box=$("log");
+
+const WIDTH=1024;
+const HEIGHT=1024;
+const STEPS=4;
+const SCALE=8;
+
+function log(s=""){
+  box.textContent+=s+"\n";
+  box.scrollTop=box.scrollHeight;
+}
+
+function assert(v,m){
+  if(!v)throw new Error(m);
+}
+
+function compare(a,b,label){
+  let max=0,failed=0,nan=0;
+
+  for(let i=0;i<a.length;i++){
+    if(!Number.isFinite(a[i])||
+       !Number.isFinite(b[i])){
+      nan++;
+      failed++;
+      continue;
+    }
+
+    const d=Math.abs(a[i]-b[i]);
+    max=Math.max(max,d);
+
+    if(d>0.0002+Math.abs(b[i])*0.004){
+      failed++;
+    }
+  }
+
+  log(
+    `${label} | count=${a.length}`+
+    ` | maxAbs=${max}`+
+    ` | failed=${failed}`+
+    ` | NaN/Inf=${nan}`
+  );
+
+  return failed===0&&nan===0;
+}
+
+/* SINUSOIDAL */
+
+function sinusoidal(t,dim){
+  const half=dim/2;
+  const out=new Float32Array(dim);
+
+  for(let i=0;i<half;i++){
+    const f=Math.exp(
+      -Math.log(10000)*i/half
+    );
+    const a=t*f;
+
+    out[i]=Math.cos(a);
+    out[i+half]=Math.sin(a);
+  }
+
+  return out;
+}
+
+function cpuLinear(x,w,b,outDim,inDim){
+  const out=new Float32Array(outDim);
+
+  for(let o=0;o<outDim;o++){
+    let sum=b[o];
+    const base=o*inDim;
+
+    for(let i=0;i<inDim;i++){
+      sum+=w[base+i]*x[i];
+    }
+
+    out[o]=sum;
+  }
+
+  return out;
+}
+
+function silu(x){
+  const out=new Float32Array(x.length);
+
+  for(let i=0;i<x.length;i++){
+    out[i]=x[i]/(1+Math.exp(-x[i]));
+  }
+
+  return out;
+}
+
+/* JSON */
+
+async function readJSON(runtime,path){
+  const file=runtime.findFile(path);
+  assert(file,"找不到文件："+path);
+
+  const reader=runtime.getReader(file);
+  const size=Number(
+    file.actualSize||file.expectedSize||0
+  );
+
+  assert(size>0&&size<1024*1024,
+    "配置文件大小错误："+path);
+
+  const bytes=await reader.read(0,size);
+
+  return JSON.parse(
+    new TextDecoder().decode(bytes)
+  );
+}
+
+/* GPU BUFFER */
+
+function buffer(device,data,usage){
+  const b=device.createBuffer({
+    size:Math.max(4,Math.ceil(data.byteLength/4)*4),
+    usage:usage||(
+      GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.COPY_SRC
+    )
+  });
+
+  if(data.byteLength){
+    device.queue.writeBuffer(b,0,data);
+  }
+
+  return b;
+}
+
+/* GPU LINEAR */
+
+async function gpuLinear(
+  device,x,w,b,outDim,inDim
+){
+
+  const bx=buffer(device,x);
+  const bw=buffer(device,w);
+  const bb=buffer(device,b);
+
+  const output=device.createBuffer({
+    size:outDim*4,
+    usage:
+      GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_SRC
+  });
+
+  const read=device.createBuffer({
+    size:outDim*4,
+    usage:
+      GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.MAP_READ
+  });
+
+  const shader=`
+
+  struct Params{
+    inputDim:u32,
+    outputDim:u32,
+    pad0:u32,
+    pad1:u32
+  };
+
+  @group(0) @binding(0)
+  var<storage,read> x:array<f32>;
+
+  @group(0) @binding(1)
+  var<storage,read> w:array<f32>;
+
+  @group(0) @binding(2)
+  var<storage,read> b:array<f32>;
+
+  @group(0) @binding(3)
+  var<storage,read_write> y:array<f32>;
+
+  @group(0) @binding(4)
+  var<uniform> p:Params;
+
+  @compute @workgroup_size(64)
+  fn main(
+    @builtin(global_invocation_id) id:vec3<u32>
+  ){
+    let o=id.x;
+
+    if(o>=p.outputDim){
+      return;
+    }
+
+    var sum=b[o];
+    let base=o*p.inputDim;
+
+    for(var i=0u;i<p.inputDim;i=i+1u){
+      sum=sum+w[base+i]*x[i];
+    }
+
+    y[o]=sum;
+  }`;
+
+  const module=device.createShaderModule({
+    code:shader
+  });
+
+  const pipeline=await device.createComputePipelineAsync({
+    layout:"auto",
+    compute:{
+      module,
+      entryPoint:"main"
+    }
+  });
+
+  const params=buffer(
+    device,
+    new Uint32Array([inDim,outDim,0,0]),
+    GPUBufferUsage.UNIFORM|
+    GPUBufferUsage.COPY_DST
+  );
+
+  const group=device.createBindGroup({
+    layout:pipeline.getBindGroupLayout(0),
+    entries:[
+      {binding:0,resource:{buffer:bx}},
+      {binding:1,resource:{buffer:bw}},
+      {binding:2,resource:{buffer:bb}},
+      {binding:3,resource:{buffer:output}},
+      {binding:4,resource:{buffer:params}}
+    ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,group);
+  pass.dispatchWorkgroups(
+    Math.ceil(outDim/64)
+  );
+
+  pass.end();
+
+  encoder.copyBufferToBuffer(
+    output,0,read,0,outDim*4
+  );
+
+  device.queue.submit([encoder.finish()]);
+  await device.queue.onSubmittedWorkDone();
+
+  await read.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(
+    read.getMappedRange().slice(0)
+  );
+
+  read.unmap();
+
+  [bx,bw,bb,output,read,params]
+    .forEach(v=>v.destroy());
+
+  return result;
+}
+
+/* READ REAL TENSOR */
+
+async function tensor(runtime,name){
+  const t=await runtime.readTensor(
+    "unet/diffusion_pytorch_model.safetensors",
+    name
+  );
+
+  assert(t.dtype==="BF16",
+    "权重类型异常："+name);
+
+  assert(t.data instanceof Float32Array,
+    "Tensor 解码类型错误："+name);
+
+  log(
+    `PASS | ${name} | BF16 | shape=${JSON.stringify(t.shape)}`
+  );
+
+  return t;
+}
+
+/* LOAD EMBEDDING BRANCH */
+
+async function branch(runtime,prefix,input){
+
+  const w1=await tensor(
+    runtime,`${prefix}.linear_1.weight`
+  );
+
+  const b1=await tensor(
+    runtime,`${prefix}.linear_1.bias`
+  );
+
+  const w2=await tensor(
+    runtime,`${prefix}.linear_2.weight`
+  );
+
+  const b2=await tensor(
+    runtime,`${prefix}.linear_2.bias`
+  );
+
+  assert(w1.shape[0]===1024,
+    prefix+" Linear1 输出维度错误");
+
+  assert(w1.shape[1]===input.length,
+    prefix+" Linear1 输入维度错误");
+
+  assert(w2.shape[0]===1024&&w2.shape[1]===1024,
+    prefix+" Linear2 维度错误");
+
+  const a=await gpuLinear(
+    runtime.device,input,w1.data,b1.data,
+    1024,input.length
+  );
+
+  const ac=cpuLinear(
+    input,w1.data,b1.data,
+    1024,input.length
+  );
+
+  assert(compare(a,ac,prefix+" Linear1"),
+    prefix+" Linear1 对照失败");
+
+  const ag=silu(a);
+  const agc=silu(ac);
+
+  const c=await gpuLinear(
+    runtime.device,ag,w2.data,b2.data,
+    1024,1024
+  );
+
+  const cc=cpuLinear(
+    agc,w2.data,b2.data,
+    1024,1024
+  );
+
+  assert(compare(c,cc,prefix+" Linear2"),
+    prefix+" Linear2 对照失败");
+
+  return c;
+}
+
+/* SCHEDULER */
+
+function schedule(config){
+
+  assert(config.use_dynamic_shifting===true,
+    "Dynamic shifting 未启用");
+
+  assert(config.time_shift_type==="exponential",
+    "不支持的 Scheduler 类型");
+
+  const latentW=WIDTH/SCALE;
+  const latentH=HEIGHT/SCALE;
+  const seq=latentW*latentH/4;
+
+  const m=
+    (config.max_shift-config.base_shift)/
+    (config.max_image_seq_len-config.base_image_seq_len);
+
+  const b=
+    config.base_shift-m*config.base_image_seq_len;
+
+  const mu=seq*m+b;
+  const expMu=Math.exp(mu);
+
+  const sigmas=[];
+  const timesteps=[];
+
+  for(let i=0;i<STEPS;i++){
+
+    const f=i/(STEPS-1);
+
+    const raw=Math.fround(
+      1+(1/STEPS-1)*f
+    );
+
+    const shifted=Math.fround(
+      expMu/(expMu+(1/raw-1))
+    );
+
+    sigmas.push(shifted);
+
+    timesteps.push(
+      Math.fround(
+        shifted*config.num_train_timesteps
+      )
+    );
+  }
+
+  return {mu,sigmas,timesteps};
+}
+
+/* FIND FIRST REAL UNET PROJECTION */
+
+function findFirstProjection(header){
+
+  const names=Object.keys(header);
+
+  const weights=names.filter(name=>
+    /^down_blocks\.0\.resnets\.0\.time_emb_proj\.weight$/
+      .test(name)
+  );
+
+  assert(weights.length===1,
+    "找不到第一层 DownBlock ResNet time_emb_proj.weight");
+
+  const weightName=weights[0];
+
+  const biasName=weightName.replace(
+    ".weight",".bias"
+  );
+
+  assert(header[biasName],
+    "找不到对应 time_emb_proj.bias");
+
+  return {
+    weightName,
+    biasName,
+    weight:header[weightName],
+    bias:header[biasName]
+  };
+}
+
+/* MAIN */
+
+async function run(){
+
+  $("run").disabled=true;
+  box.textContent="";
+
+  let runtime=null;
+
+  try{
+
+    log("========== DREAMLITE V35 ==========");
+
+    assert(window.isSecureContext,
+      "必须使用 HTTPS");
+
+    log("PASS | Secure Context");
+
+    assert(navigator.gpu,
+      "WebGPU 不可用");
+
+    log("PASS | WebGPU API");
+
+    runtime=new WebGPURuntime();
+
+    const init=await runtime.init();
+
+    log("PASS | IndexedDB");
+    log("PASS | GPU Device");
+
+    log("模型文件："+init.files);
+    log("模型分块："+init.chunks);
+
+    /* Scheduler */
+
+    const config=await readJSON(
+      runtime,
+      "scheduler/scheduler_config.json"
+    );
+
+    const sch=schedule(config);
+
+    log("");
+    log("========== SCHEDULER ==========");
+
+    log("Dynamic mu："+sch.mu);
+    log("Sigmas："+JSON.stringify(sch.sigmas));
+    log("Timesteps："+JSON.stringify(sch.timesteps));
+
+    log("PASS | Dynamic Scheduler");
+
+    /* Real embedding */
+
+    const timestep=sch.timesteps[0];
+
+    const timeInput=sinusoidal(timestep,256);
+    const addInput=new Float32Array(512);
+
+    addInput.set(sinusoidal(WIDTH,256),0);
+    addInput.set(sinusoidal(HEIGHT,256),256);
+
+    log("");
+    log("========== TIME EMBEDDING ==========");
+
+    const timeOut=await branch(
+      runtime,"time_embedding",timeInput
+    );
+
+    log("PASS | Time Embedding 1024");
+
+    log("");
+    log("========== ADD EMBEDDING ==========");
+
+    const addOut=await branch(
+      runtime,"add_embedding",addInput
+    );
+
+    log("PASS | Add Embedding 1024");
+
+    /* Merge */
+
+    const merged=new Float32Array(1024);
+
+    for(let i=0;i<1024;i++){
+      merged[i]=timeOut[i]+addOut[i];
+    }
+
+    assert(
+      Array.from(merged).every(Number.isFinite),
+      "合并 Embedding 存在 NaN/Inf"
+    );
+
+    log("PASS | Merge Embedding [1,1024]");
+
+    /* Read actual UNet Header */
+
+    log("");
+    log("========== REAL UNET PROJECTION ==========");
+
+    const model=await runtime.readHeader(
+      "unet/diffusion_pytorch_model.safetensors"
+    );
+
+    const projection=findFirstProjection(
+      model.header
+    );
+
+    log("找到真实 UNet 权重：");
+    log(projection.weightName);
+    log(projection.biasName);
+
+    const inputDim=projection.weight.shape[1];
+    const outputDim=projection.weight.shape[0];
+
+    assert(inputDim===1024,
+      "UNet 时间投影输入维度不是1024");
+
+    assert(outputDim>0&&outputDim<=4096,
+      "UNet 时间投影输出维度异常");
+
+    assert(
+      projection.bias.shape[0]===outputDim,
+      "UNet 时间投影 Bias 维度错误"
+    );
+
+    log(
+      "PASS | UNet time_emb_proj shape "+
+      JSON.stringify(projection.weight.shape)
+    );
+
+    /* Read real BF16 weights */
+
+    const w=await tensor(
+      runtime,projection.weightName
+    );
+
+    const b=await tensor(
+      runtime,projection.biasName
+    );
+
+    /* Resnet applies SiLU before time_emb_proj */
+
+    const activated=silu(merged);
+
+    log("PASS | ResNet time activation SiLU");
+
+    /* CPU reference */
+
+    log("");
+    log("========== CPU REFERENCE ==========");
+
+    const cpu=cpuLinear(
+      activated,
+      w.data,
+      b.data,
+      outputDim,
+      inputDim
+    );
+
+    log("PASS | CPU UNet time projection");
+
+    /* Real GPU projection */
+
+    log("");
+    log("========== GPU UNET PROJECTION ==========");
+
+    const gpu=await gpuLinear(
+      runtime.device,
+      activated,
+      w.data,
+      b.data,
+      outputDim,
+      inputDim
+    );
+
+    assert(
+      compare(
+        gpu,cpu,
+        "真实 UNet time_emb_proj GPU/CPU"
+      ),
+      "UNet 时间投影 GPU/CPU 不一致"
+    );
+
+    assert(
+      Array.from(gpu).every(Number.isFinite),
+      "UNet 时间投影出现 NaN/Inf"
+    );
+
+    log("PASS | Real UNet GPU Projection");
+
+    log("");
+    log("========== V35 FINAL SUMMARY ==========");
+
+    log("Scheduler：PASS");
+    log("Time Embedding：1024");
+    log("Add Embedding：1024");
+    log("Merged Embedding：1024");
+    log("UNet projection input："+inputDim);
+    log("UNet projection output："+outputDim);
+    log("UNet projection GPU：PASS");
+    log("GPU / CPU comparison：PASS");
+    log("NaN / Inf：0");
+
+    log("");
+    log("PASS | DREAMLITE V35");
+
+    log("");
+    log("说明：");
+    log("本版本执行了真实 UNet 第一层 ResNet 时间投影权重。");
+    log("已经把真实双分支 Embedding 输入 UNet time_emb_proj。");
+    log("GPU 中间结果使用 CPU 对照验证。");
+    log("尚未执行完整 ResNet、卷积、Attention、UNet 或 VAE。");
+
+  }catch(e){
+
+    log("");
+    log("========== VALIDATION FAILED ==========");
+    log(e.stack||e.message||String(e));
+
+  }finally{
+
+    if(runtime){
+      try{runtime.destroy();}catch(e){}
+    }
+
+    $("run").disabled=false;
+  }
+}
+
+$("run").addEventListener("click",run);
+
+</script>
+</body>
+</html>
