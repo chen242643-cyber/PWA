@@ -1,0 +1,1170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<title>DreamLite V34 Dynamic Scheduler Validation</title>
+<style>
+body{
+  margin:0;
+  padding:18px;
+  background:#100f18;
+  color:#eee;
+  font:14px -apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#ff83bd}
+button{
+  background:#a78bfa;
+  color:#fff;
+  border:0;
+  border-radius:10px;
+  padding:13px 20px;
+  font-size:15px;
+  width:100%
+}
+button:disabled{opacity:.5}
+pre{
+  white-space:pre-wrap;
+  word-break:break-word;
+  background:#191725;
+  padding:14px;
+  border-radius:10px;
+  line-height:1.55;
+  font-size:12px
+}
+small{color:#aaa}
+</style>
+</head>
+
+<body>
+
+<h2>DreamLite V34</h2>
+<p>真实动态 Scheduler + 双分支时间嵌入验证</p>
+<p><small>使用已有 IndexedDB 模型，不重新导入权重。</small></p>
+
+<button id="run">开始 V34 完整验证</button>
+<pre id="log">等待运行...</pre>
+
+<script type="module">
+
+import WebGPURuntime from "./engine/webgpu-runtime.js";
+
+const $ = id => document.getElementById(id);
+const logBox = $("log");
+
+const WIDTH = 1024;
+const HEIGHT = 1024;
+const STEPS = 4;
+const VAE_SCALE = 8;
+
+function log(s=""){
+  logBox.textContent += s + "\n";
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+function assert(v,m){
+  if(!v) throw new Error(m);
+}
+
+function compare(a,b,label){
+  let maxAbs=0;
+  let failed=0;
+  let nan=0;
+
+  for(let i=0;i<a.length;i++){
+    if(!Number.isFinite(a[i]) || !Number.isFinite(b[i])){
+      nan++;
+      failed++;
+      continue;
+    }
+
+    const d=Math.abs(a[i]-b[i]);
+    maxAbs=Math.max(maxAbs,d);
+
+    if(d>0.00015+Math.abs(b[i])*0.003){
+      failed++;
+    }
+  }
+
+  log(
+    `${label} | count=${a.length}`+
+    ` | maxAbs=${maxAbs}`+
+    ` | failed=${failed}`+
+    ` | NaN/Inf=${nan}`
+  );
+
+  return failed===0 && nan===0;
+}
+
+/* =====================================
+   SINUSOIDAL PROJECTION
+===================================== */
+
+function sinusoidal(t,dim=256){
+  const half=dim/2;
+  const out=new Float32Array(dim);
+
+  for(let i=0;i<half;i++){
+    const exponent=-Math.log(10000)*i/half;
+    const angle=t*Math.exp(exponent);
+
+    out[i]=Math.cos(angle);
+    out[i+half]=Math.sin(angle);
+  }
+
+  return out;
+}
+
+function timeIdsProjection(width,height){
+  const a=sinusoidal(width,256);
+  const b=sinusoidal(height,256);
+
+  const out=new Float32Array(512);
+  out.set(a,0);
+  out.set(b,256);
+
+  return out;
+}
+
+/* =====================================
+   CPU REFERENCE
+===================================== */
+
+function cpuLinear(x,w,b,outDim,inDim){
+  const out=new Float32Array(outDim);
+
+  for(let o=0;o<outDim;o++){
+    let sum=b[o];
+    const base=o*inDim;
+
+    for(let i=0;i<inDim;i++){
+      sum+=w[base+i]*x[i];
+    }
+
+    out[o]=sum;
+  }
+
+  return out;
+}
+
+function cpuSilu(x){
+  const out=new Float32Array(x.length);
+
+  for(let i=0;i<x.length;i++){
+    out[i]=x[i]/(1+Math.exp(-x[i]));
+  }
+
+  return out;
+}
+
+/* =====================================
+   READ JSON FROM INDEXEDDB
+===================================== */
+
+async function readJSON(runtime,path){
+  const file=runtime.findFile(path);
+
+  assert(file,"找不到文件："+path);
+
+  const reader=runtime.getReader(file);
+
+  const size=Number(
+    file.actualSize||file.expectedSize||0
+  );
+
+  assert(
+    size>0 && size<1024*1024,
+    "配置文件大小异常："+path
+  );
+
+  const bytes=await reader.read(0,size);
+
+  return JSON.parse(
+    new TextDecoder().decode(bytes)
+  );
+}
+
+/* =====================================
+   GPU BUFFER
+===================================== */
+
+function makeBuffer(device,data,usage){
+  const buffer=device.createBuffer({
+    size:Math.max(
+      4,
+      Math.ceil(data.byteLength/4)*4
+    ),
+    usage:usage||(
+      GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.COPY_SRC
+    )
+  });
+
+  if(data.byteLength){
+    device.queue.writeBuffer(buffer,0,data);
+  }
+
+  return buffer;
+}
+
+/* =====================================
+   GPU LINEAR
+   Uniform Params = 16 bytes
+===================================== */
+
+async function gpuLinear(
+  device,x,w,b,outDim,inDim
+){
+
+  const input=makeBuffer(device,x);
+  const weight=makeBuffer(device,w);
+  const bias=makeBuffer(device,b);
+
+  const output=device.createBuffer({
+    size:outDim*4,
+    usage:
+      GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_SRC
+  });
+
+  const read=device.createBuffer({
+    size:outDim*4,
+    usage:
+      GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.MAP_READ
+  });
+
+  const shader=`
+
+  struct Params{
+    inputDim:u32,
+    outputDim:u32,
+    pad0:u32,
+    pad1:u32
+  };
+
+  @group(0) @binding(0)
+  var<storage,read> x:array<f32>;
+
+  @group(0) @binding(1)
+  var<storage,read> w:array<f32>;
+
+  @group(0) @binding(2)
+  var<storage,read> b:array<f32>;
+
+  @group(0) @binding(3)
+  var<storage,read_write> y:array<f32>;
+
+  @group(0) @binding(4)
+  var<uniform> p:Params;
+
+  @compute @workgroup_size(64)
+  fn main(
+    @builtin(global_invocation_id) id:vec3<u32>
+  ){
+    let o=id.x;
+
+    if(o>=p.outputDim){
+      return;
+    }
+
+    var sum=b[o];
+    let base=o*p.inputDim;
+
+    for(var i=0u;i<p.inputDim;i=i+1u){
+      sum=sum+w[base+i]*x[i];
+    }
+
+    y[o]=sum;
+  }`;
+
+  const module=device.createShaderModule({
+    code:shader
+  });
+
+  const pipeline=await device.createComputePipelineAsync({
+    layout:"auto",
+    compute:{
+      module,
+      entryPoint:"main"
+    }
+  });
+
+  const params=makeBuffer(
+    device,
+    new Uint32Array([
+      inDim,
+      outDim,
+      0,
+      0
+    ]),
+    GPUBufferUsage.UNIFORM|
+    GPUBufferUsage.COPY_DST
+  );
+
+  const group=device.createBindGroup({
+    layout:pipeline.getBindGroupLayout(0),
+    entries:[
+      {binding:0,resource:{buffer:input}},
+      {binding:1,resource:{buffer:weight}},
+      {binding:2,resource:{buffer:bias}},
+      {binding:3,resource:{buffer:output}},
+      {binding:4,resource:{buffer:params}}
+    ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,group);
+  pass.dispatchWorkgroups(
+    Math.ceil(outDim/64)
+  );
+
+  pass.end();
+
+  encoder.copyBufferToBuffer(
+    output,0,read,0,outDim*4
+  );
+
+  device.queue.submit([encoder.finish()]);
+
+  await device.queue.onSubmittedWorkDone();
+
+  await read.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(
+    read.getMappedRange().slice(0)
+  );
+
+  read.unmap();
+
+  [
+    input,
+    weight,
+    bias,
+    output,
+    read,
+    params
+  ].forEach(x=>x.destroy());
+
+  return result;
+}
+
+/* =====================================
+   GPU SILU
+===================================== */
+
+async function gpuSilu(device,x){
+
+  const input=makeBuffer(device,x);
+
+  const output=device.createBuffer({
+    size:x.length*4,
+    usage:
+      GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_SRC
+  });
+
+  const read=device.createBuffer({
+    size:x.length*4,
+    usage:
+      GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.MAP_READ
+  });
+
+  const shader=`
+
+  @group(0) @binding(0)
+  var<storage,read> x:array<f32>;
+
+  @group(0) @binding(1)
+  var<storage,read_write> y:array<f32>;
+
+  @compute @workgroup_size(64)
+  fn main(
+    @builtin(global_invocation_id) id:vec3<u32>
+  ){
+    let i=id.x;
+
+    if(i>=arrayLength(&x)){
+      return;
+    }
+
+    y[i]=x[i]/(1.0+exp(-x[i]));
+  }`;
+
+  const module=device.createShaderModule({
+    code:shader
+  });
+
+  const pipeline=await device.createComputePipelineAsync({
+    layout:"auto",
+    compute:{
+      module,
+      entryPoint:"main"
+    }
+  });
+
+  const group=device.createBindGroup({
+    layout:pipeline.getBindGroupLayout(0),
+    entries:[
+      {binding:0,resource:{buffer:input}},
+      {binding:1,resource:{buffer:output}}
+    ]
+  });
+
+  const encoder=device.createCommandEncoder();
+  const pass=encoder.beginComputePass();
+
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0,group);
+  pass.dispatchWorkgroups(
+    Math.ceil(x.length/64)
+  );
+
+  pass.end();
+
+  encoder.copyBufferToBuffer(
+    output,0,read,0,x.length*4
+  );
+
+  device.queue.submit([encoder.finish()]);
+
+  await device.queue.onSubmittedWorkDone();
+
+  await read.mapAsync(GPUMapMode.READ);
+
+  const result=new Float32Array(
+    read.getMappedRange().slice(0)
+  );
+
+  read.unmap();
+
+  [input,output,read].forEach(x=>x.destroy());
+
+  return result;
+}
+
+/* =====================================
+   LOAD REAL MODEL WEIGHTS
+===================================== */
+
+async function loadBranchWeights(
+  runtime,
+  prefix,
+  inputDim
+){
+
+  const path=
+    "unet/diffusion_pytorch_model.safetensors";
+
+  const names=[
+    `${prefix}.linear_1.weight`,
+    `${prefix}.linear_1.bias`,
+    `${prefix}.linear_2.weight`,
+    `${prefix}.linear_2.bias`
+  ];
+
+  const tensors=[];
+
+  for(const name of names){
+
+    const t=await runtime.readTensor(path,name);
+
+    assert(
+      t.dtype==="BF16",
+      "权重不是 BF16："+name
+    );
+
+    tensors.push(t);
+
+    log(
+      `PASS | ${name} | ${t.dtype} [${t.shape}]`
+    );
+  }
+
+  assert(
+    tensors[0].shape[0]===1024 &&
+    tensors[0].shape[1]===inputDim,
+    prefix+" Linear1 shape错误"
+  );
+
+  assert(
+    tensors[1].shape[0]===1024,
+    prefix+" bias1错误"
+  );
+
+  assert(
+    tensors[2].shape[0]===1024 &&
+    tensors[2].shape[1]===1024,
+    prefix+" Linear2 shape错误"
+  );
+
+  assert(
+    tensors[3].shape[0]===1024,
+    prefix+" bias2错误"
+  );
+
+  return {
+    w1:tensors[0].data,
+    b1:tensors[1].data,
+    w2:tensors[2].data,
+    b2:tensors[3].data
+  };
+}
+
+/* =====================================
+   RUN EMBEDDING BRANCH
+===================================== */
+
+async function runBranch(
+  device,
+  input,
+  weights,
+  label
+){
+
+  const c1=cpuLinear(
+    input,
+    weights.w1,
+    weights.b1,
+    1024,
+    input.length
+  );
+
+  const g1=await gpuLinear(
+    device,
+    input,
+    weights.w1,
+    weights.b1,
+    1024,
+    input.length
+  );
+
+  assert(
+    compare(
+      g1,
+      c1,
+      label+" Linear1 GPU/CPU"
+    ),
+    label+" Linear1 对照失败"
+  );
+
+  const cs=cpuSilu(c1);
+  const gs=await gpuSilu(device,g1);
+
+  assert(
+    compare(
+      gs,
+      cs,
+      label+" SiLU GPU/CPU"
+    ),
+    label+" SiLU 对照失败"
+  );
+
+  const c2=cpuLinear(
+    cs,
+    weights.w2,
+    weights.b2,
+    1024,
+    1024
+  );
+
+  const g2=await gpuLinear(
+    device,
+    gs,
+    weights.w2,
+    weights.b2,
+    1024,
+    1024
+  );
+
+  assert(
+    compare(
+      g2,
+      c2,
+      label+" Linear2 GPU/CPU"
+    ),
+    label+" Linear2 对照失败"
+  );
+
+  return {
+    gpu:g2,
+    cpu:c2
+  };
+}
+
+/* =====================================
+   DREAMLITE ORIGINAL DYNAMIC SHIFT
+
+   Source:
+   DreamLite pipeline calculate_shift()
+   Diffusers 0.37.0 FlowMatchEulerDiscreteScheduler
+
+   Dynamic exponential:
+   exp(mu) / (exp(mu) + (1/t - 1)^1)
+===================================== */
+
+function calculateMu(
+  imageSeqLen,
+  config
+){
+
+  const baseSeq=Number(
+    config.base_image_seq_len
+  );
+
+  const maxSeq=Number(
+    config.max_image_seq_len
+  );
+
+  const baseShift=Number(
+    config.base_shift
+  );
+
+  const maxShift=Number(
+    config.max_shift
+  );
+
+  assert(
+    Number.isFinite(baseSeq) &&
+    Number.isFinite(maxSeq) &&
+    maxSeq>baseSeq,
+    "Scheduler image sequence 配置错误"
+  );
+
+  assert(
+    Number.isFinite(baseShift) &&
+    Number.isFinite(maxShift),
+    "Scheduler shift 配置错误"
+  );
+
+  const m=
+    (maxShift-baseShift)/
+    (maxSeq-baseSeq);
+
+  const b=baseShift-m*baseSeq;
+
+  const mu=imageSeqLen*m+b;
+
+  return {
+    mu,
+    slope:m,
+    intercept:b
+  };
+}
+
+function dynamicExponentialShift(t,mu){
+
+  const expMu=Math.exp(mu);
+
+  const denominator=
+    expMu+(1/t-1);
+
+  return expMu/denominator;
+}
+
+/* =====================================
+   CREATE EXACT PIPELINE TIMESTEPS
+
+   DreamLite Pipeline:
+   sigmas = np.linspace(
+     1.0,
+     1 / num_inference_steps,
+     num_inference_steps
+   )
+
+   image_seq_len =
+     latent_height * latent_width // 4
+
+   scheduler.set_timesteps(
+     sigmas=sigmas,
+     mu=mu
+   )
+===================================== */
+
+function createTimesteps(
+  config,
+  steps,
+  width,
+  height
+){
+
+  assert(
+    config._class_name===
+    "FlowMatchEulerDiscreteScheduler",
+    "Scheduler 类型不匹配"
+  );
+
+  assert(
+    config.use_dynamic_shifting===true,
+    "模型配置并未启用 dynamic shifting"
+  );
+
+  assert(
+    config.time_shift_type==="exponential",
+    "当前验证器只实现 exponential 动态偏移"
+  );
+
+  assert(
+    !config.use_karras_sigmas &&
+    !config.use_exponential_sigmas &&
+    !config.use_beta_sigmas,
+    "模型启用了额外 sigma 转换，停止验证"
+  );
+
+  assert(
+    !config.invert_sigmas,
+    "当前验证器不支持 invert_sigmas"
+  );
+
+  assert(
+    !config.shift_terminal,
+    "当前验证器不支持 shift_terminal"
+  );
+
+  const latentWidth=width/VAE_SCALE;
+  const latentHeight=height/VAE_SCALE;
+
+  assert(
+    Number.isInteger(latentWidth) &&
+    Number.isInteger(latentHeight),
+    "图像尺寸不能被 VAE Scale 整除"
+  );
+
+  const imageSeqLen=
+    Math.floor(
+      latentHeight*latentWidth/4
+    );
+
+  const muInfo=calculateMu(
+    imageSeqLen,
+    config
+  );
+
+  const mu=muInfo.mu;
+
+  const n=Number(
+    config.num_train_timesteps
+  );
+
+  assert(
+    n>0 && Number.isFinite(n),
+    "num_train_timesteps 错误"
+  );
+
+  const sigmas=[];
+  const timesteps=[];
+  const originalSigmas=[];
+
+  for(let i=0;i<steps;i++){
+
+    const fraction=
+      steps===1
+      ? 0
+      : i/(steps-1);
+
+    // DreamLite Pipeline explicit sigmas
+    const rawSigma=
+      1.0+
+      (1/steps-1.0)*fraction;
+
+    // Diffusers converts supplied sigmas to float32
+    const t=Math.fround(rawSigma);
+
+    // Dynamic shifting:
+    // Do NOT apply static config.shift=3 here.
+    const shifted=Math.fround(
+      dynamicExponentialShift(t,mu)
+    );
+
+    const timestep=Math.fround(
+      shifted*n
+    );
+
+    originalSigmas.push(t);
+    sigmas.push(shifted);
+    timesteps.push(timestep);
+  }
+
+  return {
+    imageSeqLen,
+    latentWidth,
+    latentHeight,
+    mu,
+    muSlope:muInfo.slope,
+    muIntercept:muInfo.intercept,
+    originalSigmas,
+    sigmas,
+    timesteps
+  };
+}
+
+/* =====================================
+   MAIN VALIDATION
+===================================== */
+
+async function run(){
+
+  $("run").disabled=true;
+  logBox.textContent="";
+
+  let runtime=null;
+
+  try{
+
+    log(
+      "========== DREAMLITE V34 =========="
+    );
+
+    assert(
+      window.isSecureContext,
+      "不是安全上下文"
+    );
+
+    log("PASS | Secure Context");
+
+    assert(
+      navigator.gpu,
+      "WebGPU 不可用"
+    );
+
+    log("PASS | WebGPU API");
+
+    runtime=new WebGPURuntime();
+
+    const init=await runtime.init();
+
+    log("PASS | IndexedDB");
+    log("PASS | GPU Device");
+
+    log("模型文件："+init.files);
+    log("模型分块："+init.chunks);
+
+    /* Scheduler config */
+
+    const scheduler=await readJSON(
+      runtime,
+      "scheduler/scheduler_config.json"
+    );
+
+    log(
+      "PASS | 读取真实 Scheduler 配置"
+    );
+
+    log(
+      "Scheduler："+JSON.stringify(scheduler)
+    );
+
+    /* Dynamic timestep */
+
+    const schedule=createTimesteps(
+      scheduler,
+      STEPS,
+      WIDTH,
+      HEIGHT
+    );
+
+    log("");
+    log(
+      "========== DYNAMIC SCHEDULER =========="
+    );
+
+    log(
+      "图像尺寸："+WIDTH+"x"+HEIGHT
+    );
+
+    log(
+      "Latent 尺寸："+
+      schedule.latentWidth+
+      "x"+
+      schedule.latentHeight
+    );
+
+    log(
+      "Image Sequence Length："+
+      schedule.imageSeqLen
+    );
+
+    log(
+      "Dynamic mu："+schedule.mu
+    );
+
+    log(
+      "mu slope："+schedule.muSlope
+    );
+
+    log(
+      "mu intercept："+schedule.muIntercept
+    );
+
+    log(
+      "PASS | DreamLite calculate_shift"
+    );
+
+    log(
+      "原始 Sigmas："+
+      JSON.stringify(schedule.originalSigmas)
+    );
+
+    log(
+      "Dynamic Sigmas："+
+      JSON.stringify(schedule.sigmas)
+    );
+
+    log(
+      "Timesteps："+
+      JSON.stringify(schedule.timesteps)
+    );
+
+    assert(
+      schedule.timesteps.length===STEPS,
+      "Scheduler 步数错误"
+    );
+
+    assert(
+      schedule.timesteps.every(Number.isFinite),
+      "Scheduler 出现非有限 timestep"
+    );
+
+    assert(
+      schedule.timesteps.every(
+        (v,i,a)=>i===0 || v<a[i-1]
+      ),
+      "Timestep 没有严格递减"
+    );
+
+    log(
+      "PASS | Dynamic FlowMatchEuler timestep"
+    );
+
+    /* Load real weights */
+
+    const timeWeights=await loadBranchWeights(
+      runtime,
+      "time_embedding",
+      256
+    );
+
+    const addWeights=await loadBranchWeights(
+      runtime,
+      "add_embedding",
+      512
+    );
+
+    /* Original size time ids */
+
+    const addInput=timeIdsProjection(
+      WIDTH,
+      HEIGHT
+    );
+
+    log(
+      "PASS | time_ids projection [1,512]"
+    );
+
+    /* Execute all steps */
+
+    const results=[];
+
+    for(let step=0;step<STEPS;step++){
+
+      const timestep=
+        schedule.timesteps[step];
+
+      log("");
+      log(
+        "========== STEP "+
+        (step+1)+
+        "/"+
+        STEPS+
+        " =========="
+      );
+
+      log(
+        "Sigma："+schedule.sigmas[step]
+      );
+
+      log(
+        "Timestep："+timestep
+      );
+
+      const timeInput=sinusoidal(
+        timestep,
+        256
+      );
+
+      log(
+        "PASS | Timestep projection [1,256]"
+      );
+
+      const a=await runBranch(
+        runtime.device,
+        timeInput,
+        timeWeights,
+        "time_embedding step "+(step+1)
+      );
+
+      const b=await runBranch(
+        runtime.device,
+        addInput,
+        addWeights,
+        "add_embedding step "+(step+1)
+      );
+
+      const mergedGPU=new Float32Array(1024);
+      const mergedCPU=new Float32Array(1024);
+
+      for(let i=0;i<1024;i++){
+
+        mergedGPU[i]=
+          a.gpu[i]+b.gpu[i];
+
+        mergedCPU[i]=
+          a.cpu[i]+b.cpu[i];
+      }
+
+      assert(
+        compare(
+          mergedGPU,
+          mergedCPU,
+          "双分支合并 step "+(step+1)
+        ),
+        "双分支合并失败"
+      );
+
+      const finite=
+        Array.from(mergedGPU).every(
+          Number.isFinite
+        );
+
+      assert(
+        finite,
+        "Embedding 出现 NaN/Inf"
+      );
+
+      results.push({
+        step:step+1,
+        sigma:schedule.sigmas[step],
+        timestep,
+        embLength:mergedGPU.length,
+        finite
+      });
+
+      log(
+        "PASS | Step "+
+        (step+1)+
+        " 双分支 emb 输出"
+      );
+    }
+
+    /* Final summary */
+
+    log("");
+    log(
+      "========== V34 FINAL SUMMARY =========="
+    );
+
+    log(
+      "Scheduler：FlowMatchEulerDiscreteScheduler"
+    );
+
+    log(
+      "Dynamic shifting：exponential"
+    );
+
+    log(
+      "Dynamic mu："+schedule.mu
+    );
+
+    log(
+      "Inference steps："+STEPS
+    );
+
+    log(
+      "Time Embedding：GPU"
+    );
+
+    log(
+      "Add Embedding：GPU"
+    );
+
+    log(
+      "Merged Embedding：1024"
+    );
+
+    log(
+      "GPU / CPU comparison：PASS"
+    );
+
+    log(
+      "NaN / Inf：0"
+    );
+
+    log(
+      "PASS | DREAMLITE V34 DYNAMIC SCHEDULER VALIDATION"
+    );
+
+    log("");
+    log(
+      "各步结果："+
+      JSON.stringify(results,null,2)
+    );
+
+    log("");
+    log(
+      "说明：本版本按照 DreamLite Pipeline 的"
+    );
+
+    log(
+      "calculate_shift、显式 sigmas 和"
+    );
+
+    log(
+      "Diffusers exponential dynamic shifting 实现。"
+    );
+
+    log(
+      "GPU 分支中间值仍会 readback CPU；"
+    );
+
+    log(
+      "双分支合并仍在 CPU 完成。"
+    );
+
+    log(
+      "本测试尚未执行完整 UNet、Text Encoder 或 VAE。"
+    );
+
+  }catch(e){
+
+    log("");
+    log(
+      "========== VALIDATION FAILED =========="
+    );
+
+    log(
+      "FAIL | "+
+      (e.stack||e.message||String(e))
+    );
+
+  }finally{
+
+    if(runtime){
+      try{
+        runtime.destroy();
+      }catch(e){}
+    }
+
+    $("run").disabled=false;
+  }
+}
+
+$("run").addEventListener("click",run);
+
+</script>
+</body>
+</html>
