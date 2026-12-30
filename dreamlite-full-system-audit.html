@@ -1,0 +1,1079 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite Full System Audit</title>
+<style>
+:root{
+  --bg:#100f18;
+  --panel:#1c1a29;
+  --pink:#ff83bd;
+  --violet:#a78bfa;
+  --green:#54e6a5;
+  --red:#ff667e;
+  --yellow:#ffd479;
+  --text:#f5f1fa;
+  --muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  padding:18px 14px 45px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h1{font-size:22px;color:var(--pink)}
+h2{font-size:15px;color:var(--violet)}
+.panel{
+  background:var(--panel);
+  border:1px solid #393348;
+  border-radius:14px;
+  padding:14px;
+  margin:13px 0;
+}
+.hint{
+  color:var(--muted);
+  font-size:12px;
+  line-height:1.8;
+}
+.status,#log,#result{
+  background:#090811;
+  border-radius:9px;
+  padding:12px;
+  font-size:12px;
+  line-height:1.7;
+  overflow-wrap:anywhere;
+}
+#log{
+  white-space:pre-wrap;
+  font-family:monospace;
+  max-height:60vh;
+  overflow:auto;
+}
+button{
+  width:100%;
+  padding:14px;
+  margin-top:10px;
+  border:0;
+  border-radius:10px;
+  background:var(--violet);
+  color:#171321;
+  font-size:15px;
+  font-weight:bold;
+}
+button:disabled{opacity:.4}
+#progress{
+  height:10px;
+  background:#090811;
+  border-radius:20px;
+  overflow:hidden;
+  margin-top:12px;
+}
+#bar{
+  height:100%;
+  width:0%;
+  background:linear-gradient(90deg,#a78bfa,#ff83bd);
+  transition:width .2s;
+}
+.pass{color:var(--green)}
+.fail{color:var(--red)}
+.warn{color:var(--yellow)}
+</style>
+</head>
+
+<body>
+
+<h1>DreamLite 全链路综合诊断</h1>
+
+<div class="hint">
+一次性检查本地模型、权重、Text Encoder、UNet、VAE、
+Scheduler、WebGPU 和生图接口。<br>
+使用已经导入的 IndexedDB，不重新下载模型。<br>
+不会调用在线 API，不会上传模型文件。
+</div>
+
+<div class="panel">
+<h2>诊断状态</h2>
+<div id="status" class="status">等待开始</div>
+<div id="progress"><div id="bar"></div></div>
+<button id="run">开始一次性完整诊断</button>
+</div>
+
+<div class="panel">
+<h2>综合诊断日志</h2>
+<div id="log">等待运行……</div>
+<button id="copy">复制完整诊断报告</button>
+</div>
+
+<div class="panel">
+<h2>最终结果</h2>
+<div id="result">尚未运行</div>
+</div>
+
+<script type="module">
+
+import {
+  WebGPURuntime
+} from "./engine/webgpu-runtime.js?v=17.0.0";
+
+const $ = id => document.getElementById(id);
+
+let runtime = null;
+let lines = [];
+let busy = false;
+
+const report = {
+  pass: [],
+  fail: [],
+  warn: [],
+  modules: {}
+};
+
+function log(message,type="info"){
+  const time = new Date().toLocaleTimeString();
+
+  const line = time+" | "+message;
+
+  lines.push(line);
+
+  $("log").textContent = lines.join("\n");
+  $("log").scrollTop = $("log").scrollHeight;
+
+  console.log("[DreamLite Audit]",message);
+}
+
+function pass(name,detail=""){
+  report.pass.push(name);
+  log("PASS | "+name+(detail?" | "+detail:""));
+}
+
+function fail(name,error){
+  report.fail.push(name);
+  log("FAIL | "+name+" | "+error,"fail");
+}
+
+function warn(name,detail=""){
+  report.warn.push(name);
+  log("WAIT | "+name+(detail?" | "+detail:""),"warn");
+}
+
+function check(value,message){
+  if(!value)throw new Error(message);
+}
+
+function progress(percent,message){
+  $("bar").style.width=percent+"%";
+  $("status").textContent=message;
+}
+
+function pathOf(file){
+  return String(
+    file.relativePath ||
+    file.path ||
+    file.name ||
+    ""
+  ).replace(/\\/g,"/").replace(/^\/+/,"");
+}
+
+function getSize(file){
+  return Number(
+    file.actualSize ||
+    file.expectedSize ||
+    0
+  );
+}
+
+function bytesFor(dtype){
+  const sizes={
+    F64:8,
+    F32:4,
+    F16:2,
+    BF16:2,
+    I64:8,
+    I32:4,
+    I16:2,
+    I8:1,
+    U8:1,
+    BOOL:1
+  };
+
+  return sizes[dtype] || 0;
+}
+
+function shapeCount(shape){
+  let n=1;
+
+  for(const d of shape){
+    if(!Number.isSafeInteger(d)||d<0){
+      throw new Error("非法 Tensor Shape");
+    }
+    n*=d;
+  }
+
+  return n;
+}
+
+function tensorSummary(header){
+  const entries=Object.entries(header)
+    .filter(([k])=>k!=="__metadata__");
+
+  const types={};
+  let invalid=0;
+  let totalBytes=0;
+
+  for(const [name,item] of entries){
+    try{
+      const count=shapeCount(item.shape);
+      const expected=count*bytesFor(item.dtype);
+
+      const start=Number(item.data_offsets?.[0]);
+      const end=Number(item.data_offsets?.[1]);
+
+      if(!Number.isSafeInteger(start)||
+         !Number.isSafeInteger(end)||
+         start<0||
+         end<start||
+         end-start!==expected){
+        invalid++;
+      }
+
+      totalBytes+=expected;
+      types[item.dtype]=(types[item.dtype]||0)+1;
+
+    }catch(e){
+      invalid++;
+    }
+  }
+
+  return{
+    count:entries.length,
+    types,
+    invalid,
+    totalBytes
+  };
+}
+
+function configCandidates(manifest){
+  return manifest.filter(f=>{
+    const p=f.path.toLowerCase();
+    const n=p.split("/").pop();
+
+    return p.endsWith(".json")&&(
+      n==="config.json"||
+      n==="model_index.json"||
+      n==="scheduler_config.json"||
+      n==="tokenizer_config.json"||
+      n==="processor_config.json"||
+      n==="preprocessor_config.json"||
+      n==="generation_config.json"
+    );
+  });
+}
+
+async function readConfig(file){
+  const size=getSize(file);
+
+  check(size>0,"配置文件大小无效");
+  check(size<=2*1024*1024,"配置文件超过2MB限制");
+
+  const reader=runtime.getReader(file);
+  const bytes=await reader.read(0,size);
+
+  return JSON.parse(
+    new TextDecoder("utf-8",{fatal:true}).decode(bytes)
+  );
+}
+
+function getHeaderTensor(header,pattern){
+  const keys=Object.keys(header).filter(k=>
+    k!=="__metadata__"
+  );
+
+  return keys.find(k=>pattern.test(k))||null;
+}
+
+async function inspectModel(path,label,expectedCount){
+  log("========== "+label+" ==========");
+
+  const file=runtime.findFile(path);
+
+  check(file,"找不到模型文件："+path);
+
+  const size=getSize(file);
+
+  check(size>0,"模型文件大小为零");
+
+  const reader=runtime.getReader(file);
+
+  check(reader.chunkCount>0,"模型没有可用分块");
+
+  const first=await reader.read(
+    0,
+    Math.min(64,size)
+  );
+
+  check(first.length>0,"模型开头读取失败");
+
+  const last=await reader.read(
+    Math.max(0,size-64),
+    Math.min(64,size)
+  );
+
+  check(last.length>0,"模型结尾读取失败");
+
+  const model=await runtime.readHeader(path);
+
+  const summary=tensorSummary(model.header);
+
+  check(summary.count>0,"没有 Tensor");
+
+  check(
+    summary.invalid===0,
+    "发现 "+summary.invalid+" 个异常 Tensor 数据范围"
+  );
+
+  if(expectedCount!==null){
+    check(
+      summary.count===expectedCount,
+      "Tensor 数量异常，实际 "+summary.count+
+      "，预期 "+expectedCount
+    );
+  }
+
+  const expectedDataSize=size-model.dataStart;
+
+  check(
+    summary.totalBytes<=expectedDataSize,
+    "Tensor 声明数据超出模型文件范围"
+  );
+
+  log("文件："+path);
+  log("文件大小："+size);
+  log("分块数量："+reader.chunkCount);
+  log("Tensor 数量："+summary.count);
+  log("Tensor 类型："+JSON.stringify(summary.types));
+  log("Tensor 数据总量："+summary.totalBytes);
+  log("Header 长度："+model.headerLength);
+  log("数据起始位置："+model.dataStart);
+
+  pass(label+" 文件读取");
+  pass(label+" Safetensors Header");
+  pass(label+" Tensor 数据范围");
+
+  report.modules[label]={
+    path,
+    size,
+    chunks:reader.chunkCount,
+    tensors:summary.count,
+    dtype:summary.types
+  };
+
+  return{
+    file,
+    reader,
+    model,
+    summary
+  };
+}
+
+async function readSmallTensor(model,name,label){
+  const tensor=await runtime.readTensor(
+    pathOf(model.file),
+    name
+  );
+
+  check(tensor.data.length>0,"Tensor 数据为空");
+
+  let min=Infinity;
+  let max=-Infinity;
+  let sum=0;
+  let invalid=0;
+
+  for(let i=0;i<tensor.data.length;i++){
+    const v=tensor.data[i];
+
+    if(!Number.isFinite(v)){
+      invalid++;
+      continue;
+    }
+
+    min=Math.min(min,v);
+    max=Math.max(max,v);
+    sum+=v;
+  }
+
+  check(invalid===0,"Tensor 出现 NaN/Infinity");
+
+  pass(label+" 权重实际读取",
+    "Shape="+tensor.shape.join("x")+
+    " | min="+min+
+    " | max="+max
+  );
+
+  return tensor;
+}
+
+async function auditTextEncoder(model){
+  log("========== TEXT ENCODER AUDIT ==========");
+
+  const header=model.model.header;
+
+  const keys=Object.keys(header)
+    .filter(k=>k!=="__metadata__");
+
+  const layerStats=[];
+
+  const suffixes=[
+    "input_layernorm.weight",
+    "self_attn.q_proj.weight",
+    "self_attn.k_proj.weight",
+    "self_attn.v_proj.weight",
+    "self_attn.o_proj.weight",
+    "self_attn.q_norm.weight",
+    "self_attn.k_norm.weight",
+    "post_attention_layernorm.weight",
+    "mlp.gate_proj.weight",
+    "mlp.up_proj.weight",
+    "mlp.down_proj.weight"
+  ];
+
+  let missing=0;
+
+  for(let i=0;i<28;i++){
+    const prefix=
+      "model.language_model.layers."+i+".";
+
+    let count=0;
+
+    for(const suffix of suffixes){
+      const name=prefix+suffix;
+
+      if(header[name]){
+        count++;
+      }else{
+        missing++;
+        log("MISSING | "+name);
+      }
+    }
+
+    layerStats.push(count);
+
+    log(
+      "Layer "+i+
+      " | "+count+"/"+suffixes.length+" tensors"
+    );
+  }
+
+  const complete=layerStats.every(
+    n=>n===suffixes.length
+  );
+
+  check(
+    complete,
+    "Text Encoder 28层主要权重不完整，缺失 "+missing+" 项"
+  );
+
+  pass("Text Encoder 28层主要权重清单",
+    "28 x 11 = 308 项"
+  );
+
+  const embedding=getHeaderTensor(
+    header,
+    /model\.language_model\.embed_tokens\.weight$/
+  );
+
+  const finalNorm=getHeaderTensor(
+    header,
+    /model\.language_model\.norm\.weight$/
+  );
+
+  check(embedding,"找不到 Embedding 权重");
+  check(finalNorm,"找不到 Final Norm 权重");
+
+  pass("Embedding Tensor 元数据",
+    JSON.stringify(header[embedding].shape)
+  );
+
+  pass("Final Norm Tensor 元数据",
+    JSON.stringify(header[finalNorm].shape)
+  );
+
+  const normNames=[
+    "model.language_model.layers.0.input_layernorm.weight",
+    "model.language_model.layers.0.post_attention_layernorm.weight",
+    "model.language_model.layers.1.input_layernorm.weight",
+    "model.language_model.layers.2.post_attention_layernorm.weight",
+    "model.language_model.norm.weight"
+  ];
+
+  for(const name of normNames){
+    check(header[name],"缺少关键 Norm："+name);
+
+    await readSmallTensor(
+      model,
+      name,
+      "Text Encoder "+name
+    );
+  }
+
+  const cfg=window.DreamLiteAuditConfigs.text;
+
+  if(cfg){
+    const tc=cfg.text_config||cfg;
+
+    check(
+      Number(tc.hidden_size)===2048,
+      "Text Encoder hidden_size 不是2048"
+    );
+
+    check(
+      Number(tc.num_hidden_layers)===28,
+      "Text Encoder 层数不是28"
+    );
+
+    check(
+      Number(tc.num_attention_heads)===16,
+      "Attention Heads 不是16"
+    );
+
+    check(
+      Number(tc.num_key_value_heads)===8,
+      "KV Heads 不是8"
+    );
+
+    check(
+      Number(tc.head_dim)===128,
+      "Head Dim 不是128"
+    );
+
+    check(
+      Number(tc.rms_norm_eps)===0.000001,
+      "RMSNorm epsilon 与已核实配置不一致"
+    );
+
+    check(
+      Number(tc.rope_theta)===5000000,
+      "RoPE theta 与已核实配置不一致"
+    );
+
+    pass("Text Encoder 架构参数核对");
+  }
+
+  warn(
+    "Text Encoder 完整前向推理",
+    "当前Runtime没有完整28层文本编码器执行接口"
+  );
+}
+
+async function auditUNet(model){
+  log("========== UNET AUDIT ==========");
+
+  const header=model.model.header;
+
+  const key="conv_in.weight";
+
+  check(header[key],"UNet 缺少 conv_in.weight");
+
+  check(
+    header[key].shape.join(",")==="256,4,3,3",
+    "UNet conv_in.weight Shape 异常"
+  );
+
+  const tensor=await readSmallTensor(
+    model,
+    key,
+    "UNet 输入卷积"
+  );
+
+  check(
+    tensor.shape.join(",")==="256,4,3,3",
+    "UNet 输入卷积实际读取 Shape 异常"
+  );
+
+  const required=[
+    /conv_in\.weight$/,
+    /conv_out\.weight$/,
+    /time_embedding/,
+    /down_blocks/,
+    /mid_block/,
+    /up_blocks/
+  ];
+
+  for(const pattern of required){
+    const found=Object.keys(header).some(k=>
+      pattern.test(k)
+    );
+
+    if(found){
+      pass("UNet 结构字段 "+pattern);
+    }else{
+      warn("UNet 结构字段 "+pattern,
+        "没有找到匹配的Tensor名称"
+      );
+    }
+  }
+
+  warn(
+    "UNet 完整前向推理",
+    "当前Runtime尚未实现完整UNet网络计算"
+  );
+}
+
+async function auditVAE(model){
+  log("========== VAE AUDIT ==========");
+
+  const header=model.model.header;
+
+  const keys=Object.keys(header)
+    .filter(k=>k!=="__metadata__");
+
+  check(keys.length>0,"VAE 没有权重");
+
+  const conv=getHeaderTensor(
+    header,
+    /conv_in\.weight$/
+  );
+
+  check(conv,"找不到VAE输入卷积权重");
+
+  await readSmallTensor(
+    model,
+    conv,
+    "VAE 输入卷积"
+  );
+
+  const encoder=keys.some(k=>
+    k.startsWith("encoder.")
+  );
+
+  const decoder=keys.some(k=>
+    k.startsWith("decoder.")
+  );
+
+  log("VAE Encoder 权重："+encoder);
+  log("VAE Decoder 权重："+decoder);
+
+  if(encoder)pass("VAE Encoder 权重结构");
+  else warn("VAE Encoder 权重结构","未找到 encoder 前缀");
+
+  if(decoder)pass("VAE Decoder 权重结构");
+  else warn("VAE Decoder 权重结构","未找到 decoder 前缀");
+
+  warn(
+    "VAE 完整解码",
+    "当前Runtime尚未实现完整VAE解码"
+  );
+}
+
+async function auditScheduler(){
+  log("========== SCHEDULER AUDIT ==========");
+
+  const file=runtime.findFile(
+    "scheduler/scheduler_config.json"
+  );
+
+  check(file,"找不到 Scheduler 配置");
+
+  const cfg=await readConfig(file);
+
+  log("Scheduler Config："+JSON.stringify(cfg));
+
+  check(
+    Number(cfg.num_train_timesteps)>0,
+    "Scheduler 训练步数无效"
+  );
+
+  pass(
+    "Scheduler 配置读取",
+    "num_train_timesteps="+cfg.num_train_timesteps
+  );
+
+  if(cfg.beta_schedule){
+    pass("Scheduler Beta Schedule",cfg.beta_schedule);
+  }
+
+  if(cfg.prediction_type){
+    pass("Scheduler Prediction Type",cfg.prediction_type);
+  }
+
+  warn(
+    "Scheduler 采样执行",
+    "当前Runtime尚未实现完整采样循环"
+  );
+}
+
+async function auditGPU(){
+  log("========== WEBGPU AUDIT ==========");
+
+  check(navigator.gpu,"WebGPU API 不可用");
+
+  const result=await runtime.runComputeTest();
+
+  check(result.success,"WebGPU 实际计算失败");
+
+  pass(
+    "WebGPU Compute Shader",
+    JSON.stringify(result.result)
+  );
+
+  const data=new Float32Array([
+    1,2,3,4,5,6,7,8
+  ]);
+
+  const buffer=runtime.createBuffer(data);
+
+  check(buffer,"GPU Buffer 创建失败");
+
+  pass("GPU Buffer 权重传输");
+
+  buffer.destroy();
+  runtime.gpuBuffers.delete(buffer);
+
+  const adapter=runtime.adapter;
+  const device=runtime.device;
+
+  log("GPU Adapter："+!!adapter);
+  log("GPU maxBufferSize："+device.limits.maxBufferSize);
+  log(
+    "GPU maxStorageBufferBindingSize："+
+    device.limits.maxStorageBufferBindingSize
+  );
+
+  pass("GPU Device 和 Limits");
+}
+
+function auditGenerationInterface(){
+  log("========== GENERATION INTERFACE ==========");
+
+  const fn=runtime.generate;
+
+  check(
+    typeof fn==="function",
+    "Runtime 没有 generate() 接口"
+  );
+
+  const source=Function.prototype.toString.call(fn);
+
+  const placeholder=
+    source.includes("完整本地生图链尚未接通")||
+    source.includes("尚未完成 Text Encoder");
+
+  if(placeholder){
+    warn(
+      "真正的本地生图接口",
+      "generate() 当前明确为占位保护函数"
+    );
+  }else{
+    warn(
+      "真正的本地生图接口",
+      "接口存在，但本诊断没有执行完整生图"
+    );
+  }
+
+  warn("最终图片输出",
+    "本次没有生成图片，不能判定生图成功"
+  );
+}
+
+function finalReport(){
+  log("========== FINAL REPORT ==========");
+
+  log("PASS 数量："+report.pass.length);
+  log("FAIL 数量："+report.fail.length);
+  log("WAIT 数量："+report.warn.length);
+
+  log("========== FAILED ITEMS ==========");
+
+  if(report.fail.length===0){
+    log("没有检测到已执行项目的失败");
+  }else{
+    for(const item of report.fail){
+      log("FAIL | "+item);
+    }
+  }
+
+  log("========== NOT IMPLEMENTED / WAIT ==========");
+
+  for(const item of report.warn){
+    log("WAIT | "+item);
+  }
+
+  const ready=
+    report.fail.length===0&&
+    report.warn.length===0;
+
+  log("========== AUDIT COMPLETE ==========");
+
+  $("result").textContent=
+    "综合诊断完成\n\n"+
+    "通过："+report.pass.length+"\n"+
+    "失败："+report.fail.length+"\n"+
+    "未完成/待确认："+report.warn.length+
+    "\n\n"+
+    "真正生图："+(ready?"已具备诊断条件":"尚未证明可以生图")+
+    "\n\n"+
+    "详细内容请复制完整诊断日志。";
+}
+
+async function run(){
+  if(busy)return;
+
+  busy=true;
+
+  $("run").disabled=true;
+  $("log").textContent="";
+  $("result").textContent="诊断进行中……";
+
+  lines=[];
+  report.pass=[];
+  report.fail=[];
+  report.warn=[];
+  report.modules={};
+
+  window.DreamLiteAuditConfigs={
+    text:null,
+    unet:null,
+    vae:null,
+    scheduler:null
+  };
+
+  try{
+    log("========== DREAMLITE FULL SYSTEM AUDIT ==========");
+    log("诊断版本：FULL-1.0");
+    log("目标：一次性全链路检查");
+
+    check(window.isSecureContext,
+      "需要 HTTPS 安全上下文");
+
+    check(window.indexedDB,
+      "IndexedDB 不可用");
+
+    check(navigator.gpu,
+      "当前浏览器不支持 WebGPU");
+
+    pass("Secure Context");
+    pass("IndexedDB API");
+    pass("WebGPU API");
+
+    progress(5,"初始化本地 Runtime");
+
+    runtime=new WebGPURuntime();
+
+    const init=await runtime.init();
+
+    check(init.success,"Runtime 初始化失败");
+
+    pass(
+      "Runtime 初始化",
+      "files="+init.files+" chunks="+init.chunks
+    );
+
+    check(init.files>0,"IndexedDB 模型文件为空");
+    check(init.chunks>0,"IndexedDB 模型分块为空");
+
+    const manifest=runtime.getModelManifest();
+
+    log("模型文件总数："+manifest.length);
+    log("模型分块总数："+init.chunks);
+
+    const totalSize=manifest.reduce(
+      (sum,f)=>sum+Number(f.size||0),0
+    );
+
+    log("模型文件声明总大小："+totalSize+" bytes");
+
+    progress(12,"检查模型文件和分块");
+
+    const requiredPaths=[
+      "text_encoder/model.safetensors",
+      "unet/diffusion_pytorch_model.safetensors",
+      "vae/diffusion_pytorch_model.safetensors",
+      "scheduler/scheduler_config.json"
+    ];
+
+    for(const path of requiredPaths){
+      const file=runtime.findFile(path);
+
+      check(file,"缺少关键文件："+path);
+
+      const reader=runtime.getReader(file);
+
+      check(
+        reader.chunkCount>0,
+        "文件没有分块："+path
+      );
+
+      pass(
+        "模型文件存在："+path,
+        "size="+getSize(file)+
+        " chunks="+reader.chunkCount
+      );
+    }
+
+    progress(20,"读取所有配置文件");
+
+    const configs=configCandidates(manifest);
+
+    log("发现配置文件："+configs.length);
+
+    for(let i=0;i<configs.length;i++){
+      const f=runtime.findFile(configs[i].path);
+
+      try{
+        const cfg=await readConfig(f);
+        const p=configs[i].path.toLowerCase();
+
+        if(p==="text_encoder/config.json"){
+          window.DreamLiteAuditConfigs.text=cfg;
+        }
+
+        if(p==="unet/config.json"){
+          window.DreamLiteAuditConfigs.unet=cfg;
+        }
+
+        if(p==="vae/config.json"){
+          window.DreamLiteAuditConfigs.vae=cfg;
+        }
+
+        if(p==="scheduler/scheduler_config.json"){
+          window.DreamLiteAuditConfigs.scheduler=cfg;
+        }
+
+        pass("配置文件解析："+configs[i].path);
+
+      }catch(e){
+        fail("配置文件："+configs[i].path,e.message);
+      }
+
+      progress(
+        20+Math.round((i+1)/Math.max(1,configs.length)*15),
+        "配置检查 "+(i+1)+"/"+configs.length
+      );
+    }
+
+    progress(38,"检查 Text Encoder");
+
+    let textModel=null;
+
+    try{
+      textModel=await inspectModel(
+        "text_encoder/model.safetensors",
+        "Text Encoder",
+        625
+      );
+
+      await auditTextEncoder(textModel);
+
+    }catch(e){
+      fail("Text Encoder 综合检查",e.message);
+    }
+
+    progress(58,"检查 UNet");
+
+    let unetModel=null;
+
+    try{
+      unetModel=await inspectModel(
+        "unet/diffusion_pytorch_model.safetensors",
+        "UNet",
+        1075
+      );
+
+      await auditUNet(unetModel);
+
+    }catch(e){
+      fail("UNet 综合检查",e.message);
+    }
+
+    progress(72,"检查 VAE");
+
+    let vaeModel=null;
+
+    try{
+      vaeModel=await inspectModel(
+        "vae/diffusion_pytorch_model.safetensors",
+        "VAE",
+        null
+      );
+
+      await auditVAE(vaeModel);
+
+    }catch(e){
+      fail("VAE 综合检查",e.message);
+    }
+
+    progress(82,"检查 Scheduler");
+
+    try{
+      await auditScheduler();
+    }catch(e){
+      fail("Scheduler 综合检查",e.message);
+    }
+
+    progress(90,"执行 WebGPU 计算");
+
+    try{
+      await auditGPU();
+    }catch(e){
+      fail("WebGPU 综合检查",e.message);
+    }
+
+    progress(96,"检查真正生图接口");
+
+    try{
+      auditGenerationInterface();
+    }catch(e){
+      fail("生图接口检查",e.message);
+    }
+
+    finalReport();
+
+    progress(100,"一次性综合诊断完成");
+
+  }catch(e){
+    fail("全局诊断",e.message);
+    log(e.stack||String(e));
+    finalReport();
+    progress(100,"诊断遇到错误");
+
+  }finally{
+    if(runtime){
+      try{
+        runtime.destroy();
+      }catch(e){
+        log("释放 Runtime："+e.message);
+      }
+
+      runtime=null;
+    }
+
+    busy=false;
+    $("run").disabled=false;
+  }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+  const content=lines.join("\n");
+
+  try{
+    await navigator.clipboard.writeText(content);
+    $("status").textContent="完整报告已复制";
+  }catch(e){
+    const area=document.createElement("textarea");
+    area.value=content;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    area.remove();
+    $("status").textContent="复制完成";
+  }
+});
+
+</script>
+</body>
+</html>
