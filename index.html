@@ -8,6 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="manifest.webmanifest">
 <title>全能 AI 生成工具</title>
+
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;padding:0}
@@ -94,6 +95,7 @@ padding:12px;border-radius:12px;margin-top:10px
 }
 </style>
 </head>
+
 <body>
 
 <header>
@@ -130,6 +132,7 @@ placeholder="例如：一只穿宇航服的柴犬，超写实摄影，电影感�
 
 <section id="tab-settings" class="tab">
 <div class="card">
+
 <label>API Key（留空 = 免费在线模式）</label>
 <input id="apiKey" type="password" placeholder="留空直接用免费模式">
 
@@ -146,6 +149,7 @@ placeholder="例如：一只穿宇航服的柴犬，超写实摄影，电影感�
 <textarea id="systemPrompt" style="height:80px"></textarea>
 
 <div style="height:12px"></div>
+
 <div class="row">
 <button onclick="saveSettings()">保存设置</button>
 <button class="secondary" onclick="clearHistory()">清空历史</button>
@@ -154,6 +158,7 @@ placeholder="例如：一只穿宇航服的柴犬，超写实摄影，电影感�
 <div class="hint" style="margin-top:12px">
 设置区域保留原有配置界面。
 </div>
+
 </div>
 
 <div class="card">
@@ -200,6 +205,7 @@ systemPrompt:localStorage.getItem(LS.systemPrompt)||
 };
 
 let messages=[];
+
 try{
 messages=JSON.parse(localStorage.getItem(LS.messages)||'[]');
 }catch(e){}
@@ -229,6 +235,7 @@ setTimeout(()=>el.style.display='none',1800);
 
 function switchTab(name,btn){
 document.querySelectorAll('.tab').forEach(el=>el.classList.remove('active'));
+
 const target=document.getElementById('tab-'+name);
 if(target)target.classList.add('active');
 
@@ -261,7 +268,10 @@ div.textContent=m.content;
 box.appendChild(div);
 });
 
-window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'});
+window.scrollTo({
+top:document.body.scrollHeight,
+behavior:'smooth'
+});
 }
 
 function updateBusy(){
@@ -286,26 +296,35 @@ updateBusy();
 
 try{
 const free=isFreeMode();
+
 const url=free
 ?'https://text.pollinations.ai/openai'
 :apiUrl('/chat/completions');
 
 const headers={'Content-Type':'application/json'};
-if(!free)headers['Authorization']='Bearer '+cfg.apiKey.trim();
+
+if(!free){
+headers['Authorization']='Bearer '+cfg.apiKey.trim();
+}
 
 const res=await fetch(url,{
 method:'POST',
 headers,
 body:JSON.stringify({
 model:free?'openai':cfg.model,
-messages:messages.map(m=>({role:m.role,content:m.content}))
+messages:messages.map(m=>({
+role:m.role,
+content:m.content
+}))
 })
 });
 
 const data=await res.json().catch(()=>null);
 
 if(!res.ok){
-throw new Error((data&&data.error&&data.error.message)||('HTTP '+res.status));
+throw new Error(
+(data&&data.error&&data.error.message)||('HTTP '+res.status)
+);
 }
 
 const reply=data?.choices?.[0]?.message?.content||'(空回复)';
@@ -355,6 +374,7 @@ messages[0].content=cfg.systemPrompt;
 }
 
 saveMessages();
+
 document.getElementById('statusBadge').textContent=
 isFreeMode()?'免费在线':'自定义 API';
 
@@ -387,8 +407,11 @@ btn.textContent=t.name;
 
 btn.onclick=()=>{
 document.getElementById('chatInput').value=t.prompt;
+
 const chatBtn=document.querySelector('nav button[data-tab="chat"]');
+
 switchTab('chat',chatBtn);
+
 document.getElementById('chatInput').focus();
 };
 
@@ -424,6 +447,9 @@ navigator.serviceWorker.register('./sw.js?v=2').catch(()=>{});
 
 <!-- DreamLite VAE Decoder V1.1 -->
 <script type="module" src="./engine/dreamlite-vae-decoder.js?v=1.1.0"></script>
+
+<!-- DreamLite Pipeline Integration Bridge V1.0 -->
+<script type="module" src="./engine/dreamlite-pipeline-bridge.js?v=1.0.0"></script>
 
 </body>
 </html>
