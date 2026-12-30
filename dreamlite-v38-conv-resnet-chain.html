@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V38 GPU Chain</title>
+<style>
+body{
+ margin:0;padding:18px;
+ background:#100f18;color:#eee;
+ font:14px -apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#ff83bd}
+button{
+ width:100%;padding:15px;border:0;border-radius:10px;
+ background:#a78bfa;color:white;font-size:16px
+}
+button:disabled{opacity:.5}
+pre{
+ white-space:pre-wrap;word-break:break-word;
+ background:#191725;padding:14px;border-radius:10px;
+ line-height:1.6;font-size:12px
+}
+small{color:#aaa}
+</style>
+</head>
+<body>
+
+<h2>DreamLite V38</h2>
+<p>conv_in → ResNet GroupNorm → SiLU</p>
+<p><small>直接使用 GPU 中间特征，不重新导入模型。</small></p>
+
+<button id="run">开始 V38 验证</button>
+<pre id="log">等待运行...</pre>
+
+<script type="module">
+
+import WebGPURuntime from "./engine/webgpu-runtime.js";
+
+const $=id=>document.getElementById(id);
+const box=$("log");
+
+const MODEL="unet/diffusion_pytorch_model.safetensors";
+
+const H=8;
+const W=8;
+const IC=4;
+const C=256;
+const GROUPS=32;
+const K=3;
+const TOTAL=H*W*C;
+
+let runtime=null;
+let device=null;
+let buffers=[];
+
+function log(s=""){
+ box.textContent+=s+"\n";
+ box.scrollTop=box.scrollHeight;
+}
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function keep(b){
+ buffers.push(b);
+ return b;
+}
+
+function cleanup(){
+ for(const b of buffers){
+  try{b.destroy()}catch(e){}
+ }
+ buffers=[];
+}
+
+function gpuBuffer(data,usage){
+ const size=Math.max(4,Math.ceil(data.byteLength/4)*4);
+
+ const b=device.createBuffer({
+  size,
+  usage:usage??(
+   GPUBufferUsage.STORAGE|
+   GPUBufferUsage.COPY_DST
+  ),
+  mappedAtCreation:true
+ });
+
+ new Uint8Array(b.getMappedRange()).set(
+  new Uint8Array(
+   data.buffer,
+   data.byteOffset,
+   data.byteLength
+  )
+ );
+
+ b.unmap();
+
+ return keep(b);
+}
+
+async function tensor(name,shape){
+
+ const t=await runtime.readTensor(MODEL,name);
+
+ assert(t.dtype==="BF16","不是 BF16："+name);
+
+ assert(
+  JSON.stringify(t.shape)===JSON.stringify(shape),
+  "Shape 错误："+name+
+  " 实际："+JSON.stringify(t.shape)
+ );
+
+ assert(
+  t.data instanceof Float32Array,
+  "Tensor 解码失败："+name
+ );
+
+ log(
+  "PASS | "+name+
+  " | BF16 "+JSON.stringify(t.shape)
+ );
+
+ return t.data;
+}
+
+function outputBuffer(count){
+ return keep(device.createBuffer({
+  size:count*4,
+  usage:
+   GPUBufferUsage.STORAGE|
+   GPUBufferUsage.COPY_SRC
+ }));
+}
+
+/* =====================================
+   合成 Latent 输入
+===================================== */
+
+function makeLatent(){
+
+ const x=new Float32Array(H*W*IC);
+
+ for(let y=0;y<H;y++){
+  for(let px=0;px<W;px++){
+   for(let c=0;c<IC;c++){
+
+    const i=(y*W+px)*IC+c;
+
+    x[i]=Math.sin((i+1)*0.017)*0.1;
+   }
+  }
+ }
+
+ return x;
+}
+
+/* =====================================
+   CPU Conv2D
+===================================== */
+
+function cpuConv(input,weight,bias){
+
+ const out=new Float32Array(TOTAL);
+
+ for(let y=0;y<H;y++){
+  for(let x=0;x<W;x++){
+   for(let oc=0;oc<C;oc++){
+
+    let sum=bias[oc];
+
+    for(let ic=0;ic<IC;ic++){
+     for(let ky=0;ky<3;ky++){
+      for(let kx=0;kx<3;kx++){
+
+       const iy=y+ky-1;
+       const ix=x+kx-1;
+
+       if(
+        iy<0||iy>=H||
+        ix<0||ix>=W
+       )continue;
+
+       const xi=(iy*W+ix)*IC+ic;
+       const wi=((oc*IC+ic)*3+ky)*3+kx;
+
+       sum+=input[xi]*weight[wi];
+      }
+     }
+    }
+
+    out[(y*W+x)*C+oc]=sum;
+   }
+  }
+ }
+
+ return out;
+}
+
+/* =====================================
+   CPU GroupNorm + SiLU
+===================================== */
+
+function cpuNorm(input,weight,bias){
+
+ const output=new Float32Array(TOTAL);
+ const per=C/GROUPS;
+ const spatial=H*W;
+
+ for(let g=0;g<GROUPS;g++){
+
+  let sum=0;
+  let sq=0;
+  const count=spatial*per;
+
+  for(let n=0;n<spatial;n++){
+   for(let j=0;j<per;j++){
+
+    const c=g*per+j;
+    const v=input[n*C+c];
+
+    sum+=v;
+    sq+=v*v;
+   }
+  }
+
+  const mean=sum/count;
+  const variance=Math.max(
+   0,
+   sq/count-mean*mean
+  );
+
+  const inv=1/Math.sqrt(variance+1e-5);
+
+  for(let n=0;n<spatial;n++){
+   for(let j=0;j<per;j++){
+
+    const c=g*per+j;
+    const i=n*C+c;
+
+    const z=
+     (input[i]-mean)*inv*weight[c]+bias[c];
+
+    output[i]=z/(1+Math.exp(-z));
+   }
+  }
+ }
+
+ return output;
+}
+
+/* =====================================
+   Conv2D WGSL
+===================================== */
+
+const CONV_SHADER=`
+
+struct P{
+ h:u32,
+ w:u32,
+ ic:u32,
+ oc:u32,
+ k:u32,
+ pad:u32,
+ total:u32,
+ unused:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> X:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> W:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> B:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> Y:array<f32>;
+
+@group(0) @binding(4)
+var<uniform> p:P;
+
+@compute @workgroup_size(64)
+fn main(
+ @builtin(global_invocation_id) id:vec3<u32>
+){
+
+ let index=id.x;
+
+ if(index>=p.total){return;}
+
+ let oc=index%p.oc;
+ let pixel=index/p.oc;
+
+ let px=pixel%p.w;
+ let py=pixel/p.w;
+
+ var sum=B[oc];
+
+ for(var ic=0u;ic<p.ic;ic++){
+  for(var ky=0u;ky<p.k;ky++){
+   for(var kx=0u;kx<p.k;kx++){
+
+    let ix=i32(px)+i32(kx)-i32(p.pad);
+    let iy=i32(py)+i32(ky)-i32(p.pad);
+
+    if(
+     ix<0||iy<0||
+     ix>=i32(p.w)||iy>=i32(p.h)
+    ){
+     continue;
+    }
+
+    let xi=
+     (u32(iy)*p.w+u32(ix))*p.ic+ic;
+
+    let wi=
+     ((oc*p.ic+ic)*p.k+ky)*p.k+kx;
+
+    sum+=X[xi]*W[wi];
+   }
+  }
+ }
+
+ Y[index]=sum;
+}
+`;
+
+/* =====================================
+   GroupNorm + SiLU WGSL
+===================================== */
+
+const NORM_SHADER=`
+
+struct P{
+ h:u32,
+ w:u32,
+ c:u32,
+ groups:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> X:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> W:array<f32>;
+
+@group(0) @binding(2)
+var<storage,read> B:array<f32>;
+
+@group(0) @binding(3)
+var<storage,read_write> Y:array<f32>;
+
+@group(0) @binding(4)
+var<uniform> p:P;
+
+@compute @workgroup_size(1)
+fn main(
+ @builtin(global_invocation_id) id:vec3<u32>
+){
+
+ let g=id.x;
+
+ if(g>=p.groups){return;}
+
+ let per=p.c/p.groups;
+ let spatial=p.h*p.w;
+ let count=spatial*per;
+
+ var sum=0.0;
+ var sq=0.0;
+
+ for(var n=0u;n<spatial;n++){
+  for(var j=0u;j<per;j++){
+
+   let c=g*per+j;
+   let v=X[n*p.c+c];
+
+   sum+=v;
+   sq+=v*v;
+  }
+ }
+
+ let mean=sum/f32(count);
+
+ let variance=max(
+  0.0,
+  sq/f32(count)-mean*mean
+ );
+
+ let inv=inverseSqrt(variance+0.00001);
+
+ for(var n=0u;n<spatial;n++){
+  for(var j=0u;j<per;j++){
+
+   let c=g*per+j;
+   let i=n*p.c+c;
+
+   let z=(X[i]-mean)*inv*W[c]+B[c];
+
+   Y[i]=z/(1.0+exp(-z));
+  }
+ }
+}
+`;
+
+/* =====================================
+   Pipeline 工具
+===================================== */
+
+function createPipeline(code,entries){
+
+ const module=device.createShaderModule({code});
+
+ const p=device.createComputePipeline({
+  layout:"auto",
+  compute:{
+   module,
+   entryPoint:"main"
+  }
+ });
+
+ const g=device.createBindGroup({
+  layout:p.getBindGroupLayout(0),
+  entries:entries.map((b,i)=>({
+   binding:i,
+   resource:{buffer:b}
+  }))
+ });
+
+ return {p,g,module};
+}
+
+async function validateShader(q,label){
+
+ const info=await q.module.getCompilationInfo();
+
+ const errors=info.messages.filter(
+  x=>x.type==="error"
+ );
+
+ assert(
+  errors.length===0,
+  label+" WGSL 编译失败："+errors.map(x=>x.message).join("; ")
+ );
+}
+
+async function readGPU(source,count){
+
+ const read=keep(device.createBuffer({
+  size:count*4,
+  usage:
+   GPUBufferUsage.COPY_DST|
+   GPUBufferUsage.MAP_READ
+ }));
+
+ const enc=device.createCommandEncoder();
+
+ enc.copyBufferToBuffer(
+  source,0,read,0,count*4
+ );
+
+ device.queue.submit([enc.finish()]);
+
+ await read.mapAsync(GPUMapMode.READ);
+
+ const result=new Float32Array(
+  read.getMappedRange().slice(0)
+ );
+
+ read.unmap();
+
+ return result;
+}
+
+function compare(a,b,label){
+
+ let max=0;
+ let failed=0;
+ let nan=0;
+ let sumSquare=0;
+
+ for(let i=0;i<a.length;i++){
+
+  if(
+   !Number.isFinite(a[i])||
+   !Number.isFinite(b[i])
+  ){
+   nan++;
+   failed++;
+   continue;
+  }
+
+  const d=Math.abs(a[i]-b[i]);
+
+  max=Math.max(max,d);
+  sumSquare+=d*d;
+
+  if(d>0.002){
+   failed++;
+  }
+ }
+
+ const rmse=Math.sqrt(sumSquare/a.length);
+
+ log(
+  label+
+  " | count="+a.length+
+  " | maxAbs="+max.toExponential(6)+
+  " | RMSE="+rmse.toExponential(6)+
+  " | failed="+failed+
+  " | NaN/Inf="+nan
+ );
+
+ return failed===0&&nan===0;
+}
+
+/* =====================================
+   主流程
+===================================== */
+
+async function run(){
+
+ $("run").disabled=true;
+ box.textContent="";
+ cleanup();
+
+ try{
+
+  log("========== DREAMLITE V38 ==========");
+
+  assert(window.isSecureContext,
+   "必须通过 HTTPS 运行");
+
+  log("PASS | Secure Context");
+
+  assert(navigator.gpu,
+   "当前浏览器不支持 WebGPU");
+
+  log("PASS | WebGPU API");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  device=runtime.device;
+
+  log("PASS | IndexedDB");
+  log("PASS | GPU Device");
+
+  log("模型文件："+init.files);
+  log("模型分块："+init.chunks);
+
+  /* 读取真实权重 */
+
+  log("");
+  log("========== REAL MODEL WEIGHTS ==========");
+
+  const convW=await tensor(
+   "conv_in.weight",
+   [256,4,3,3]
+  );
+
+  const convB=await tensor(
+   "conv_in.bias",
+   [256]
+  );
+
+  const normW=await tensor(
+   "down_blocks.0.resnets.0.norm1.weight",
+   [256]
+  );
+
+  const normB=await tensor(
+   "down_blocks.0.resnets.0.norm1.bias",
+   [256]
+  );
+
+  log("PASS | conv_in 真实权重");
+  log("PASS | ResNet norm1 真实权重");
+
+  /* 输入 */
+
+  log("");
+  log("========== LATENT INPUT ==========");
+
+  const latent=makeLatent();
+
+  log("PASS | Latent [1,8,8,4]");
+  log("说明：当前 Latent 为合成测试数据");
+
+  /* CPU 参考 */
+
+  log("");
+  log("========== CPU REFERENCE ==========");
+
+  const cpuConvResult=cpuConv(
+   latent,
+   convW,
+   convB
+  );
+
+  log("PASS | CPU conv_in");
+
+  const cpuFinal=cpuNorm(
+   cpuConvResult,
+   normW,
+   normB
+  );
+
+  log("PASS | CPU GroupNorm + SiLU");
+
+  /* GPU buffers */
+
+  log("");
+  log("========== GPU CONTINUOUS CHAIN ==========");
+
+  const X=gpuBuffer(latent);
+  const convWeight=gpuBuffer(convW);
+  const convBias=gpuBuffer(convB);
+
+  const normWeight=gpuBuffer(normW);
+  const normBias=gpuBuffer(normB);
+
+  const convOut=outputBuffer(TOTAL);
+  const normOut=outputBuffer(TOTAL);
+
+  const convParams=gpuBuffer(
+   new Uint32Array([
+    H,W,IC,C,K,1,TOTAL,0
+   ]),
+   GPUBufferUsage.UNIFORM|
+   GPUBufferUsage.COPY_DST
+  );
+
+  const normParams=gpuBuffer(
+   new Uint32Array([
+    H,W,C,GROUPS
+   ]),
+   GPUBufferUsage.UNIFORM|
+   GPUBufferUsage.COPY_DST
+  );
+
+  const conv=createPipeline(
+   CONV_SHADER,
+   [
+    X,
+    convWeight,
+    convBias,
+    convOut,
+    convParams
+   ]
+  );
+
+  const norm=createPipeline(
+   NORM_SHADER,
+   [
+    convOut,
+    normWeight,
+    normBias,
+    normOut,
+    normParams
+   ]
+  );
+
+  await validateShader(conv,"conv_in");
+  await validateShader(norm,"ResNet norm1");
+
+  log("PASS | Conv2D WGSL 编译");
+  log("PASS | GroupNorm WGSL 编译");
+
+  /* 同一 Encoder，分开 Compute Pass */
+
+  const encoder=device.createCommandEncoder();
+
+  const pass1=encoder.beginComputePass();
+
+  pass1.setPipeline(conv.p);
+  pass1.setBindGroup(0,conv.g);
+  pass1.dispatchWorkgroups(
+   Math.ceil(TOTAL/64)
+  );
+
+  pass1.end();
+
+  /*
+   * Compute Pass 边界保证前一阶段写入
+   * 在下一阶段读取前完成资源访问同步。
+   */
+
+  const pass2=encoder.beginComputePass();
+
+  pass2.setPipeline(norm.p);
+  pass2.setBindGroup(0,norm.g);
+  pass2.dispatchWorkgroups(GROUPS);
+
+  pass2.end();
+
+  device.queue.submit([encoder.finish()]);
+
+  await device.queue.onSubmittedWorkDone();
+
+  log("PASS | GPU conv_in 已执行");
+  log("PASS | GPU conv_in → ResNet norm1");
+  log("PASS | GPU GroupNorm + SiLU 已执行");
+
+  /* 最终输出 */
+
+  log("");
+  log("========== GPU / CPU COMPARISON ==========");
+
+  const gpuFinal=await readGPU(
+   normOut,
+   TOTAL
+  );
+
+  assert(
+   gpuFinal.length===cpuFinal.length,
+   "输出尺寸不一致"
+  );
+
+  assert(
+   compare(
+    gpuFinal,
+    cpuFinal,
+    "Conv2D → GroupNorm → SiLU"
+   ),
+   "GPU / CPU 对照失败"
+  );
+
+  assert(
+   gpuFinal.every(Number.isFinite),
+   "最终输出存在 NaN / Inf"
+  );
+
+  log("PASS | GPU / CPU 对照");
+
+  /* 输出 */
+
+  log("");
+  log("========== V38 FEATURE OUTPUT ==========");
+
+  log("Feature Shape：[1,8,8,256]");
+  log("Feature Elements："+gpuFinal.length);
+  log("输入通道：4");
+  log("Conv 输出通道：256");
+  log("GroupNorm groups：32");
+
+  log("");
+  log("========== V38 FINAL SUMMARY ==========");
+
+  log("真实 conv_in 权重：PASS");
+  log("真实 conv_in Bias：PASS");
+  log("真实 ResNet norm1 权重：PASS");
+  log("GPU Conv2D：PASS");
+  log("GPU GroupNorm：PASS");
+  log("GPU SiLU：PASS");
+  log("GPU 连续特征传递：PASS");
+  log("CPU Reference：PASS");
+  log("GPU / CPU：PASS");
+  log("NaN / Inf：0");
+
+  log("");
+  log("PASS | DREAMLITE V38 GPU CHAIN");
+
+  log("");
+  log("验证边界：");
+  log("conv_in 输出直接在 GPU 内传入 norm1。");
+  log("两个阶段在同一 Command Encoder 中执行。");
+  log("阶段之间使用独立 Compute Pass。");
+  log("CPU 参考计算独立完成。");
+  log("输入 Latent 仍为合成数据。");
+  log("尚未执行 ResNet 后续卷积与时间嵌入注入。");
+  log("尚未完成 Attention、完整 UNet、Text Encoder 或 VAE。");
+
+ }catch(e){
+
+  log("");
+  log("========== VALIDATION FAILED ==========");
+  log(e.stack||e.message||String(e));
+
+ }finally{
+
+  cleanup();
+
+  if(runtime){
+   try{runtime.destroy()}catch(e){}
+   runtime=null;
+  }
+
+  device=null;
+
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+</script>
+</body>
+</html>
