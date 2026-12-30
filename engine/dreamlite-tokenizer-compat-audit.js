@@ -1,15 +1,21 @@
 /**
- * DreamLite Tokenizer Compatibility Audit V1.0.0
+ * DreamLite Tokenizer Compatibility Audit V1.1.0
  *
- * 检查：
- * 1. tokenizer.json 完整结构
- * 2. pre_tokenizer
- * 3. normalizer
- * 4. decoder
- * 5. post_processor
- * 6. added_tokens ID
- * 7. tokenizer vocab 与 Text Encoder vocab 对照
- * 8. 多语言编码测试
+ * 完整检查：
+ * 1. tokenizer.json
+ * 2. tokenizer_config.json
+ * 3. BPE vocab / merges
+ * 4. Pre-tokenizer
+ * 5. Normalizer
+ * 6. Decoder
+ * 7. Post Processor
+ * 8. Added Tokens ID
+ * 9. Vocab ID 范围和连续性
+ * 10. Text Encoder vocab 对照
+ * 11. Tokenizer 多语言执行测试
+ *
+ * 修复：
+ * Math.max(...vocabIds) 导致 Safari 参数溢出。
  *
  * 只读取现有 IndexedDB。
  * 不重新导入模型。
@@ -20,11 +26,16 @@
 (() => {
 "use strict";
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 
 const $ = id => document.getElementById(id);
 
 let running = false;
+
+
+/* =====================================================
+   LOG
+===================================================== */
 
 function log(message) {
 
@@ -43,12 +54,22 @@ function log(message) {
     }
 }
 
+
+/* =====================================================
+   ASSERT
+===================================================== */
+
 function assert(value, message) {
 
     if (!value) {
         throw new Error(message);
     }
 }
+
+
+/* =====================================================
+   RUNTIME
+===================================================== */
 
 function getRuntime() {
 
@@ -64,11 +85,19 @@ function getRuntime() {
     return runtime;
 }
 
+
+/* =====================================================
+   READ JSON
+===================================================== */
+
 async function readJSON(runtime, path, maxSize) {
 
     const file = runtime.findFile(path);
 
-    assert(file, "找不到文件：" + path);
+    assert(
+        file,
+        "找不到文件：" + path
+    );
 
     const size = Number(
         file.actualSize ||
@@ -83,29 +112,28 @@ async function readJSON(runtime, path, maxSize) {
 
     const reader = runtime.getReader(file);
 
+    assert(
+        reader &&
+        typeof reader.read === "function",
+        "文件读取器不可用：" + path
+    );
+
     const bytes = await reader.read(0, size);
 
-    assert(bytes && bytes.length > 0, "文件读取为空：" + path);
+    assert(
+        bytes && bytes.length > 0,
+        "文件读取为空：" + path
+    );
 
     return JSON.parse(
         new TextDecoder("utf-8").decode(bytes)
     );
 }
 
-function describe(value) {
 
-    if (value === null) return "null";
-
-    if (Array.isArray(value)) {
-        return "Array(" + value.length + ")";
-    }
-
-    if (typeof value === "object") {
-        return "Object";
-    }
-
-    return String(value);
-}
+/* =====================================================
+   COMPONENT SCAN
+===================================================== */
 
 function inspectNode(node, path, unsupported) {
 
@@ -115,13 +143,14 @@ function inspectNode(node, path, unsupported) {
 
     if (Array.isArray(node)) {
 
-        node.forEach((item, index) => {
+        for (let i = 0; i < node.length; i++) {
+
             inspectNode(
-                item,
-                path + "[" + index + "]",
+                node[i],
+                path + "[" + i + "]",
                 unsupported
             );
-        });
+        }
 
         return;
     }
@@ -136,6 +165,7 @@ function inspectNode(node, path, unsupported) {
         );
 
         const supported = {
+
             normalizer: [
                 "Sequence",
                 "Lowercase",
@@ -190,9 +220,7 @@ function inspectNode(node, path, unsupported) {
         ) {
 
             unsupported.push(
-                category +
-                "：" +
-                node.type
+                category + "：" + node.type
             );
         }
     }
@@ -207,10 +235,10 @@ function inspectNode(node, path, unsupported) {
     }
 }
 
-function countObjectKeys(object) {
 
-    return Object.keys(object || {}).length;
-}
+/* =====================================================
+   ADDED TOKENS
+===================================================== */
 
 function getAddedTokenStats(json) {
 
@@ -233,7 +261,9 @@ function getAddedTokenStats(json) {
             !Number.isInteger(item.id) ||
             item.id < 0
         ) {
+
             invalidIds++;
+
             continue;
         }
 
@@ -243,18 +273,124 @@ function getAddedTokenStats(json) {
 
         ids.set(item.id, item.content);
 
-        maxId = Math.max(maxId, item.id);
+        if (item.id > maxId) {
+            maxId = item.id;
+        }
     }
 
     return {
+
         total: items.length,
+
         specialCount,
+
         duplicateIds,
+
         invalidIds,
+
         maxId,
+
         idMap: ids
     };
 }
+
+
+/* =====================================================
+   VOCAB ID RANGE
+   Safari-safe: no spread Math.max/min
+===================================================== */
+
+function inspectVocabIds(json) {
+
+    const vocab =
+        json.model?.vocab || {};
+
+    let count = 0;
+
+    let min = Infinity;
+
+    let max = -1;
+
+    let invalid = 0;
+
+    const seen = new Set();
+
+    let duplicate = 0;
+
+    for (const value of Object.values(vocab)) {
+
+        const id = Number(value);
+
+        if (
+            !Number.isInteger(id) ||
+            id < 0
+        ) {
+
+            invalid++;
+
+            continue;
+        }
+
+        count++;
+
+        if (id < min) {
+            min = id;
+        }
+
+        if (id > max) {
+            max = id;
+        }
+
+        if (seen.has(id)) {
+            duplicate++;
+        }
+
+        seen.add(id);
+    }
+
+    if (count === 0) {
+        min = -1;
+    }
+
+    /*
+     * 检查 ID 是否连续。
+     * 不创建超大数组。
+     */
+
+    let missing = 0;
+
+    if (count > 0 && max >= min) {
+
+        const expected = max - min + 1;
+
+        missing = Math.max(
+            0,
+            expected - seen.size
+        );
+    }
+
+    return {
+
+        count,
+
+        min,
+
+        max,
+
+        invalid,
+
+        duplicate,
+
+        missing,
+
+        uniqueCount: seen.size
+    };
+}
+
+
+/* =====================================================
+   TOKENIZER TEST
+===================================================== */
 
 function testTokenizer() {
 
@@ -301,6 +437,7 @@ function testTokenizer() {
     ];
 
     let passed = 0;
+
     let failed = 0;
 
     for (const sample of samples) {
@@ -344,11 +481,19 @@ function testTokenizer() {
     }
 
     return {
+
         passed,
+
         failed,
+
         total: samples.length
     };
 }
+
+
+/* =====================================================
+   MAIN AUDIT
+===================================================== */
 
 async function run() {
 
@@ -356,14 +501,18 @@ async function run() {
 
     running = true;
 
-    const button = $("dreamliteCompatButton");
+    const button =
+        $("dreamliteCompatButton");
 
     if (button) {
+
         button.disabled = true;
+
         button.textContent = "审计中……";
     }
 
-    const output = $("dreamliteCompatLog");
+    const output =
+        $("dreamliteCompatLog");
 
     if (output) {
         output.textContent = "开始兼容性审计……";
@@ -371,7 +520,16 @@ async function run() {
 
     try {
 
-        log("========== TOKENIZER COMPAT AUDIT V" + VERSION + " ==========");
+        log(
+            "========== TOKENIZER COMPAT AUDIT V" +
+            VERSION +
+            " =========="
+        );
+
+
+        /* ---------------------------------------------
+           RUNTIME
+        --------------------------------------------- */
 
         const runtime = getRuntime();
 
@@ -381,9 +539,10 @@ async function run() {
 
         log("PASS | 不重新导入模型");
 
-        /*
-         * 1. 读取 tokenizer.json
-         */
+
+        /* ---------------------------------------------
+           TOKENIZER JSON
+        --------------------------------------------- */
 
         const json = await readJSON(
             runtime,
@@ -393,9 +552,10 @@ async function run() {
 
         log("PASS | tokenizer.json 读取");
 
-        /*
-         * 2. 读取 tokenizer_config
-         */
+
+        /* ---------------------------------------------
+           TOKENIZER CONFIG
+        --------------------------------------------- */
 
         const config = await readJSON(
             runtime,
@@ -405,11 +565,13 @@ async function run() {
 
         log("PASS | tokenizer_config.json 读取");
 
-        /*
-         * 3. 模型结构
-         */
+
+        /* ---------------------------------------------
+           MODEL STRUCTURE
+        --------------------------------------------- */
 
         log("");
+
         log("========== MODEL STRUCTURE ==========");
 
         log(
@@ -419,7 +581,7 @@ async function run() {
 
         log(
             "VOCAB COUNT | " +
-            countObjectKeys(json.model?.vocab)
+            Object.keys(json.model?.vocab || {}).length
         );
 
         log(
@@ -439,14 +601,18 @@ async function run() {
 
         log(
             "IGNORED TOKENS | " +
-            JSON.stringify(json.model?.ignore_merges || [])
+            JSON.stringify(
+                json.model?.ignore_merges || []
+            )
         );
 
-        /*
-         * 4. Pre-tokenizer
-         */
+
+        /* ---------------------------------------------
+           PRE TOKENIZER
+        --------------------------------------------- */
 
         log("");
+
         log("========== PRE TOKENIZER ==========");
 
         log(
@@ -454,11 +620,13 @@ async function run() {
             JSON.stringify(json.pre_tokenizer)
         );
 
-        /*
-         * 5. Normalizer
-         */
+
+        /* ---------------------------------------------
+           NORMALIZER
+        --------------------------------------------- */
 
         log("");
+
         log("========== NORMALIZER ==========");
 
         log(
@@ -466,11 +634,13 @@ async function run() {
             JSON.stringify(json.normalizer)
         );
 
-        /*
-         * 6. Decoder
-         */
+
+        /* ---------------------------------------------
+           DECODER
+        --------------------------------------------- */
 
         log("");
+
         log("========== DECODER ==========");
 
         log(
@@ -478,11 +648,13 @@ async function run() {
             JSON.stringify(json.decoder)
         );
 
-        /*
-         * 7. Post processor
-         */
+
+        /* ---------------------------------------------
+           POST PROCESSOR
+        --------------------------------------------- */
 
         log("");
+
         log("========== POST PROCESSOR ==========");
 
         log(
@@ -490,24 +662,42 @@ async function run() {
             JSON.stringify(json.post_processor)
         );
 
-        /*
-         * 8. Added Tokens
-         */
+
+        /* ---------------------------------------------
+           ADDED TOKENS
+        --------------------------------------------- */
 
         log("");
+
         log("========== ADDED TOKENS ==========");
 
-        const added = getAddedTokenStats(json);
+        const added =
+            getAddedTokenStats(json);
 
-        log("ADDED TOKEN COUNT | " + added.total);
+        log(
+            "ADDED TOKEN COUNT | " +
+            added.total
+        );
 
-        log("SPECIAL TOKEN COUNT | " + added.specialCount);
+        log(
+            "SPECIAL TOKEN COUNT | " +
+            added.specialCount
+        );
 
-        log("MAX ADDED TOKEN ID | " + added.maxId);
+        log(
+            "MAX ADDED TOKEN ID | " +
+            added.maxId
+        );
 
-        log("DUPLICATE ID COUNT | " + added.duplicateIds);
+        log(
+            "DUPLICATE ID COUNT | " +
+            added.duplicateIds
+        );
 
-        log("INVALID ID COUNT | " + added.invalidIds);
+        log(
+            "INVALID ID COUNT | " +
+            added.invalidIds
+        );
 
         for (const item of json.added_tokens || []) {
 
@@ -521,46 +711,75 @@ async function run() {
             );
         }
 
-        /*
-         * 9. ID 范围
-         */
+
+        /* ---------------------------------------------
+           VOCAB ID RANGE
+        --------------------------------------------- */
 
         log("");
+
         log("========== VOCAB ID RANGE ==========");
 
-        const vocab = json.model?.vocab || {};
+        const vocabInfo =
+            inspectVocabIds(json);
 
-        const vocabIds = Object.values(vocab)
-            .map(Number)
-            .filter(Number.isInteger);
+        log(
+            "VOCAB MIN ID | " +
+            vocabInfo.min
+        );
 
-        const vocabMax = vocabIds.length
-            ? Math.max(...vocabIds)
-            : -1;
+        log(
+            "VOCAB MAX ID | " +
+            vocabInfo.max
+        );
 
-        const vocabMin = vocabIds.length
-            ? Math.min(...vocabIds)
-            : -1;
+        log(
+            "VOCAB ENTRY COUNT | " +
+            vocabInfo.count
+        );
 
-        log("VOCAB MIN ID | " + vocabMin);
+        log(
+            "VOCAB UNIQUE ID COUNT | " +
+            vocabInfo.uniqueCount
+        );
 
-        log("VOCAB MAX ID | " + vocabMax);
+        log(
+            "VOCAB INVALID ID COUNT | " +
+            vocabInfo.invalid
+        );
 
-        log("VOCAB ENTRY COUNT | " + vocabIds.length);
+        log(
+            "VOCAB DUPLICATE ID COUNT | " +
+            vocabInfo.duplicate
+        );
+
+        log(
+            "VOCAB MISSING ID COUNT | " +
+            vocabInfo.missing
+        );
 
         log(
             "ADDED TOKEN MAX ID | " +
             added.maxId
         );
 
-        /*
-         * 10. Text Encoder Config
-         */
+
+        /* ---------------------------------------------
+           TEXT ENCODER CONFIG
+        --------------------------------------------- */
 
         log("");
+
         log("========== TEXT ENCODER VOCAB ==========");
 
         let textConfig = null;
+
+        let vocabDifference = null;
+
+        let tokenizerMaxId = Math.max(
+            vocabInfo.max,
+            added.maxId
+        );
 
         try {
 
@@ -588,21 +807,37 @@ async function run() {
                 textConfig.hidden_size
             );
 
-            const tokenizerMax =
-                Math.max(vocabMax, added.maxId);
+            log(
+                "TOKENIZER MAX ID | " +
+                tokenizerMaxId
+            );
 
             log(
                 "TOKENIZER MAX ID + 1 | " +
-                (tokenizerMax + 1)
+                (tokenizerMaxId + 1)
             );
+
+            vocabDifference =
+                Number(textConfig.vocab_size) -
+                (tokenizerMaxId + 1);
 
             log(
                 "VOCAB SIZE DIFFERENCE | " +
-                (
-                    Number(textConfig.vocab_size) -
-                    (tokenizerMax + 1)
-                )
+                vocabDifference
             );
+
+            if (vocabDifference === 0) {
+
+                log(
+                    "PASS | Tokenizer ID 范围与 Text Encoder vocab_size 一致"
+                );
+
+            } else {
+
+                log(
+                    "WARN | Tokenizer ID 范围与 Text Encoder vocab_size 存在差异"
+                );
+            }
 
         } catch (error) {
 
@@ -612,11 +847,13 @@ async function run() {
             );
         }
 
-        /*
-         * 11. 配置组件兼容性扫描
-         */
+
+        /* ---------------------------------------------
+           COMPONENT SCAN
+        --------------------------------------------- */
 
         log("");
+
         log("========== COMPONENT SCAN ==========");
 
         const unsupported = [];
@@ -647,33 +884,98 @@ async function run() {
 
         if (unsupported.length === 0) {
 
-            log("PASS | 未发现扫描规则之外的组件");
+            log(
+                "INFO | 未发现扫描规则之外的组件类型"
+            );
 
         } else {
 
             for (const item of unsupported) {
-                log("WAIT | 需要实现的组件 | " + item);
+
+                log(
+                    "WAIT | 需要实现的组件 | " +
+                    item
+                );
             }
         }
 
-        /*
-         * 12. 当前 Tokenizer 实际执行测试
-         */
+
+        /* ---------------------------------------------
+           TOKENIZER EXECUTION
+        --------------------------------------------- */
 
         log("");
+
         log("========== CURRENT TOKENIZER TEST ==========");
 
         const test = testTokenizer();
 
-        log("TEST PASSED | " + test.passed);
+        log(
+            "TEST PASSED | " +
+            test.passed
+        );
 
-        log("TEST FAILED | " + test.failed);
+        log(
+            "TEST FAILED | " +
+            test.failed
+        );
 
-        /*
-         * 13. 最终报告
-         */
+
+        /* ---------------------------------------------
+           SPECIAL TOKEN TEST
+        --------------------------------------------- */
 
         log("");
+
+        log("========== SPECIAL TOKEN CHECK ==========");
+
+        const tokenizer =
+            window.DreamLiteTokenizer;
+
+        const specialReport =
+            tokenizer.getInfo?.().specialTokens || [];
+
+        let specialPass = 0;
+
+        let specialFail = 0;
+
+        for (const item of specialReport) {
+
+            if (item.valid) {
+
+                specialPass++;
+
+            } else {
+
+                specialFail++;
+            }
+
+            log(
+                (item.valid ? "PASS" : "FAIL") +
+                " | SPECIAL | " +
+                item.token +
+                " | ID=" +
+                item.id
+            );
+        }
+
+        log(
+            "SPECIAL PASS | " +
+            specialPass
+        );
+
+        log(
+            "SPECIAL FAIL | " +
+            specialFail
+        );
+
+
+        /* ---------------------------------------------
+           FINAL REPORT
+        --------------------------------------------- */
+
+        log("");
+
         log("========== FINAL REPORT ==========");
 
         log("PASS | tokenizer.json 读取");
@@ -682,7 +984,23 @@ async function run() {
 
         log("PASS | BPE 结构读取");
 
-        log("PASS | Added Token 审计");
+        log(
+            added.duplicateIds === 0
+                ? "PASS | Added Token ID 无重复"
+                : "FAIL | Added Token ID 存在重复"
+        );
+
+        log(
+            added.invalidIds === 0
+                ? "PASS | Added Token ID 合法"
+                : "FAIL | Added Token ID 存在非法值"
+        );
+
+        log(
+            vocabInfo.invalid === 0
+                ? "PASS | Vocab ID 全部合法"
+                : "FAIL | Vocab ID 存在非法值"
+        );
 
         log(
             test.failed === 0
@@ -691,37 +1009,74 @@ async function run() {
         );
 
         log(
-            unsupported.length === 0
-                ? "INFO | 未发现未知组件类型"
-                : "WAIT | 仍需核对组件实现"
+            specialFail === 0
+                ? "PASS | 特殊 Token ID 检查"
+                : "FAIL | 特殊 Token ID 检查"
         );
 
         log(
-            "INFO | 本测试不是 Hugging Face 标准输出对照"
+            unsupported.length === 0
+                ? "INFO | 组件名称扫描未发现未知类型"
+                : "WAIT | 组件仍需实现或核对"
         );
 
         log(
             "INFO | 组件名称识别通过不代表算法已经完整兼容"
         );
 
+        log(
+            "INFO | 当前测试尚未与 Hugging Face 标准输出逐项对照"
+        );
+
+        log(
+            "INFO | 当前测试不能证明 Text Encoder GPU 前向已经完成"
+        );
+
         log("========== AUDIT COMPLETE ==========");
 
+
+        /* ---------------------------------------------
+           RESULT OBJECT
+        --------------------------------------------- */
+
         window.DreamLiteTokenizerCompatAudit = {
+
             version: VERSION,
+
             test,
+
             unsupported,
-            vocabCount: vocabIds.length,
-            vocabMax,
+
+            vocab: vocabInfo,
+
             addedTokenStats: {
+
                 total: added.total,
+
                 specialCount: added.specialCount,
+
+                duplicateIds: added.duplicateIds,
+
+                invalidIds: added.invalidIds,
+
                 maxId: added.maxId
-            }
+            },
+
+            textConfig: textConfig
+                ? {
+                    vocabSize: textConfig.vocab_size,
+                    hiddenSize: textConfig.hidden_size,
+                    vocabDifference
+                }
+                : null
         };
 
     } catch (error) {
 
-        log("FAIL | " + error.message);
+        log(
+            "FAIL | " +
+            error.message
+        );
 
         console.error(error);
 
@@ -730,34 +1085,49 @@ async function run() {
         running = false;
 
         if (button) {
+
             button.disabled = false;
-            button.textContent = "执行 Tokenizer 兼容性审计";
+
+            button.textContent =
+                "执行 Tokenizer 兼容性审计";
         }
     }
 }
 
+
+/* =====================================================
+   INSTALL UI
+===================================================== */
+
 function install() {
 
-    const tab = $("tab-image");
+    const tab =
+        $("tab-image");
 
-    if (!tab || $("dreamliteCompatCard")) {
+    if (
+        !tab ||
+        $("dreamliteCompatCard")
+    ) {
         return;
     }
 
-    const card = document.createElement("div");
+    const card =
+        document.createElement("div");
 
     card.className = "card";
 
     card.id = "dreamliteCompatCard";
 
     card.innerHTML = `
+
         <h3 style="color:#93c5fd;margin:0 0 10px">
-            DreamLite Tokenizer 兼容性审计
+            DreamLite Tokenizer 兼容性审计 V1.1.0
         </h3>
 
         <div class="hint">
-            读取本地 Tokenizer 配置，检查完整组件结构、
-            Added Tokens、词表 ID 和多语言编码。
+            检查本地 Tokenizer 配置、BPE 词表、
+            Added Tokens、Text Encoder 词表大小
+            和多语言编码。
             不重新导入模型。
         </div>
 
@@ -777,7 +1147,7 @@ function install() {
                 color:#cbd5e1;
                 border-radius:10px;
                 padding:10px;
-                max-height:480px;
+                max-height:520px;
                 overflow:auto;
                 font-size:11px;
                 line-height:1.55
@@ -791,6 +1161,11 @@ function install() {
         run
     );
 }
+
+
+/* =====================================================
+   START
+===================================================== */
 
 if (document.readyState === "loading") {
 
