@@ -142,7 +142,9 @@
 
     <div class="card">
       <label>本地能力检测</label>
-      <a class="link-btn" href="./gpu.html">打开 WebGPU / 本地 AI 检测页</a>
+      <a class="link-btn" href="./dreamlite-v39-full-resnet-chain.html?v=39">
+        打开 WebGPU / 本地 AI 检测页
+      </a>
     </div>
   </section>
 </main>
@@ -183,6 +185,7 @@ let messages = [];
 try {
   messages = JSON.parse(localStorage.getItem(LS.messages) || '[]');
 } catch (e) {}
+
 if (!Array.isArray(messages) || messages.length === 0) {
   messages = [{ role: 'system', content: cfg.systemPrompt }];
 }
@@ -377,6 +380,7 @@ function saveSettings() {
   } else {
     messages[0].content = cfg.systemPrompt;
   }
+
   saveMessages();
   document.getElementById('statusBadge').textContent = isFreeMode() ? '免费在线' : '自定义 API';
   toast('已保存');
@@ -434,6 +438,7 @@ if ('serviceWorker' in navigator) {
   });
 }
 </script>
- <script type="module" src="./engine/dreamlite-local.js?v=1.2.0"></script>
+
+<script type="module" src="./engine/dreamlite-local.js?v=1.2.0"></script>
 </body>
 </html>
