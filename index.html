@@ -448,10 +448,7 @@ initSettings();
 renderMessages();
 updateBusy();
 
-/*
- * DreamLite Service Worker V4
- */
-
+/* DreamLite Service Worker V4 */
 if("serviceWorker" in navigator){
 window.addEventListener("load",()=>{
 navigator.serviceWorker.register("./sw.js?v=4")
@@ -466,7 +463,6 @@ console.warn("Service Worker 注册失败",error);
 });
 });
 }
-
 </script>
 
 <!-- DreamLite Local Bridge V1.4 -->
@@ -487,8 +483,8 @@ console.warn("Service Worker 注册失败",error);
 <!-- DreamLite Model Inventory V1.1 -->
 <script src="./engine/dreamlite-model-inventory.js?v=1.1.0"></script>
 
-<!-- DreamLite Local BPE Tokenizer V1.1 -->
-<script src="./engine/dreamlite-tokenizer.js?v=1.1.0"></script>
+<!-- DreamLite Qwen BPE Tokenizer V1.2 -->
+<script src="./engine/dreamlite-tokenizer.js?v=1.2.0"></script>
 
 <!-- DreamLite Tokenizer Compatibility Audit V1.1 -->
 <script src="./engine/dreamlite-tokenizer-compat-audit.js?v=1.1.0"></script>
