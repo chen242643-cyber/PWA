@@ -1,17 +1,12 @@
 /**
- * DreamLite Local Bridge v1.2
- * Connects to existing IndexedDB model storage.
+ * DreamLite Local Bridge v1.3
+ * VAE真实配置与权重结构审计
+ *
+ * Local only.
+ * No API.
+ * No server inference.
  *
  * Database: dreamlite-chunk-store-v1
- *
- * Current functions:
- * - IndexedDB model connection
- * - Model file verification
- * - Safetensors header inspection
- * - Real UNet weight reading
- * - WebGPU initialization and compute test
- *
- * Full image inference is not yet implemented.
  */
 
 import { WebGPURuntime } from "./webgpu-runtime.js";
@@ -21,6 +16,7 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
 
   let runtime = null;
   let busy = false;
+
   const lines = [];
 
   const $ = id => document.getElementById(id);
@@ -51,6 +47,383 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
     }
   }
 
+  function assert(condition, message) {
+    if (!condition) {
+      throw new Error(message);
+    }
+  }
+
+  function findManifestFile(suffix) {
+    if (!runtime) return null;
+
+    return runtime.files.find(file => {
+      const path = String(
+        file.relativePath ||
+        file.path ||
+        file.name ||
+        ""
+      ).replace(/\\/g, "/");
+
+      return path.endsWith(suffix);
+    }) || null;
+  }
+
+  /**
+   * 从 IndexedDB 读取小型 JSON 配置。
+   */
+  async function readLocalJSON(path) {
+    const file = runtime.findFile(path);
+
+    assert(
+      file,
+      "找不到配置文件：" + path
+    );
+
+    const reader = runtime.getReader(file);
+
+    const size = Number(
+      file.actualSize ||
+      file.expectedSize ||
+      0
+    );
+
+    assert(
+      size > 0 && size <= 5 * 1024 * 1024,
+      "配置文件大小异常：" + size
+    );
+
+    const bytes = await reader.read(0, size);
+
+    const source = new TextDecoder().decode(bytes);
+
+    return JSON.parse(source);
+  }
+
+  /**
+   * VAE真实配置和Safetensors权重结构检查。
+   */
+  async function auditVAE() {
+    log("");
+    log("========== VAE REAL STRUCTURE AUDIT ==========");
+
+    const configPath = "vae/config.json";
+
+    const weightPath =
+      "vae/diffusion_pytorch_model.safetensors";
+
+    /*
+     * 1. 读取真实配置
+     */
+    log("读取 VAE config.json");
+
+    const config = await readLocalJSON(configPath);
+
+    const configFields = [
+      "in_channels",
+      "out_channels",
+      "latent_channels",
+      "encoder_block_out_channels",
+      "decoder_block_out_channels",
+      "num_encoder_blocks",
+      "num_decoder_blocks",
+      "upsampling_scaling_factor",
+      "upsample_fn",
+      "act_fn",
+      "latent_magnitude",
+      "latent_shift",
+      "scaling_factor",
+      "shift_factor",
+      "force_upcast"
+    ];
+
+    for (const key of configFields) {
+      if (config[key] !== undefined) {
+        log(
+          "CONFIG | " +
+          key +
+          " = " +
+          JSON.stringify(config[key])
+        );
+      }
+    }
+
+    assert(
+      Number.isInteger(config.latent_channels),
+      "VAE latent_channels 缺失或无效"
+    );
+
+    assert(
+      Array.isArray(config.decoder_block_out_channels),
+      "decoder_block_out_channels 缺失"
+    );
+
+    assert(
+      Array.isArray(config.num_decoder_blocks),
+      "num_decoder_blocks 缺失"
+    );
+
+    assert(
+      config.decoder_block_out_channels.length ===
+      config.num_decoder_blocks.length,
+      "VAE 解码器通道数与层数配置不匹配"
+    );
+
+    /*
+     * 2. 读取真实 Safetensors Header
+     */
+    log("");
+    log("读取 VAE Safetensors Header");
+
+    const header = await runtime.readHeader(weightPath);
+
+    log(
+      "VAE Tensor 数量：" +
+      header.tensorCount
+    );
+
+    log(
+      "VAE Header 长度：" +
+      header.headerLength
+    );
+
+    log(
+      "VAE 文件大小：" +
+      (
+        header.file.actualSize ||
+        header.file.expectedSize
+      ) +
+      " bytes"
+    );
+
+    /*
+     * 3. 列出全部真实 Tensor
+     */
+    const tensorEntries = Object.entries(
+      header.header
+    ).filter(([name]) => name !== "__metadata__");
+
+    const tensors = [];
+
+    let totalElements = 0;
+    let totalBytes = 0;
+
+    for (const [name, item] of tensorEntries) {
+      const shape = item.shape || [];
+
+      const offsets = item.data_offsets || [];
+
+      let elements = 1;
+
+      for (const dim of shape) {
+        assert(
+          Number.isSafeInteger(dim) && dim >= 0,
+          "Tensor Shape 错误：" + name
+        );
+
+        elements *= dim;
+      }
+
+      assert(
+        Number.isSafeInteger(elements),
+        "Tensor 元素数量异常：" + name
+      );
+
+      const byteLength =
+        Number(offsets[1]) -
+        Number(offsets[0]);
+
+      assert(
+        byteLength >= 0,
+        "Tensor 数据偏移错误：" + name
+      );
+
+      const itemInfo = {
+        name,
+        dtype: item.dtype,
+        shape,
+        elements,
+        byteLength,
+        dataOffsets: offsets
+      };
+
+      tensors.push(itemInfo);
+
+      totalElements += elements;
+      totalBytes += byteLength;
+
+      log(
+        "TENSOR | " +
+        name +
+        " | " +
+        item.dtype +
+        " | [" +
+        shape.join(", ") +
+        "] | " +
+        byteLength +
+        " bytes"
+      );
+    }
+
+    /*
+     * 4. 检查权重总量
+     */
+    assert(
+      tensors.length === header.tensorCount,
+      "Tensor 清单数量不一致"
+    );
+
+    assert(
+      tensors.length === 134,
+      "VAE Tensor 数量与已知清单不一致：" +
+      tensors.length
+    );
+
+    log("");
+    log("PASS | VAE Tensor 清单完整");
+
+    log(
+      "总 Tensor 元素数：" +
+      totalElements
+    );
+
+    log(
+      "总 Tensor 数据字节：" +
+      totalBytes
+    );
+
+    /*
+     * 5. 按真实名称查找解码器关键权重
+     */
+    log("");
+    log("========== DECODER WEIGHT GROUPS ==========");
+
+    const groups = {
+      decoderInput: [],
+      decoderResidual: [],
+      decoderUpsample: [],
+      decoderOutput: [],
+      other: []
+    };
+
+    for (const tensor of tensors) {
+      const name = tensor.name.toLowerCase();
+
+      if (
+        name.includes("decoder") &&
+        (
+          name.includes("conv_in") ||
+          name.includes("layers.0")
+        )
+      ) {
+        groups.decoderInput.push(tensor);
+
+      } else if (
+        name.includes("decoder") &&
+        (
+          name.includes("upsample") ||
+          name.includes("up_blocks")
+        )
+      ) {
+        groups.decoderUpsample.push(tensor);
+
+      } else if (
+        name.includes("decoder") &&
+        (
+          name.includes("conv_out") ||
+          name.includes("layers")
+        )
+      ) {
+        groups.decoderResidual.push(tensor);
+
+      } else {
+        groups.other.push(tensor);
+      }
+    }
+
+    for (const [groupName, items] of Object.entries(groups)) {
+      log(
+        "GROUP | " +
+        groupName +
+        " | " +
+        items.length +
+        " tensors"
+      );
+
+      for (const item of items) {
+        log(
+          "  " +
+          item.name +
+          " | [" +
+          item.shape.join(", ") +
+          "]"
+        );
+      }
+    }
+
+    /*
+     * 6. 检查配置和权重的基本对应关系
+     */
+    const decoderNames = tensors
+      .filter(item =>
+        item.name.toLowerCase().includes("decoder")
+      )
+      .map(item => item.name);
+
+    const encoderNames = tensors
+      .filter(item =>
+        item.name.toLowerCase().includes("encoder")
+      )
+      .map(item => item.name);
+
+    log("");
+    log(
+      "Decoder Tensor 数量：" +
+      decoderNames.length
+    );
+
+    log(
+      "Encoder Tensor 数量：" +
+      encoderNames.length
+    );
+
+    assert(
+      decoderNames.length > 0,
+      "没有发现 decoder 权重名称"
+    );
+
+    assert(
+      encoderNames.length > 0,
+      "没有发现 encoder 权重名称"
+    );
+
+    log("");
+    log("PASS | VAE 配置读取");
+    log("PASS | VAE 权重 Header");
+    log("PASS | VAE 全部 Tensor 清单");
+    log("PASS | Decoder 权重分组");
+
+    log(
+      "WAIT | 尚未执行 Decoder GPU 前向计算"
+    );
+
+    log(
+      "========== VAE AUDIT COMPLETE =========="
+    );
+
+    return {
+      success: true,
+      config,
+      tensorCount: tensors.length,
+      totalElements,
+      totalBytes,
+      tensors,
+      groups
+    };
+  }
+
+  /**
+   * 主连接与模型检查。
+   */
   async function connect() {
     if (busy) return;
 
@@ -70,46 +443,50 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
 
     lines.length = 0;
 
-    log("========== DREAMLITE LOCAL CHECK ==========");
+    log("========== DREAMLITE LOCAL V1.3 ==========");
 
     setStatus("正在连接已保存的模型……");
 
     try {
-      if (!window.isSecureContext) {
-        throw new Error("需要 HTTPS 安全环境");
-      }
+      assert(
+        window.isSecureContext,
+        "需要 HTTPS 安全环境"
+      );
 
-      if (!navigator.gpu) {
-        throw new Error("此浏览器没有 WebGPU");
-      }
+      assert(
+        navigator.gpu,
+        "当前浏览器没有 WebGPU"
+      );
 
-      if (!window.indexedDB) {
-        throw new Error("此浏览器没有 IndexedDB");
-      }
+      assert(
+        window.indexedDB,
+        "当前浏览器没有 IndexedDB"
+      );
 
       runtime = new WebGPURuntime();
 
       const init = await runtime.init();
 
-      log("PASS | IndexedDB: " + init.database);
-      log("PASS | 文件记录: " + init.files);
-      log("PASS | 分块记录: " + init.chunks);
+      log("PASS | IndexedDB：" + init.database);
+
+      log("PASS | 文件记录：" + init.files);
+
+      log("PASS | 分块记录：" + init.chunks);
 
       log(
-        "GPU maxBufferSize: " +
+        "GPU maxBufferSize：" +
         init.limits.maxBufferSize
       );
 
       log(
-        "GPU maxStorageBufferBindingSize: " +
+        "GPU maxStorageBufferBindingSize：" +
         init.limits.maxStorageBufferBindingSize
       );
 
-      if (!init.files || !init.chunks) {
-        throw new Error(
-          "模型库为空，或当前站点使用了另一个存储空间"
-        );
-      }
+      assert(
+        init.files > 0 && init.chunks > 0,
+        "模型库为空"
+      );
 
       const manifest = runtime.getModelManifest();
 
@@ -123,6 +500,9 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
         );
       }
 
+      /*
+       * 读取三大模型 Header
+       */
       const paths = [
         "unet/diffusion_pytorch_model.safetensors",
         "text_encoder/model.safetensors",
@@ -134,9 +514,10 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
       for (const path of paths) {
         const file = runtime.findFile(path);
 
-        if (!file) {
-          throw new Error("找不到模型文件：" + path);
-        }
+        assert(
+          file,
+          "找不到模型文件：" + path
+        );
 
         const header = await runtime.readHeader(path);
 
@@ -151,74 +532,106 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
         );
       }
 
-      const unet = headers[paths[0]];
+      /*
+       * 验证 UNet 权重
+       */
+      const unetPath = paths[0];
 
-      if (unet.tensorCount !== 1075) {
-        throw new Error(
-          "UNet Tensor 数量异常：" +
-          unet.tensorCount
-        );
-      }
+      const unetHeader = headers[unetPath];
+
+      assert(
+        unetHeader.tensorCount === 1075,
+        "UNet Tensor 数量异常"
+      );
 
       const weight = await runtime.readTensor(
-        paths[0],
+        unetPath,
         "conv_in.weight"
       );
 
-      if (weight.shape.join(",") !== "256,4,3,3") {
-        throw new Error(
-          "conv_in.weight Shape 异常：" +
-          weight.shape.join(",")
-        );
-      }
+      assert(
+        weight.shape.join(",") === "256,4,3,3",
+        "UNet conv_in.weight Shape 异常"
+      );
 
       log(
-        "PASS | 真实 UNet 权重读取 | " +
+        "PASS | UNet 真实权重读取 | " +
         weight.shape.join(" × ")
       );
 
-      log(
-        "权重样本：" +
-        Array.from(weight.data.slice(0, 6)).join(", ")
-      );
-
+      /*
+       * WebGPU 计算检查
+       */
       const gpu = await runtime.runComputeTest();
 
-      if (!gpu.success) {
-        throw new Error("WebGPU 计算测试失败");
-      }
+      assert(
+        gpu.success,
+        "WebGPU 实际计算测试失败"
+      );
 
       log(
         "PASS | WebGPU 实际计算 | " +
         gpu.result.join(", ")
       );
 
-      log("--------------------------------");
+      /*
+       * VAE 真实结构检查
+       */
+      const vaeAudit = await auditVAE();
 
-      log("PASS | 本地模型连接检查完成");
-
-      log(
-        "WAIT | 完整 Text Encoder / UNet / Scheduler / VAE 尚未接通"
-      );
-
-      setStatus(
-        "模型库连接成功；完整生图引擎尚未完成",
-        "warning"
-      );
-
+      /*
+       * 保存检查结果
+       */
       window.DreamLiteLocal = {
         runtime,
         manifest,
         headers,
+        vaeAudit,
         generationReady: false,
         getLogs: () => lines.join("\n")
       };
 
+      log("");
+      log("========== LOCAL AUDIT SUMMARY ==========");
+
+      log("PASS | IndexedDB 模型连接");
+
+      log("PASS | UNet 权重读取");
+
+      log("PASS | Text Encoder Header");
+
+      log("PASS | VAE 配置和权重结构");
+
+      log("PASS | WebGPU 计算");
+
+      log(
+        "WAIT | Text Encoder 完整推理"
+      );
+
+      log(
+        "WAIT | DreamLite UNet 完整推理"
+      );
+
+      log(
+        "WAIT | VAE Decoder GPU 前向计算"
+      );
+
+      log(
+        "WAIT | 最终图片生成与输出"
+      );
+
+      setStatus(
+        "模型结构检查成功；完整生图仍未接通",
+        "warning"
+      );
+
     } catch (error) {
       log("FAIL | " + error.message);
 
+      console.error(error);
+
       setStatus(
-        "连接失败：" + error.message,
+        "检查失败：" + error.message,
         "error"
       );
 
@@ -245,6 +658,9 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
     }
   }
 
+  /**
+   * 原有面板。
+   */
   function installPanel() {
     const tab = $("tab-image");
 
@@ -289,7 +705,7 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
         class="secondary"
         style="width:100%;margin-bottom:10px"
       >
-        复制诊断日志
+        复制完整模型审计日志
       </button>
 
       <pre
@@ -301,7 +717,7 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
           color:#cbd5e1;
           border-radius:10px;
           padding:10px;
-          max-height:300px;
+          max-height:380px;
           overflow:auto;
           font-size:11px;
           line-height:1.55;
@@ -309,9 +725,9 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
       >等待连接……</pre>
 
       <p class="hint">
-        读取本机已经保存的 IndexedDB 模型，不需要重新下载。
-        当前用于模型文件、权重和 GPU 验证。
-        完整生图推理仍在开发中。
+        使用本机 IndexedDB 中已经保存的模型。
+        本次检查包括 VAE 真实配置及全部权重结构。
+        不会重新下载模型，也不会调用在线 API。
       </p>
     `;
 
@@ -330,7 +746,7 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
             lines.join("\n")
           );
 
-          setStatus("诊断日志已复制", "ok");
+          setStatus("完整审计日志已复制", "ok");
 
         } catch (error) {
           setStatus(
@@ -344,7 +760,6 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
 
   /*
    * 禁止旧版在线生图接口。
-   * 不调用 Pollinations 或其他云端接口。
    */
   window.generateImage = async function () {
     const prompt = $("imagePrompt")?.value.trim();
@@ -358,8 +773,9 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
 
     if (box) {
       box.textContent =
-        "当前使用本地模式。" +
-        "模型连接检查可以执行，但完整生图推理尚未完成。" +
+        "本地模型已保存。" +
+        "当前正在完善真实推理引擎，" +
+        "尚不能输出生成图片。" +
         "不会调用在线生图 API。";
     }
 
@@ -373,6 +789,7 @@ import { WebGPURuntime } from "./webgpu-runtime.js";
    */
   window.sendChat = async function () {
     const input = $("chatInput");
+
     const text = input?.value.trim();
 
     if (!text) return;
