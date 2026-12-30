@@ -449,9 +449,19 @@ initSettings();
 renderMessages();
 updateBusy();
 
+/*
+ * DreamLite Service Worker V4
+ * 强制更新缓存版本，避免 Safari 继续运行旧脚本。
+ */
 if("serviceWorker" in navigator){
 window.addEventListener("load",()=>{
-navigator.serviceWorker.register("./sw.js?v=3")
+navigator.serviceWorker.register("./sw.js?v=4")
+.then(registration=>{
+console.log(
+"DreamLite Service Worker 注册成功：",
+registration.scope
+);
+})
 .catch(error=>{
 console.warn("Service Worker 注册失败",error);
 });
