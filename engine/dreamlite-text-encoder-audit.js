@@ -1,18 +1,42 @@
 /**
- * DreamLite Text Encoder Structure Audit V1.0
- * Local IndexedDB only.
- * No API, no server, no model re-import.
+ * DreamLite Text Encoder Deep Audit
+ * V1.1.0
+ *
+ * 检查：
+ * 1. Qwen3-VL text_config / vision_config
+ * 2. Tokenizer 配置
+ * 3. 语言模型真实 Tensor 结构
+ * 4. 28 层完整性
+ * 5. Attention / MLP / Norm 权重形状
+ *
+ * 只使用已经导入 IndexedDB 的本地模型。
+ * 不重新初始化 Runtime。
+ * 不重新导入模型。
+ * 不调用 API。
  */
+
 (() => {
   "use strict";
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.1.0";
+
   const $ = id => document.getElementById(id);
 
-  function append(message) {
+  const IMPORTANT_FILES = [
+    "text_encoder/config.json",
+    "text_encoder/generation_config.json",
+    "tokenizer/tokenizer_config.json",
+    "tokenizer/special_tokens_map.json",
+    "processor/preprocessor_config.json"
+  ];
+
+  function log(message) {
     const line =
       new Date().toLocaleTimeString() +
-      " | TEXT AUDIT | " + message;
+      " | TEXT DEEP AUDIT | " +
+      message;
+
+    console.log("[DreamLite]", message);
 
     const output = $("dreamlitePipelineLog");
 
@@ -20,8 +44,6 @@
       output.textContent += "\n" + line;
       output.scrollTop = output.scrollHeight;
     }
-
-    console.log("[DreamLite Text Audit]", message);
   }
 
   function pathOf(file) {
@@ -30,7 +52,9 @@
       file.path ||
       file.name ||
       ""
-    ).replace(/\\/g, "/").replace(/^\/+/, "");
+    )
+      .replace(/\\/g, "/")
+      .replace(/^\/+/, "");
   }
 
   function findFile(runtime, suffix) {
@@ -39,7 +63,7 @@
     ) || null;
   }
 
-  function byteSize(file) {
+  function fileSize(file) {
     return Number(
       file.actualSize ||
       file.expectedSize ||
@@ -48,144 +72,379 @@
     );
   }
 
+  function findWeightFile(runtime) {
+    return (
+      findFile(
+        runtime,
+        "text_encoder/model.safetensors"
+      ) ||
+      runtime.files.find(file =>
+        /text_encoder\/.*\.safetensors$/i.test(
+          pathOf(file)
+        )
+      )
+    );
+  }
+
   async function readJSON(runtime, suffix) {
     const file = findFile(runtime, suffix);
 
     if (!file) {
-      append("NOT FOUND | " + suffix);
+      log("NOT FOUND | " + suffix);
       return null;
     }
 
-    const size = byteSize(file);
+    const size = fileSize(file);
 
-    if (!size || size > 32 * 1024 * 1024) {
-      append(
-        "SKIP | " + suffix +
-        " | 文件大小异常或超过32MB：" + size
+    if (
+      !size ||
+      size > 32 * 1024 * 1024
+    ) {
+      log(
+        "SKIP | JSON 文件大小异常：" +
+        suffix +
+        " | " +
+        size
       );
+
       return null;
     }
 
-    const bytes = await runtime.getReader(file).read(
+    const reader = runtime.getReader(file);
+
+    const bytes = await reader.read(
       0,
       size
     );
 
-    const value = JSON.parse(
-      new TextDecoder("utf-8").decode(bytes)
+    const json = JSON.parse(
+      new TextDecoder().decode(bytes)
     );
 
-    append(
-      "PASS | JSON读取：" +
-      pathOf(file) +
-      " (" + size + " bytes)"
-    );
-
-    append(
-      "JSON KEYS | " +
+    log(
+      "PASS | JSON | " +
       suffix +
       " | " +
-      Object.keys(value || {}).join(", ")
+      size +
+      " bytes"
     );
 
-    const important = [
-      "model_type",
-      "architectures",
-      "hidden_size",
-      "intermediate_size",
-      "num_hidden_layers",
-      "num_attention_heads",
-      "num_key_value_heads",
-      "head_dim",
-      "vocab_size",
-      "max_position_embeddings",
-      "rope_theta",
-      "rms_norm_eps",
-      "layer_norm_eps",
-      "tie_word_embeddings",
-      "bos_token_id",
-      "eos_token_id",
-      "pad_token_id",
-      "model_max_length",
-      "tokenizer_class",
-      "chat_template"
+    return json;
+  }
+
+  function printObject(title, value) {
+    log("========== " + title + " ==========");
+
+    if (!value || typeof value !== "object") {
+      log("NOT AVAILABLE");
+      return;
+    }
+
+    for (const [key, item] of Object.entries(value)) {
+      log(
+        "CONFIG | " +
+        key +
+        " = " +
+        JSON.stringify(item)
+      );
+    }
+  }
+
+  function tensorShape(item) {
+    return (
+      "[" +
+      (item.shape || []).join(",") +
+      "]"
+    );
+  }
+
+  function tensorElements(shape) {
+    return shape.reduce(
+      (a, b) => a * Number(b),
+      1
+    );
+  }
+
+  function classifyTensor(name) {
+    if (/embed_tokens\.weight/.test(name)) {
+      return "TOKEN_EMBEDDING";
+    }
+
+    if (/lm_head\.weight/.test(name)) {
+      return "LM_HEAD";
+    }
+
+    if (/input_layernorm/.test(name)) {
+      return "INPUT_NORM";
+    }
+
+    if (/post_attention_layernorm/.test(name)) {
+      return "POST_ATTENTION_NORM";
+    }
+
+    if (/self_attn\.q_proj/.test(name)) {
+      return "ATTENTION_QUERY";
+    }
+
+    if (/self_attn\.k_proj/.test(name)) {
+      return "ATTENTION_KEY";
+    }
+
+    if (/self_attn\.v_proj/.test(name)) {
+      return "ATTENTION_VALUE";
+    }
+
+    if (/self_attn\.o_proj/.test(name)) {
+      return "ATTENTION_OUTPUT";
+    }
+
+    if (/mlp\.gate_proj/.test(name)) {
+      return "MLP_GATE";
+    }
+
+    if (/mlp\.up_proj/.test(name)) {
+      return "MLP_UP";
+    }
+
+    if (/mlp\.down_proj/.test(name)) {
+      return "MLP_DOWN";
+    }
+
+    if (/norm\.weight/.test(name)) {
+      return "FINAL_NORM";
+    }
+
+    return null;
+  }
+
+  function inspectLanguageTensors(header) {
+    const entries = Object.entries(header)
+      .filter(([name]) =>
+        name !== "__metadata__"
+      );
+
+    const language = entries.filter(([name]) =>
+      name.startsWith("model.language_model.")
+    );
+
+    const visual = entries.filter(([name]) =>
+      name.startsWith("model.visual.")
+    );
+
+    log("========== TENSOR GROUPS ==========");
+
+    log("ALL TENSORS | " + entries.length);
+
+    log("LANGUAGE TENSORS | " + language.length);
+
+    log("VISUAL TENSORS | " + visual.length);
+
+    const layerMap = new Map();
+
+    for (const [name, item] of language) {
+      const match = name.match(
+        /^model\.language_model\.layers\.(\d+)\./
+      );
+
+      if (match) {
+        const index = Number(match[1]);
+
+        if (!layerMap.has(index)) {
+          layerMap.set(index, []);
+        }
+
+        layerMap.get(index).push({
+          name,
+          shape: item.shape || [],
+          dtype: item.dtype
+        });
+      }
+    }
+
+    const layerIndexes = [...layerMap.keys()]
+      .sort((a, b) => a - b);
+
+    log(
+      "LANGUAGE LAYER COUNT | " +
+      layerIndexes.length
+    );
+
+    log(
+      "LANGUAGE LAYER INDEXES | " +
+      layerIndexes.join(",")
+    );
+
+    if (layerIndexes.length !== 28) {
+      log(
+        "WARN | 语言模型层数不是预期的28层"
+      );
+    }
+
+    const sampleIndexes = [
+      0,
+      1,
+      13,
+      26,
+      27
     ];
 
-    for (const key of important) {
-      if (
-        Object.prototype.hasOwnProperty.call(
-          value,
-          key
-        )
-      ) {
-        append(
-          "CONFIG | " +
-          key +
-          " = " +
-          JSON.stringify(value[key])
+    for (const index of sampleIndexes) {
+      const tensors = layerMap.get(index);
+
+      if (!tensors) {
+        log(
+          "MISSING LAYER | " + index
+        );
+
+        continue;
+      }
+
+      log(
+        "========== LANGUAGE LAYER " +
+        index +
+        " =========="
+      );
+
+      for (const item of tensors) {
+        const type = classifyTensor(item.name);
+
+        if (!type) continue;
+
+        log(
+          "LAYER TENSOR | " +
+          type +
+          " | " +
+          item.name +
+          " | " +
+          item.dtype +
+          " | " +
+          tensorShape(item)
         );
       }
     }
 
-    return value;
-  }
+    log("========== GLOBAL LANGUAGE TENSORS ==========");
 
-  function shapeText(shape) {
-    return "[" +
-      (Array.isArray(shape) ? shape.join(",") : "?") +
-      "]";
-  }
+    for (const [name, item] of language) {
+      if (
+        name.includes(".layers.") ||
+        name.startsWith("model.visual.")
+      ) {
+        continue;
+      }
 
-  async function run() {
-    const local = window.DreamLiteLocal;
-    const runtime = local && local.runtime;
-
-    if (!runtime || runtime.status !== "ready") {
-      throw new Error(
-        "请先连接 DreamLite 本地模型，确保 Runtime 为 ready"
+      log(
+        "GLOBAL TENSOR | " +
+        name +
+        " | " +
+        item.dtype +
+        " | " +
+        tensorShape(item)
       );
     }
 
-    append(
-      "========== DREAMLITE TEXT ENCODER AUDIT V" +
+    log("========== VISUAL TENSOR SAMPLE ==========");
+
+    for (const [name, item] of visual.slice(0, 12)) {
+      log(
+        "VISUAL TENSOR | " +
+        name +
+        " | " +
+        item.dtype +
+        " | " +
+        tensorShape(item)
+      );
+    }
+
+    const dtypeCounts = {};
+
+    let totalElements = 0;
+
+    for (const [name, item] of language) {
+      const dtype = item.dtype || "UNKNOWN";
+
+      dtypeCounts[dtype] =
+        (dtypeCounts[dtype] || 0) + 1;
+
+      totalElements += tensorElements(
+        item.shape || []
+      );
+    }
+
+    log(
+      "LANGUAGE DTYPE COUNTS | " +
+      JSON.stringify(dtypeCounts)
+    );
+
+    log(
+      "LANGUAGE ELEMENTS | " +
+      totalElements
+    );
+
+    return {
+      total: entries.length,
+      language: language.length,
+      visual: visual.length,
+      layers: layerIndexes,
+      dtypeCounts,
+      totalElements
+    };
+  }
+
+  async function run() {
+    const runtime =
+      window.DreamLiteLocal?.runtime;
+
+    if (
+      !runtime ||
+      runtime.status !== "ready"
+    ) {
+      throw new Error(
+        "请先连接现有 DreamLite Runtime"
+      );
+    }
+
+    if (!runtime.device) {
+      throw new Error(
+        "WebGPU Device 不存在"
+      );
+    }
+
+    log(
+      "========== DREAMLITE TEXT DEEP AUDIT V" +
       VERSION +
       " =========="
     );
 
-    append(
-      "PASS | 复用现有 Runtime，不重新初始化、不重新导入模型"
+    log(
+      "PASS | 复用现有 Runtime"
     );
 
-    append("本地文件数：" + runtime.files.length);
+    log(
+      "PASS | 不重新导入模型"
+    );
 
-    // 输出 Text Encoder、Tokenizer、Processor 文件清单
-    const candidates = runtime.files.map(pathOf);
+    log(
+      "PASS | 不重新初始化 IndexedDB"
+    );
 
-    for (const path of candidates.filter(path =>
-      /(^|\/)(text_encoder|tokenizer|processor)\//i.test(path) ||
-      /tokenizer|vocab|merges|special_tokens/i.test(path)
-    )) {
-      append("LOCAL FILE | " + path);
-    }
+    log(
+      "LOCAL FILES | " +
+      runtime.files.length
+    );
 
-    // 读取真实配置文件
-    const jsonPaths = [
-      "text_encoder/config.json",
-      "text_encoder/generation_config.json",
-      "tokenizer/tokenizer_config.json",
-      "tokenizer/special_tokens_map.json",
-      "tokenizer/tokenizer.json",
-      "tokenizer/config.json",
-      "processor/preprocessor_config.json",
-      "processor/processor_config.json"
-    ];
+    // 1. 读取所有关键配置
+    const configs = {};
 
-    for (const suffix of jsonPaths) {
+    for (const suffix of IMPORTANT_FILES) {
       try {
-        await readJSON(runtime, suffix);
+        configs[suffix] = await readJSON(
+          runtime,
+          suffix
+        );
       } catch (error) {
-        append(
-          "JSON ERROR | " +
+        log(
+          "CONFIG ERROR | " +
           suffix +
           " | " +
           error.message
@@ -193,178 +452,197 @@
       }
     }
 
-    // 查找真实 Safetensors 文件
-    const weightSuffixes = [
-      "text_encoder/model.safetensors",
-      "text_encoder/model.safetensors.index.json",
-      "text_encoder/diffusion_pytorch_model.safetensors"
+    // 2. 展开完整 text_config / vision_config
+    const root = configs[
+      "text_encoder/config.json"
     ];
 
-    let weightFile = null;
-
-    for (const suffix of weightSuffixes) {
-      weightFile = findFile(runtime, suffix);
-      if (weightFile) break;
-    }
-
-    if (!weightFile) {
-      const possible = runtime.files.filter(file =>
-        /text_encoder\/.*\.safetensors$/i.test(pathOf(file))
-      );
-
-      if (possible.length === 1) {
-        weightFile = possible[0];
-      }
-    }
-
-    if (
-      !weightFile ||
-      !/\.safetensors$/i.test(pathOf(weightFile))
-    ) {
+    if (!root) {
       throw new Error(
-        "没有找到 Text Encoder Safetensors 权重，请检查 LOCAL FILE 清单"
+        "text_encoder/config.json 不存在或读取失败"
       );
     }
 
-    append("WEIGHT FILE | " + pathOf(weightFile));
-
-    append(
-      "WEIGHT SIZE | " +
-      byteSize(weightFile) +
-      " bytes"
+    log(
+      "ROOT MODEL TYPE | " +
+      root.model_type
     );
 
-    // 读取真实权重 Header，不加载整个模型
+    log(
+      "ROOT ARCHITECTURES | " +
+      JSON.stringify(root.architectures)
+    );
+
+    printObject(
+      "TEXT CONFIG",
+      root.text_config
+    );
+
+    printObject(
+      "VISION CONFIG",
+      root.vision_config
+    );
+
+    // 3. 输出 Generation Config
+    printObject(
+      "GENERATION CONFIG",
+      configs[
+        "text_encoder/generation_config.json"
+      ]
+    );
+
+    // 4. Tokenizer 配置
+    printObject(
+      "TOKENIZER CONFIG",
+      configs[
+        "tokenizer/tokenizer_config.json"
+      ]
+    );
+
+    printObject(
+      "SPECIAL TOKENS",
+      configs[
+        "tokenizer/special_tokens_map.json"
+      ]
+    );
+
+    // 5. Processor 配置
+    printObject(
+      "PROCESSOR CONFIG",
+      configs[
+        "processor/preprocessor_config.json"
+      ]
+    );
+
+    // 6. 读取真实 Safetensors Header
+    const weightFile = findWeightFile(runtime);
+
+    if (!weightFile) {
+      throw new Error(
+        "没有找到 Text Encoder Safetensors"
+      );
+    }
+
+    log(
+      "WEIGHT FILE | " +
+      pathOf(weightFile)
+    );
+
+    log(
+      "WEIGHT SIZE | " +
+      fileSize(weightFile)
+    );
+
     const model = await runtime.readHeader(
       pathOf(weightFile)
     );
 
-    const entries = Object.entries(model.header)
-      .filter(([name]) => name !== "__metadata__");
-
-    let elements = 0;
-    let bytes = 0;
-
-    const dtypes = {};
-    const dimensions = {};
-    const samples = [];
-
-    for (const [name, item] of entries) {
-      const shape = item.shape || [];
-
-      const count = shape.reduce(
-        (a, b) => a * Number(b),
-        1
-      );
-
-      const byteLength =
-        Number(item.data_offsets?.[1]) -
-        Number(item.data_offsets?.[0]);
-
-      elements += count;
-      bytes += byteLength;
-
-      const dtype = item.dtype || "UNKNOWN";
-
-      dtypes[dtype] =
-        (dtypes[dtype] || 0) + 1;
-
-      const rank = String(shape.length);
-
-      dimensions[rank] =
-        (dimensions[rank] || 0) + 1;
-
-      samples.push({
-        name,
-        dtype,
-        shape,
-        byteLength
-      });
-    }
-
-    append("PASS | Safetensors Header 读取");
-
-    append("Tensor 数量 | " + entries.length);
-
-    append("Header 长度 | " + model.headerLength);
-
-    append("Tensor 元素总数 | " + elements);
-
-    append("Tensor 数据字节 | " + bytes);
-
-    append("Dtype 统计 | " + JSON.stringify(dtypes));
-
-    append(
-      "Tensor Rank 统计 | " +
-      JSON.stringify(dimensions)
+    log(
+      "PASS | Safetensors Header"
     );
 
-    // 统计层级命名
-    const prefixes = {};
-
-    for (const item of samples) {
-      const match = item.name.match(
-        /^((?:model\.)?(?:layers|encoder\.layers|transformer\.h|blk)\.\d+)/
-      );
-
-      const prefix = match
-        ? match[1]
-        : item.name.split(".").slice(0, 2).join(".");
-
-      prefixes[prefix] =
-        (prefixes[prefix] || 0) + 1;
-    }
-
-    append(
-      "命名分组 | " +
-      Object.entries(prefixes)
-        .slice(0, 100)
-        .map(([k, v]) => k + ":" + v)
-        .join(" ; ")
+    log(
+      "HEADER LENGTH | " +
+      model.headerLength
     );
 
-    // 输出全部 Tensor 名称和形状
-    append("========== TENSOR SHAPES BEGIN ==========");
+    log(
+      "TENSOR COUNT | " +
+      model.tensorCount
+    );
 
-    for (const item of samples) {
-      append(
-        "TENSOR | " +
-        item.name +
+    // 7. 真实语言模型结构
+    const tensorReport = inspectLanguageTensors(
+      model.header
+    );
+
+    // 8. 重点参数核验
+    const text = root.text_config || {};
+
+    const checks = {
+      modelType:
+        root.model_type === "qwen3_vl",
+
+      hiddenSize:
+        Number(text.hidden_size) === 2048,
+
+      vocabSize:
+        Number(text.vocab_size) === 151936,
+
+      layers:
+        Number(text.num_hidden_layers) === 28,
+
+      attentionHeads:
+        Number(text.num_attention_heads) === 16,
+
+      kvHeads:
+        Number(text.num_key_value_heads) === 8,
+
+      intermediateSize:
+        Number(text.intermediate_size) === 6144,
+
+      languageLayerCount:
+        tensorReport.layers.length === 28
+    };
+
+    log(
+      "========== ARCHITECTURE CHECKS =========="
+    );
+
+    for (const [name, passed] of Object.entries(checks)) {
+      log(
+        (passed ? "PASS" : "WAIT") +
         " | " +
-        item.dtype +
-        " | " +
-        shapeText(item.shape) +
-        " | " +
-        item.byteLength +
-        " bytes"
+        name
       );
     }
 
-    append("========== TENSOR SHAPES END ==========");
+    const allPassed = Object.values(checks)
+      .every(Boolean);
 
     const result = {
       version: VERSION,
-      file: pathOf(weightFile),
-      fileSize: byteSize(weightFile),
-      headerLength: model.headerLength,
-      tensorCount: entries.length,
-      totalElements: elements,
-      tensorBytes: bytes,
-      dtypes,
-      dimensions,
-      tensors: samples
+      rootConfig: root,
+      textConfig: root.text_config || null,
+      visionConfig: root.vision_config || null,
+      generationConfig:
+        configs["text_encoder/generation_config.json"],
+      tokenizerConfig:
+        configs["tokenizer/tokenizer_config.json"],
+      processorConfig:
+        configs["processor/preprocessor_config.json"],
+      tensorReport,
+      checks,
+      architectureAuditPassed: allPassed,
+      gpuForwardExecuted: false
     };
 
-    window.DreamLiteTextEncoderAuditResult = result;
+    window.DreamLiteTextEncoderAuditResult =
+      result;
 
-    append("PASS | Text Encoder 结构审计完成");
-
-    append(
-      "WAIT | 尚未执行 Text Encoder GPU 前向"
+    log(
+      "========== FINAL RESULT =========="
     );
 
-    append(
-      "NEXT | 根据真实配置和 Tensor 形状确定网络结构，禁止猜测"
+    log(
+      "ARCHITECTURE AUDIT | " +
+      (allPassed ? "PASS" : "INCOMPLETE")
+    );
+
+    log(
+      "TEXT ENCODER GPU FORWARD | NOT EXECUTED"
+    );
+
+    log(
+      "UNET GPU FORWARD | NOT EXECUTED"
+    );
+
+    log(
+      "FULL IMAGE GENERATION | NOT READY"
+    );
+
+    log(
+      "NEXT | 根据完整真实配置实现 Text Encoder GPU 前向"
     );
 
     return result;
@@ -373,80 +651,54 @@
   function install() {
     const card = $("dreamlitePipelineCard");
 
-    if (!card || $("dreamliteTextAuditButton")) {
+    if (
+      !card ||
+      $("dreamliteTextDeepAuditButton")
+    ) {
       return !!card;
     }
 
     const button = document.createElement("button");
 
-    button.id = "dreamliteTextAuditButton";
+    button.id = "dreamliteTextDeepAuditButton";
     button.type = "button";
-    button.textContent = "读取 Text Encoder 真实结构";
+
+    button.textContent =
+      "执行 Text Encoder 完整结构核验 V1.1";
 
     button.style.cssText =
       "width:100%;margin:0 0 10px;background:#7c3aed;color:#fff";
 
-    const copy = document.createElement("button");
-
-    copy.id = "dreamliteTextAuditCopy";
-    copy.type = "button";
-    copy.textContent = "复制 Text Encoder 审计日志";
-    copy.className = "secondary";
-
-    copy.style.cssText =
-      "width:100%;margin:0 0 10px";
-
     button.addEventListener("click", async () => {
       button.disabled = true;
-      button.textContent = "正在读取真实权重结构……";
+
+      button.textContent =
+        "正在读取真实配置和权重结构……";
 
       try {
         await run();
-        button.textContent = "审计完成：可以复制日志";
+
+        button.textContent =
+          "完整结构核验完成";
+
       } catch (error) {
-        append("FAIL | " + error.message);
-        button.textContent = "重新执行 Text Encoder 结构审计";
-      } finally {
-        button.disabled = false;
-      }
-    });
-
-    copy.addEventListener("click", async () => {
-      const output = $("dreamlitePipelineLog");
-
-      if (!output) return;
-
-      try {
-        await navigator.clipboard.writeText(
-          output.textContent
+        log(
+          "FAIL | " + error.message
         );
 
-        copy.textContent = "已复制";
-      } catch (_) {
-        const range = document.createRange();
-
-        range.selectNodeContents(output);
-
-        const selection = window.getSelection();
-
-        selection.removeAllRanges();
-        selection.addRange(range);
-
-        copy.textContent = "请长按日志选择并复制";
+        button.textContent =
+          "核验失败，查看日志";
       }
 
-      setTimeout(() => {
-        copy.textContent = "复制 Text Encoder 审计日志";
-      }, 2200);
+      button.disabled = false;
     });
 
     const anchor = $("dreamlitePipelineConnect");
 
-    if (anchor && anchor.parentNode) {
+    if (anchor) {
       anchor.after(button);
-      button.after(copy);
     } else {
-      card.append(button, copy);
+      card.appendChild(button);
     }
 
     return true;
@@ -458,10 +710,13 @@
     }
   });
 
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true
-  });
+  observer.observe(
+    document.documentElement,
+    {
+      childList: true,
+      subtree: true
+    }
+  );
 
   if (document.readyState !== "loading") {
     install();
@@ -477,4 +732,5 @@
     version: VERSION,
     run
   };
+
 })();
