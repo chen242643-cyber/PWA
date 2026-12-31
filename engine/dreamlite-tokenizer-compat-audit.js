@@ -1,99 +1,51 @@
 /**
- * DreamLite Tokenizer Compatibility Audit V1.2.0
- *
- * 修复：
- * 1. Special Token 只统计 special:true
- * 2. 单独验证 Special Token 的实际编码 ID
- * 3. 读取 Text Encoder Safetensors Header
- * 4. 检查真实 Embedding Tensor shape
- *
- * 只读取现有 IndexedDB。
- * 不重新导入模型。
- * 不读取 4GB 权重正文。
- * 不调用 API。
- * 不修改原始模型。
+ * DreamLite Tokenizer Compatibility Audit V1.3.0
+ * 自动初始化 Tokenizer
+ * 复用现有 IndexedDB，不重新导入模型
  */
 
 (() => {
 "use strict";
 
-const VERSION = "1.2.0";
-
+const VERSION = "1.3.0";
 const $ = id => document.getElementById(id);
-
 let running = false;
 
-
-/* =====================================================
-   LOG
-===================================================== */
-
 function log(message) {
-
-    const line =
-        new Date().toLocaleTimeString() +
-        " | COMPAT | " +
-        message;
+    const line = new Date().toLocaleTimeString() +
+        " | COMPAT | " + message;
 
     console.log(line);
 
     const box = $("dreamliteCompatLog");
-
     if (box) {
         box.textContent += "\n" + line;
         box.scrollTop = box.scrollHeight;
     }
 }
 
-
-/* =====================================================
-   ASSERT
-===================================================== */
-
 function assert(value, message) {
-
-    if (!value) {
-        throw new Error(message);
-    }
+    if (!value) throw new Error(message);
 }
 
-
-/* =====================================================
-   RUNTIME
-===================================================== */
-
 function getRuntime() {
-
-    const runtime =
-        window.DreamLiteLocal?.runtime;
+    const runtime = window.DreamLiteLocal?.runtime;
 
     assert(
-        runtime &&
-        runtime.status === "ready",
+        runtime && runtime.status === "ready",
         "请先连接 DreamLite Local Runtime"
     );
 
     return runtime;
 }
 
-
-/* =====================================================
-   READ JSON
-===================================================== */
-
 async function readJSON(runtime, path, maxSize) {
-
     const file = runtime.findFile(path);
 
-    assert(
-        file,
-        "找不到文件：" + path
-    );
+    assert(file, "找不到文件：" + path);
 
     const size = Number(
-        file.actualSize ||
-        file.expectedSize ||
-        0
+        file.actualSize || file.expectedSize || 0
     );
 
     assert(
@@ -104,120 +56,75 @@ async function readJSON(runtime, path, maxSize) {
     const reader = runtime.getReader(file);
 
     assert(
-        reader &&
-        typeof reader.read === "function",
+        reader && typeof reader.read === "function",
         "文件读取器不可用：" + path
     );
 
     const bytes = await reader.read(0, size);
 
-    assert(
-        bytes && bytes.length > 0,
-        "文件读取为空：" + path
-    );
+    assert(bytes && bytes.length > 0, "文件读取为空：" + path);
 
     return JSON.parse(
         new TextDecoder("utf-8").decode(bytes)
     );
 }
 
-
-/* =====================================================
+/* =========================================
    COMPONENT SCAN
-===================================================== */
+========================================= */
 
 function inspectNode(node, path, unsupported) {
-
-    if (!node || typeof node !== "object") {
-        return;
-    }
+    if (!node || typeof node !== "object") return;
 
     if (Array.isArray(node)) {
-
         for (let i = 0; i < node.length; i++) {
-
             inspectNode(
                 node[i],
                 path + "[" + i + "]",
                 unsupported
             );
         }
-
         return;
     }
 
     if (typeof node.type === "string") {
-
-        log(
-            "STRUCTURE | " +
-            path +
-            ".type = " +
-            node.type
-        );
+        log("STRUCTURE | " + path + ".type = " + node.type);
 
         const supported = {
-
             normalizer: [
-                "Sequence",
-                "Lowercase",
-                "Strip",
-                "Prepend",
-                "NFC",
-                "NFD",
-                "NFKC",
-                "NFKD",
-                "Replace",
-                "BertNormalizer"
+                "Sequence", "Lowercase", "Strip", "Prepend",
+                "NFC", "NFD", "NFKC", "NFKD",
+                "Replace", "BertNormalizer"
             ],
-
             pre_tokenizer: [
-                "Sequence",
-                "ByteLevel",
-                "Split",
-                "Whitespace",
-                "WhitespaceSplit",
-                "Digits",
-                "Punctuation",
-                "Metaspace",
+                "Sequence", "ByteLevel", "Split",
+                "Whitespace", "WhitespaceSplit",
+                "Digits", "Punctuation", "Metaspace",
                 "BertPreTokenizer"
             ],
-
             decoder: [
-                "Sequence",
-                "ByteLevel",
-                "BPEDecoder",
-                "Fuse",
-                "Strip",
-                "Replace",
-                "Metaspace",
-                "WordPiece"
+                "Sequence", "ByteLevel", "BPEDecoder",
+                "Fuse", "Strip", "Replace",
+                "Metaspace", "WordPiece"
             ],
-
             post_processor: [
-                "Sequence",
-                "TemplateProcessing",
-                "ByteLevel",
-                "RobertaProcessing",
+                "Sequence", "TemplateProcessing",
+                "ByteLevel", "RobertaProcessing",
                 "BertProcessing"
             ]
         };
 
-        const category =
-            path.split(".")[0];
+        const category = path.split(".")[0];
 
         if (
             supported[category] &&
             !supported[category].includes(node.type)
         ) {
-
-            unsupported.push(
-                category + "：" + node.type
-            );
+            unsupported.push(category + "：" + node.type);
         }
     }
 
     for (const [key, value] of Object.entries(node)) {
-
         inspectNode(
             value,
             path + "." + key,
@@ -226,15 +133,12 @@ function inspectNode(node, path, unsupported) {
     }
 }
 
-
-/* =====================================================
+/* =========================================
    ADDED TOKENS
-===================================================== */
+========================================= */
 
 function getAddedTokenStats(json) {
-
     const items = json.added_tokens || [];
-
     const ids = new Map();
 
     let specialCount = 0;
@@ -243,179 +147,140 @@ function getAddedTokenStats(json) {
     let maxId = -1;
 
     for (const item of items) {
+        if (item.special === true) specialCount++;
 
-        if (item.special === true) {
-            specialCount++;
-        }
-
-        if (
-            !Number.isInteger(item.id) ||
-            item.id < 0
-        ) {
-
+        if (!Number.isInteger(item.id) || item.id < 0) {
             invalidIds++;
-
             continue;
         }
 
-        if (ids.has(item.id)) {
-            duplicateIds++;
-        }
+        if (ids.has(item.id)) duplicateIds++;
 
         ids.set(item.id, item.content);
 
-        if (item.id > maxId) {
-            maxId = item.id;
-        }
+        if (item.id > maxId) maxId = item.id;
     }
 
     return {
-
         total: items.length,
-
         specialCount,
-
         duplicateIds,
-
         invalidIds,
-
         maxId,
-
         idMap: ids
     };
 }
 
-
-/* =====================================================
+/* =========================================
    VOCAB ID RANGE
-   Safari-safe
-===================================================== */
+========================================= */
 
 function inspectVocabIds(json) {
-
-    const vocab =
-        json.model?.vocab || {};
+    const vocab = json.model?.vocab || {};
 
     let count = 0;
     let min = Infinity;
     let max = -1;
     let invalid = 0;
+    let duplicate = 0;
 
     const seen = new Set();
 
-    let duplicate = 0;
-
     for (const value of Object.values(vocab)) {
-
         const id = Number(value);
 
-        if (
-            !Number.isInteger(id) ||
-            id < 0
-        ) {
-
+        if (!Number.isInteger(id) || id < 0) {
             invalid++;
-
             continue;
         }
 
         count++;
+        min = Math.min(min, id);
+        max = Math.max(max, id);
 
-        if (id < min) {
-            min = id;
-        }
-
-        if (id > max) {
-            max = id;
-        }
-
-        if (seen.has(id)) {
-            duplicate++;
-        }
-
+        if (seen.has(id)) duplicate++;
         seen.add(id);
     }
 
-    if (count === 0) {
-        min = -1;
-    }
+    if (count === 0) min = -1;
 
-    let missing = 0;
-
-    if (count > 0 && max >= min) {
-
-        const expected = max - min + 1;
-
-        missing = Math.max(
-            0,
-            expected - seen.size
-        );
-    }
+    const missing = count > 0 && max >= min
+        ? Math.max(0, max - min + 1 - seen.size)
+        : 0;
 
     return {
-
         count,
-
         min,
-
         max,
-
         invalid,
-
         duplicate,
-
         missing,
-
         uniqueCount: seen.size
     };
 }
 
+/* =========================================
+   TOKENIZER AUTO INITIALIZATION
+========================================= */
 
-/* =====================================================
-   TOKENIZER TEST
-===================================================== */
+async function ensureTokenizer() {
+    if (
+        window.DreamLiteTokenizer &&
+        typeof window.DreamLiteTokenizer.encode === "function"
+    ) {
+        log("PASS | Tokenizer 已经初始化");
+        return window.DreamLiteTokenizer;
+    }
 
-function testTokenizer() {
-
-    const tokenizer =
-        window.DreamLiteTokenizer;
+    const loader = window.DreamLiteTokenizerLoader;
 
     assert(
-        tokenizer &&
-        typeof tokenizer.encode === "function",
-        "DreamLiteTokenizer 尚未初始化，请先运行 Tokenizer"
+        loader && typeof loader.initialize === "function",
+        "Tokenizer 自动初始化接口不存在。请确认 tokenizer.js V1.3.0 已先加载。"
+    );
+
+    log("INFO | Tokenizer 尚未初始化，开始自动初始化");
+
+    await loader.initialize();
+
+    assert(
+        window.DreamLiteTokenizer &&
+        typeof window.DreamLiteTokenizer.encode === "function",
+        "Tokenizer 自动初始化后仍不可用"
+    );
+
+    log("PASS | Tokenizer 自动初始化完成");
+
+    return window.DreamLiteTokenizer;
+}
+
+/* =========================================
+   TOKENIZER TEST
+========================================= */
+
+function testTokenizer() {
+    const tokenizer = window.DreamLiteTokenizer;
+
+    assert(
+        tokenizer && typeof tokenizer.encode === "function",
+        "DreamLiteTokenizer 尚未初始化"
     );
 
     const samples = [
-
         "Hello world",
-
         "DreamLite local image generation",
-
         "一只穿宇航服的柴犬",
-
         "超写实摄影，电影感光效，8K高清",
-
         "こんにちは世界",
-
         "안녕하세요",
-
         "1234567890",
-
         "ABC xyz 123",
-
         "中文 English 123 日本語",
-
         "你好，世界！Hello!",
-
         "line one\nline two",
-
         "  leading and trailing  ",
-
         "emoji 😀 🚀 🐕",
-
         "punctuation !@#$%^&*()_+-=[]{}",
-
         "café naïve résumé"
     ];
 
@@ -423,15 +288,11 @@ function testTokenizer() {
     let failed = 0;
 
     for (const sample of samples) {
-
         try {
-
-            const ids =
-                tokenizer.encode(sample);
+            const ids = tokenizer.encode(sample);
 
             assert(
-                Array.isArray(ids) &&
-                ids.length > 0,
+                Array.isArray(ids) && ids.length > 0,
                 "编码结果为空"
             );
 
@@ -443,19 +304,15 @@ function testTokenizer() {
             log(
                 "TEST PASS | " +
                 JSON.stringify(sample) +
-                " | count=" +
-                ids.length
+                " | count=" + ids.length
             );
 
             passed++;
-
         } catch (error) {
-
             log(
                 "TEST FAIL | " +
                 JSON.stringify(sample) +
-                " | " +
-                error.message
+                " | " + error.message
             );
 
             failed++;
@@ -463,49 +320,28 @@ function testTokenizer() {
     }
 
     return {
-
         passed,
-
         failed,
-
         total: samples.length
     };
 }
 
-
-/* =====================================================
+/* =========================================
    EMBEDDING HEADER AUDIT
-   只读取 Safetensors Header
-===================================================== */
+========================================= */
 
 async function inspectEmbedding(runtime, textConfig, tokenizerMaxId) {
-
     const report = {
-
         fileFound: false,
-
         headerRead: false,
-
         tensorFound: false,
-
         shape: null,
-
         rows: null,
-
         columns: null,
-
-        configVocabSize: Number(
-            textConfig?.vocab_size || 0
-        ),
-
-        configHiddenSize: Number(
-            textConfig?.hidden_size || 0
-        ),
-
+        configVocabSize: Number(textConfig?.vocab_size || 0),
+        configHiddenSize: Number(textConfig?.hidden_size || 0),
         rowDifference: null,
-
         passed: false,
-
         error: null
     };
 
@@ -513,7 +349,6 @@ async function inspectEmbedding(runtime, textConfig, tokenizerMaxId) {
     log("========== EMBEDDING TENSOR SHAPE ==========");
 
     try {
-
         const embeddingFile = runtime.findFile(
             "text_encoder/model.safetensors"
         );
@@ -524,10 +359,7 @@ async function inspectEmbedding(runtime, textConfig, tokenizerMaxId) {
         );
 
         report.fileFound = true;
-
-        log(
-            "PASS | Text Encoder Safetensors 文件定位"
-        );
+        log("PASS | Text Encoder Safetensors 文件定位");
 
         assert(
             typeof runtime.readHeader === "function",
@@ -539,40 +371,30 @@ async function inspectEmbedding(runtime, textConfig, tokenizerMaxId) {
         );
 
         assert(
-            headerResult &&
-            headerResult.header,
+            headerResult && headerResult.header,
             "Safetensors Header 结构异常"
         );
 
         report.headerRead = true;
 
-        log(
-            "PASS | Safetensors Header 读取（未读取权重正文）"
-        );
+        log("PASS | Safetensors Header 读取（未读取权重正文）");
 
         const candidates = Object.entries(
             headerResult.header
-        ).filter(([name, info]) => {
-
-            return (
-                name !== "__metadata__" &&
-                /(^|\.)embed_tokens\.weight$/.test(name) &&
-                info &&
-                Array.isArray(info.shape)
-            );
-
-        });
+        ).filter(([name, info]) => (
+            name !== "__metadata__" &&
+            /(^|\.)embed_tokens\.weight$/.test(name) &&
+            info &&
+            Array.isArray(info.shape)
+        ));
 
         assert(
             candidates.length > 0,
             "Header 中找不到 embed_tokens.weight"
         );
 
-        const [tensorName, tensorInfo] =
-            candidates[0];
-
-        const shape =
-            tensorInfo.shape.map(Number);
+        const [tensorName, tensorInfo] = candidates[0];
+        const shape = tensorInfo.shape.map(Number);
 
         assert(
             shape.length === 2 &&
@@ -582,62 +404,24 @@ async function inspectEmbedding(runtime, textConfig, tokenizerMaxId) {
         );
 
         report.tensorFound = true;
-
         report.tensorName = tensorName;
-
         report.shape = shape;
-
         report.rows = shape[0];
-
         report.columns = shape[1];
+        report.rowDifference = shape[0] - report.configVocabSize;
 
-        report.rowDifference =
-            shape[0] - report.configVocabSize;
+        log("PASS | EMBEDDING TENSOR | " + tensorName);
+        log("EMBEDDING SHAPE | [" + shape.join(", ") + "]");
+        log("CONFIG VOCAB SIZE | " + report.configVocabSize);
+        log("EMBEDDING ROWS | " + shape[0]);
+        log("EMBEDDING HIDDEN SIZE | " + shape[1]);
+        log("CONFIG HIDDEN SIZE | " + report.configHiddenSize);
+        log("EMBEDDING ROWS MINUS CONFIG VOCAB | " + report.rowDifference);
 
-        log(
-            "PASS | EMBEDDING TENSOR | " +
-            tensorName
-        );
+        const rowsMatch = shape[0] === report.configVocabSize;
+        const columnsMatch = shape[1] === report.configHiddenSize;
 
-        log(
-            "EMBEDDING SHAPE | [" +
-            shape.join(", ") +
-            "]"
-        );
-
-        log(
-            "CONFIG VOCAB SIZE | " +
-            report.configVocabSize
-        );
-
-        log(
-            "EMBEDDING ROWS | " +
-            shape[0]
-        );
-
-        log(
-            "EMBEDDING HIDDEN SIZE | " +
-            shape[1]
-        );
-
-        log(
-            "CONFIG HIDDEN SIZE | " +
-            report.configHiddenSize
-        );
-
-        log(
-            "EMBEDDING ROWS MINUS CONFIG VOCAB | " +
-            report.rowDifference
-        );
-
-        const rowsMatch =
-            shape[0] === report.configVocabSize;
-
-        const columnsMatch =
-            shape[1] === report.configHiddenSize;
-
-        report.passed =
-            rowsMatch && columnsMatch;
+        report.passed = rowsMatch && columnsMatch;
 
         log(
             rowsMatch
@@ -651,86 +435,51 @@ async function inspectEmbedding(runtime, textConfig, tokenizerMaxId) {
                 : "FAIL | Embedding 列数与 config hidden_size 不一致"
         );
 
-        if (
-            rowsMatch &&
-            tokenizerMaxId < shape[0]
-        ) {
-
+        if (rowsMatch && tokenizerMaxId < shape[0]) {
             log(
                 "INFO | Embedding 行数比 Tokenizer 最大 ID + 1 多 " +
                 (shape[0] - (tokenizerMaxId + 1)) +
                 "；只报告数量，不推断这些行的用途"
             );
         }
-
     } catch (error) {
-
         report.error = error.message;
-
-        log(
-            "WAIT | Embedding Header 核验未完成 | " +
-            error.message
-        );
+        log("WAIT | Embedding Header 核验未完成 | " + error.message);
     }
 
     return report;
 }
 
-
-/* =====================================================
+/* =========================================
    MAIN AUDIT
-===================================================== */
+========================================= */
 
 async function run() {
-
     if (running) return;
 
     running = true;
 
-    const button =
-        $("dreamliteCompatButton");
+    const button = $("dreamliteCompatButton");
 
     if (button) {
-
         button.disabled = true;
-
         button.textContent = "审计中……";
     }
 
-    const output =
-        $("dreamliteCompatLog");
+    const output = $("dreamliteCompatLog");
 
     if (output) {
-
-        output.textContent =
-            "开始兼容性审计……";
+        output.textContent = "开始兼容性审计……";
     }
 
     try {
-
-        log(
-            "========== TOKENIZER COMPAT AUDIT V" +
-            VERSION +
-            " =========="
-        );
-
-
-        /* ---------------------------------------------
-           RUNTIME
-        --------------------------------------------- */
+        log("========== TOKENIZER COMPAT AUDIT V" + VERSION + " ==========");
 
         const runtime = getRuntime();
 
         log("PASS | 复用现有 Runtime");
-
         log("PASS | 复用现有 IndexedDB");
-
         log("PASS | 不重新导入模型");
-
-
-        /* ---------------------------------------------
-           TOKENIZER JSON
-        --------------------------------------------- */
 
         const json = await readJSON(
             runtime,
@@ -740,11 +489,6 @@ async function run() {
 
         log("PASS | tokenizer.json 读取");
 
-
-        /* ---------------------------------------------
-           TOKENIZER CONFIG
-        --------------------------------------------- */
-
         const config = await readJSON(
             runtime,
             "tokenizer/tokenizer_config.json",
@@ -753,408 +497,158 @@ async function run() {
 
         log("PASS | tokenizer_config.json 读取");
 
-
-        /* ---------------------------------------------
-           MODEL STRUCTURE
-        --------------------------------------------- */
-
         log("");
-
         log("========== MODEL STRUCTURE ==========");
 
-        log(
-            "MODEL TYPE | " +
-            json.model?.type
-        );
-
-        log(
-            "VOCAB COUNT | " +
-            Object.keys(json.model?.vocab || {}).length
-        );
-
-        log(
-            "MERGES COUNT | " +
-            (json.model?.merges?.length || 0)
-        );
-
-        log(
-            "BYTE FALLBACK | " +
-            json.model?.byte_fallback
-        );
-
-        log(
-            "FUSE UNK | " +
-            json.model?.fuse_unk
-        );
-
-        log(
-            "IGNORED TOKENS | " +
-            JSON.stringify(
-                json.model?.ignore_merges || []
-            )
-        );
-
-
-        /* ---------------------------------------------
-           PRE TOKENIZER
-        --------------------------------------------- */
+        log("MODEL TYPE | " + json.model?.type);
+        log("VOCAB COUNT | " + Object.keys(json.model?.vocab || {}).length);
+        log("MERGES COUNT | " + (json.model?.merges?.length || 0));
+        log("BYTE FALLBACK | " + json.model?.byte_fallback);
+        log("FUSE UNK | " + json.model?.fuse_unk);
+        log("IGNORED TOKENS | " + JSON.stringify(json.model?.ignore_merges || []));
 
         log("");
-
         log("========== PRE TOKENIZER ==========");
-
-        log(
-            "PRE TOKENIZER | " +
-            JSON.stringify(json.pre_tokenizer)
-        );
-
-
-        /* ---------------------------------------------
-           NORMALIZER
-        --------------------------------------------- */
+        log("PRE TOKENIZER | " + JSON.stringify(json.pre_tokenizer));
 
         log("");
-
         log("========== NORMALIZER ==========");
-
-        log(
-            "NORMALIZER | " +
-            JSON.stringify(json.normalizer)
-        );
-
-
-        /* ---------------------------------------------
-           DECODER
-        --------------------------------------------- */
+        log("NORMALIZER | " + JSON.stringify(json.normalizer));
 
         log("");
-
         log("========== DECODER ==========");
-
-        log(
-            "DECODER | " +
-            JSON.stringify(json.decoder)
-        );
-
-
-        /* ---------------------------------------------
-           POST PROCESSOR
-        --------------------------------------------- */
+        log("DECODER | " + JSON.stringify(json.decoder));
 
         log("");
-
         log("========== POST PROCESSOR ==========");
-
-        log(
-            "POST PROCESSOR | " +
-            JSON.stringify(json.post_processor)
-        );
-
-
-        /* ---------------------------------------------
-           ADDED TOKENS
-        --------------------------------------------- */
+        log("POST PROCESSOR | " + JSON.stringify(json.post_processor));
 
         log("");
-
         log("========== ADDED TOKENS ==========");
 
-        const added =
-            getAddedTokenStats(json);
+        const added = getAddedTokenStats(json);
 
-        log(
-            "ADDED TOKEN COUNT | " +
-            added.total
-        );
-
-        log(
-            "SPECIAL TOKEN COUNT | " +
-            added.specialCount
-        );
-
-        log(
-            "MAX ADDED TOKEN ID | " +
-            added.maxId
-        );
-
-        log(
-            "DUPLICATE ID COUNT | " +
-            added.duplicateIds
-        );
-
-        log(
-            "INVALID ID COUNT | " +
-            added.invalidIds
-        );
+        log("ADDED TOKEN COUNT | " + added.total);
+        log("SPECIAL TOKEN COUNT | " + added.specialCount);
+        log("MAX ADDED TOKEN ID | " + added.maxId);
+        log("DUPLICATE ID COUNT | " + added.duplicateIds);
+        log("INVALID ID COUNT | " + added.invalidIds);
 
         for (const item of json.added_tokens || []) {
-
             log(
-                "ADDED | " +
-                item.id +
-                " | " +
-                item.special +
-                " | " +
-                JSON.stringify(item.content)
+                "ADDED | " + item.id +
+                " | " + item.special +
+                " | " + JSON.stringify(item.content)
             );
         }
 
-
-        /* ---------------------------------------------
-           VOCAB ID RANGE
-        --------------------------------------------- */
-
         log("");
-
         log("========== VOCAB ID RANGE ==========");
 
-        const vocabInfo =
-            inspectVocabIds(json);
+        const vocabInfo = inspectVocabIds(json);
 
-        log(
-            "VOCAB MIN ID | " +
-            vocabInfo.min
-        );
-
-        log(
-            "VOCAB MAX ID | " +
-            vocabInfo.max
-        );
-
-        log(
-            "VOCAB ENTRY COUNT | " +
-            vocabInfo.count
-        );
-
-        log(
-            "VOCAB UNIQUE ID COUNT | " +
-            vocabInfo.uniqueCount
-        );
-
-        log(
-            "VOCAB INVALID ID COUNT | " +
-            vocabInfo.invalid
-        );
-
-        log(
-            "VOCAB DUPLICATE ID COUNT | " +
-            vocabInfo.duplicate
-        );
-
-        log(
-            "VOCAB MISSING ID COUNT | " +
-            vocabInfo.missing
-        );
-
-        log(
-            "ADDED TOKEN MAX ID | " +
-            added.maxId
-        );
-
-
-        /* ---------------------------------------------
-           TEXT ENCODER CONFIG
-        --------------------------------------------- */
-
-        log("");
-
-        log("========== TEXT ENCODER VOCAB ==========");
-
-        let textConfig = null;
-
-        let vocabDifference = null;
+        log("VOCAB MIN ID | " + vocabInfo.min);
+        log("VOCAB MAX ID | " + vocabInfo.max);
+        log("VOCAB ENTRY COUNT | " + vocabInfo.count);
+        log("VOCAB UNIQUE ID COUNT | " + vocabInfo.uniqueCount);
+        log("VOCAB INVALID ID COUNT | " + vocabInfo.invalid);
+        log("VOCAB DUPLICATE ID COUNT | " + vocabInfo.duplicate);
+        log("VOCAB MISSING ID COUNT | " + vocabInfo.missing);
 
         const tokenizerMaxId = Math.max(
             vocabInfo.max,
             added.maxId
         );
 
-        try {
+        log("");
+        log("========== TEXT ENCODER VOCAB ==========");
 
+        let textConfig = null;
+        let vocabDifference = null;
+
+        try {
             const root = await readJSON(
                 runtime,
                 "text_encoder/config.json",
                 5 * 1024 * 1024
             );
 
-            textConfig =
-                root.text_config || root;
+            textConfig = root.text_config || root;
 
-            log(
-                "TEXT MODEL TYPE | " +
-                textConfig.model_type
-            );
-
-            log(
-                "TEXT VOCAB SIZE | " +
-                textConfig.vocab_size
-            );
-
-            log(
-                "TEXT HIDDEN SIZE | " +
-                textConfig.hidden_size
-            );
-
-            log(
-                "TOKENIZER MAX ID | " +
-                tokenizerMaxId
-            );
-
-            log(
-                "TOKENIZER MAX ID + 1 | " +
-                (tokenizerMaxId + 1)
-            );
+            log("TEXT MODEL TYPE | " + textConfig.model_type);
+            log("TEXT VOCAB SIZE | " + textConfig.vocab_size);
+            log("TEXT HIDDEN SIZE | " + textConfig.hidden_size);
+            log("TOKENIZER MAX ID | " + tokenizerMaxId);
+            log("TOKENIZER MAX ID + 1 | " + (tokenizerMaxId + 1));
 
             vocabDifference =
-                Number(textConfig.vocab_size) -
-                (tokenizerMaxId + 1);
+                Number(textConfig.vocab_size) - (tokenizerMaxId + 1);
+
+            log("VOCAB SIZE DIFFERENCE | " + vocabDifference);
 
             log(
-                "VOCAB SIZE DIFFERENCE | " +
-                vocabDifference
+                vocabDifference === 0
+                    ? "PASS | Tokenizer ID 范围与 Text Encoder vocab_size 一致"
+                    : "WARN | Tokenizer ID 范围与 Text Encoder vocab_size 存在差异"
             );
-
-            if (vocabDifference === 0) {
-
-                log(
-                    "PASS | Tokenizer ID 范围与 Text Encoder vocab_size 一致"
-                );
-
-            } else {
-
-                log(
-                    "WARN | Tokenizer ID 范围与 Text Encoder vocab_size 存在差异"
-                );
-            }
-
         } catch (error) {
-
-            log(
-                "WARN | Text Encoder config 读取失败 | " +
-                error.message
-            );
+            log("WARN | Text Encoder config 读取失败 | " + error.message);
         }
 
-
-        /* ---------------------------------------------
-           EMBEDDING TENSOR
-        --------------------------------------------- */
-
-        const embeddingReport =
-            await inspectEmbedding(
-                runtime,
-                textConfig,
-                tokenizerMaxId
-            );
-
-
-        /* ---------------------------------------------
-           COMPONENT SCAN
-        --------------------------------------------- */
+        const embeddingReport = await inspectEmbedding(
+            runtime,
+            textConfig,
+            tokenizerMaxId
+        );
 
         log("");
-
         log("========== COMPONENT SCAN ==========");
 
         const unsupported = [];
 
-        inspectNode(
-            json.normalizer,
-            "normalizer",
-            unsupported
-        );
-
-        inspectNode(
-            json.pre_tokenizer,
-            "pre_tokenizer",
-            unsupported
-        );
-
-        inspectNode(
-            json.decoder,
-            "decoder",
-            unsupported
-        );
-
-        inspectNode(
-            json.post_processor,
-            "post_processor",
-            unsupported
-        );
+        inspectNode(json.normalizer, "normalizer", unsupported);
+        inspectNode(json.pre_tokenizer, "pre_tokenizer", unsupported);
+        inspectNode(json.decoder, "decoder", unsupported);
+        inspectNode(json.post_processor, "post_processor", unsupported);
 
         if (unsupported.length === 0) {
-
-            log(
-                "INFO | 未发现扫描规则之外的组件类型"
-            );
-
+            log("INFO | 未发现扫描规则之外的组件类型");
         } else {
-
             for (const item of unsupported) {
-
-                log(
-                    "WAIT | 需要实现的组件 | " +
-                    item
-                );
+                log("WAIT | 需要实现的组件 | " + item);
             }
         }
 
-
-        /* ---------------------------------------------
-           TOKENIZER EXECUTION
-        --------------------------------------------- */
-
         log("");
-
         log("========== CURRENT TOKENIZER TEST ==========");
+
+        await ensureTokenizer();
 
         const test = testTokenizer();
 
-        log(
-            "TEST PASSED | " +
-            test.passed
-        );
-
-        log(
-            "TEST FAILED | " +
-            test.failed
-        );
-
-
-        /* ---------------------------------------------
-           SPECIAL TOKEN TEST
-        --------------------------------------------- */
+        log("TEST PASSED | " + test.passed);
+        log("TEST FAILED | " + test.failed);
 
         log("");
-
         log("========== SPECIAL TOKEN CHECK ==========");
 
-        const tokenizer =
-            window.DreamLiteTokenizer;
+        const tokenizer = window.DreamLiteTokenizer;
 
-        // 只使用 tokenizer.json 中明确标记 special:true 的项目。
         const declaredSpecialTokens =
             (json.added_tokens || []).filter(
                 item => item.special === true
             );
 
         let specialPass = 0;
-
         let specialFail = 0;
 
         for (const item of declaredSpecialTokens) {
-
             let encoded = [];
 
             try {
-
-                encoded = tokenizer.encode(
-                    item.content
-                );
-
+                encoded = tokenizer.encode(item.content);
             } catch (error) {
-
-                // 当前 Token 记为失败，继续审计其他 Token。
+                // 继续检查其他 Token
             }
 
             const valid =
@@ -1162,14 +656,8 @@ async function run() {
                 encoded.length === 1 &&
                 encoded[0] === item.id;
 
-            if (valid) {
-
-                specialPass++;
-
-            } else {
-
-                specialFail++;
-            }
+            if (valid) specialPass++;
+            else specialFail++;
 
             log(
                 (valid ? "PASS" : "FAIL") +
@@ -1187,39 +675,16 @@ async function run() {
                 item => item.special !== true
             ).length;
 
-        log(
-            "DECLARED SPECIAL TOKEN COUNT | " +
-            declaredSpecialTokens.length
-        );
-
-        log(
-            "DECLARED NON-SPECIAL ADDED TOKEN COUNT | " +
-            declaredNonSpecialCount
-        );
-
-        log(
-            "SPECIAL PASS | " +
-            specialPass
-        );
-
-        log(
-            "SPECIAL FAIL | " +
-            specialFail
-        );
-
-
-        /* ---------------------------------------------
-           FINAL REPORT
-        --------------------------------------------- */
+        log("DECLARED SPECIAL TOKEN COUNT | " + declaredSpecialTokens.length);
+        log("DECLARED NON-SPECIAL ADDED TOKEN COUNT | " + declaredNonSpecialCount);
+        log("SPECIAL PASS | " + specialPass);
+        log("SPECIAL FAIL | " + specialFail);
 
         log("");
-
         log("========== FINAL REPORT ==========");
 
         log("PASS | tokenizer.json 读取");
-
         log("PASS | tokenizer_config 读取");
-
         log("PASS | BPE 结构读取");
 
         log(
@@ -1247,8 +712,7 @@ async function run() {
         );
 
         log(
-            specialPass === added.specialCount &&
-            specialFail === 0
+            specialPass === added.specialCount && specialFail === 0
                 ? "PASS | special=true Token ID 与实际编码逐项一致"
                 : "FAIL | special=true Token ID 检查"
         );
@@ -1265,45 +729,22 @@ async function run() {
                 : "WAIT | 组件仍需实现或核对"
         );
 
-        log(
-            "INFO | 组件名称识别通过不代表算法已经完整兼容"
-        );
-
-        log(
-            "INFO | 当前测试尚未与 Hugging Face 标准输出逐项对照"
-        );
-
-        log(
-            "INFO | 当前测试不能证明 Text Encoder GPU 前向已经完成"
-        );
-
+        log("INFO | 组件名称识别通过不代表算法已经完整兼容");
+        log("INFO | 当前测试尚未与 Hugging Face 标准输出逐项对照");
+        log("INFO | 当前测试不能证明 Text Encoder GPU 前向已经完成");
         log("========== AUDIT COMPLETE ==========");
 
-
-        /* ---------------------------------------------
-           RESULT OBJECT
-        --------------------------------------------- */
-
         window.DreamLiteTokenizerCompatAudit = {
-
             version: VERSION,
-
             test,
-
             unsupported,
-
             vocab: vocabInfo,
 
             addedTokenStats: {
-
                 total: added.total,
-
                 specialCount: added.specialCount,
-
                 duplicateIds: added.duplicateIds,
-
                 invalidIds: added.invalidIds,
-
                 maxId: added.maxId
             },
 
@@ -1316,16 +757,9 @@ async function run() {
                 : null,
 
             specialTokenAudit: {
-
-                declaredSpecialCount:
-                    added.specialCount,
-
-                passed:
-                    specialPass,
-
-                failed:
-                    specialFail,
-
+                declaredSpecialCount: added.specialCount,
+                passed: specialPass,
+                failed: specialFail,
                 declaredNonSpecialCount
             },
 
@@ -1333,63 +767,42 @@ async function run() {
         };
 
     } catch (error) {
-
-        log(
-            "FAIL | " +
-            error.message
-        );
-
+        log("FAIL | " + error.message);
         console.error(error);
 
     } finally {
-
         running = false;
 
         if (button) {
-
             button.disabled = false;
-
-            button.textContent =
-                "执行 Tokenizer 兼容性审计";
+            button.textContent = "执行 Tokenizer 兼容性审计";
         }
     }
 }
 
-
-/* =====================================================
+/* =========================================
    INSTALL UI
-===================================================== */
+========================================= */
 
 function install() {
+    const tab = $("tab-image");
 
-    const tab =
-        $("tab-image");
+    if (!tab || $("dreamliteCompatCard")) return;
 
-    if (
-        !tab ||
-        $("dreamliteCompatCard")
-    ) {
-        return;
-    }
-
-    const card =
-        document.createElement("div");
+    const card = document.createElement("div");
 
     card.className = "card";
-
     card.id = "dreamliteCompatCard";
 
     card.innerHTML = `
-
         <h3 style="color:#93c5fd;margin:0 0 10px">
-            DreamLite Tokenizer 兼容性审计 V1.2.0
+            DreamLite Tokenizer 兼容性审计 V1.3.0
         </h3>
 
         <div class="hint">
             检查本地 Tokenizer 配置、BPE 词表、
             Added Tokens、Text Encoder Embedding
-            和多语言编码。
-            不重新导入模型。
+            和多语言编码。不重新导入模型。
         </div>
 
         <button
@@ -1417,27 +830,20 @@ function install() {
 
     tab.appendChild(card);
 
-    $("dreamliteCompatButton").addEventListener(
-        "click",
-        run
-    );
+    $("dreamliteCompatButton").addEventListener("click", run);
 }
 
-
-/* =====================================================
+/* =========================================
    START
-===================================================== */
+========================================= */
 
 if (document.readyState === "loading") {
-
     document.addEventListener(
         "DOMContentLoaded",
         install,
         { once: true }
     );
-
 } else {
-
     install();
 }
 
