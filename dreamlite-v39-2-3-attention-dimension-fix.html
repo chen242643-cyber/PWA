@@ -1,0 +1,974 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V39.2.3 Attention Dimension Audit</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;padding:16px;background:#100f18;color:#f5f1fa;font:14px -apple-system,BlinkMacSystemFont,sans-serif}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.card{background:#211e2d;border:1px solid #393348;border-radius:12px;padding:14px;margin:12px 0}
+button{width:100%;padding:14px;border:0;border-radius:9px;background:#a78bfa;color:#171321;font-weight:700;font-size:15px;margin-top:8px}
+button:disabled{opacity:.5}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#090811;padding:12px;border-radius:9px;max-height:65vh;overflow:auto;font:12px/1.6 ui-monospace,monospace}
+.note{color:#bdb3d1;line-height:1.7;font-size:12px}
+.status{padding:10px;border-radius:8px;background:#171421;margin-top:10px;line-height:1.7}
+</style>
+</head>
+<body>
+<main>
+<h2>DreamLite V39.2.3 · Attention 维度修正审计</h2>
+
+<div class="card">
+<div class="note">
+修正 V39.2.2 将 Q/K/V 输入维度错误要求相等的问题。<br>
+Q 使用图像/隐藏特征输入；K/V 使用上下文输入，两者允许不同。<br>
+同时核对 GQA 候选头数、Output Projection、门控 FFN 维度及 UNet 专属配置。<br><br>
+只读取现有 IndexedDB 模型，不删除、不覆盖、不重新导入模型；本页面不执行完整生图。
+</div>
+<button id="run">开始完整诊断</button>
+<div class="status" id="status">等待运行……</div>
+</div>
+
+<div class="card">
+<b>完整诊断日志</b>
+<pre id="log">等待运行……</pre>
+<button id="copy">复制完整日志</button>
+</div>
+</main>
+
+<script type="module">
+import WebGPURuntime from "./engine/webgpu-runtime.js?v=18.0.1";
+
+const $=id=>document.getElementById(id);
+const box=$("log");
+const status=$("status");
+
+const DB_NAME="dreamlite-chunk-store-v1";
+const REQUIRED_STORES=["files","chunks"];
+
+let lines=[];
+
+function log(s=""){
+ lines.push(String(s));
+ box.textContent=lines.join("\n");
+ box.scrollTop=box.scrollHeight;
+}
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function err(e){
+ return (e?.name||"Error")+" | "+(e?.message||String(e));
+}
+
+function stores(db){
+ return Array.from(db.objectStoreNames);
+}
+
+/* 只读检查已有数据库，不创建或删除模型数据 */
+function inspectDB(name){
+ return new Promise((resolve,reject)=>{
+  let req;
+
+  try{
+   req=indexedDB.open(name);
+  }catch(e){
+   reject(e);
+   return;
+  }
+
+  req.onupgradeneeded=()=>{
+   try{req.transaction.abort()}catch(e){}
+  };
+
+  req.onsuccess=()=>{
+   const db=req.result;
+
+   const x={
+    name:db.name,
+    version:db.version,
+    stores:stores(db)
+   };
+
+   db.close();
+   resolve(x);
+  };
+
+  req.onerror=()=>{
+   reject(req.error||new Error("数据库打开失败"));
+  };
+
+  req.onblocked=()=>{
+   reject(new Error("数据库打开被其他页面阻塞"));
+  };
+ });
+}
+
+function countStore(name,store){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(name);
+
+  req.onupgradeneeded=()=>{
+   try{req.transaction.abort()}catch(e){}
+  };
+
+  req.onsuccess=()=>{
+   const db=req.result;
+
+   if(!db.objectStoreNames.contains(store)){
+    db.close();
+    resolve(null);
+    return;
+   }
+
+   try{
+    const tx=db.transaction(store,"readonly");
+    const r=tx.objectStore(store).count();
+
+    r.onsuccess=()=>{
+     const n=r.result;
+     db.close();
+     resolve(n);
+    };
+
+    r.onerror=()=>{
+     const e=r.error;
+     db.close();
+     reject(e);
+    };
+
+   }catch(e){
+    db.close();
+    reject(e);
+   }
+  };
+
+  req.onerror=()=>{
+   reject(req.error||new Error("数据库打开失败"));
+  };
+ });
+}
+
+function shape(t){
+ return t&&Array.isArray(t.shape)
+  ?"["+t.shape.join(",")+"]"
+  :"ABSENT";
+}
+
+function matrix(t){
+ return !!t&&
+  Array.isArray(t.shape)&&
+  t.shape.length===2&&
+  t.shape.every(n=>Number.isSafeInteger(n)&&n>0);
+}
+
+function vector(t){
+ return !!t&&
+  Array.isArray(t.shape)&&
+  t.shape.length===1&&
+  Number.isSafeInteger(t.shape[0])&&
+  t.shape[0]>0;
+}
+
+function modulePrefix(name){
+ const m=name.match(/^(.*?\.attentions?\.\d+)\./);
+ return m?m[1]+".":null;
+}
+
+function check(list,name,pass,detail){
+ list.push({
+  name,
+  pass:!!pass,
+  detail:String(detail??"")
+ });
+}
+
+/*
+ * Attention 维度验证
+ *
+ * 不再要求 Q/K/V 输入维度相等。
+ *
+ * Q 输入：隐藏特征维度
+ * K/V 输入：上下文特征维度
+ *
+ * K/V 输入需要彼此匹配。
+ */
+function validateAttention(prefix,block,kind,header,hidden){
+
+ const base=
+  prefix+
+  "transformer_blocks."+
+  block+"."+kind+".";
+
+ const get=s=>header[base+s]||null;
+
+ const q=get("to_q.weight");
+ const k=get("to_k.weight");
+ const v=get("to_v.weight");
+ const o=get("to_out.0.weight");
+
+ const nq=get("norm_q.weight");
+ const nk=get("norm_k.weight");
+
+ const checks=[];
+
+ check(
+  checks,
+  "Q/K/V/Output matrix",
+  matrix(q)&&matrix(k)&&matrix(v)&&matrix(o),
+  "Q="+shape(q)+
+  " K="+shape(k)+
+  " V="+shape(v)+
+  " O="+shape(o)
+ );
+
+ if(!(matrix(q)&&matrix(k)&&matrix(v)&&matrix(o))){
+  return{
+   checks,
+   pass:false
+  };
+ }
+
+ const qIn=q.shape[1];
+ const qOut=q.shape[0];
+
+ const kIn=k.shape[1];
+ const kOut=k.shape[0];
+
+ const vIn=v.shape[1];
+ const vOut=v.shape[0];
+
+ check(
+  checks,
+  "Q input matches hidden channels",
+  qIn===hidden,
+  "Q input="+qIn+" hidden="+hidden
+ );
+
+ check(
+  checks,
+  "K/V context input compatible",
+  kIn===vIn,
+  "K input="+kIn+
+  " V input="+vIn+
+  "（允许与 Q 输入不同）"
+ );
+
+ check(
+  checks,
+  "K/V output dimensions",
+  kOut===vOut,
+  "K output="+kOut+
+  " V output="+vOut
+ );
+
+ check(
+  checks,
+  "Output projection dimensions",
+  o.shape[1]===qOut&&o.shape[0]===hidden,
+  "O=["+o.shape+"]"+
+  " Q output="+qOut+
+  " hidden="+hidden
+ );
+
+ const normPair=
+  (!!nq&&!!nk)||
+  (!nq&&!nk);
+
+ check(
+  checks,
+  "Q/K norm 成对出现",
+  normPair,
+  "norm_q="+shape(nq)+
+  " norm_k="+shape(nk)
+ );
+
+ let headDim=null;
+ let headCandidate=false;
+ let gqaCandidate=false;
+ let ratio=null;
+
+ if(
+  nq&&nk&&
+  vector(nq)&&
+  vector(nk)&&
+  nq.shape[0]===nk.shape[0]
+ ){
+
+  headDim=nq.shape[0];
+
+  headCandidate=
+   qOut%headDim===0&&
+   kOut%headDim===0;
+
+  if(headCandidate){
+
+   const qHeads=qOut/headDim;
+   const kvHeads=kOut/headDim;
+
+   ratio=qHeads/kvHeads;
+
+   gqaCandidate=
+    Number.isInteger(ratio)&&
+    ratio>=1;
+  }
+
+  check(
+   checks,
+   "Head dimension / GQA candidate",
+   headCandidate&&gqaCandidate,
+   "headDim="+headDim+
+   " Q heads="+(qOut/headDim)+
+   " KV heads="+(kOut/headDim)+
+   " ratio="+ratio+
+   "（仅维度候选，非运行时证明）"
+  );
+
+ }else{
+
+  check(
+   checks,
+   "Head dimension / GQA candidate",
+   false,
+   "缺少有效且成对的 norm_q/norm_k 向量，暂不能推断"
+  );
+
+ }
+
+ return{
+  checks,
+  pass:checks.every(x=>x.pass),
+  qIn,
+  qOut,
+  kIn,
+  kOut,
+  vIn,
+  vOut,
+  headDim,
+  ratio
+ };
+}
+
+/*
+ * Transformer Block 验证
+ */
+function validateBlock(prefix,block,header){
+
+ const pre=
+  prefix+
+  "transformer_blocks."+
+  block+".";
+
+ const norm1=header[pre+"norm1.weight"];
+ const norm2=header[pre+"norm2.weight"];
+ const norm3=header[pre+"norm3.weight"];
+
+ const pin=header[prefix+"proj_in.weight"];
+ const pout=header[prefix+"proj_out.weight"];
+
+ const hidden=matrix(pin)?pin.shape[1]:null;
+
+ const checks=[];
+
+ check(
+  checks,
+  "Transformer input projection",
+  matrix(pin)&&
+  matrix(pout)&&
+  pin.shape[0]===hidden&&
+  pout.shape[0]===hidden&&
+  pout.shape[1]===hidden,
+  "proj_in="+shape(pin)+
+  " proj_out="+shape(pout)
+ );
+
+ for(const [n,t] of [
+  ["norm1",norm1],
+  ["norm2",norm2],
+  ["norm3",norm3]
+ ]){
+
+  if(t){
+
+   check(
+    checks,
+    n+" hidden width",
+    vector(t)&&t.shape[0]===hidden,
+    shape(t)+" hidden="+hidden
+   );
+
+  }
+
+ }
+
+ const attnKinds=[
+  "attn1",
+  "attn2"
+ ].filter(kind=>
+  header[pre+kind+".to_q.weight"]||
+  header[pre+kind+".to_k.weight"]||
+  header[pre+kind+".to_v.weight"]
+ );
+
+ const attentions=[];
+
+ for(const kind of attnKinds){
+
+  const a=validateAttention(
+   prefix,
+   block,
+   kind,
+   header,
+   hidden
+  );
+
+  attentions.push({
+   kind,
+   ...a
+  });
+
+  for(const c of a.checks){
+
+   checks.push({
+    name:kind+" "+c.name,
+    pass:c.pass,
+    detail:c.detail
+   });
+
+  }
+
+ }
+
+ /*
+  * 门控 FFN：
+  * 第一层输出通常为第二层输入的两倍。
+  */
+ const ff1=header[pre+"ff.net.0.proj.weight"];
+ const ff1b=header[pre+"ff.net.0.proj.bias"];
+
+ const ff2=header[pre+"ff.net.2.weight"];
+ const ff2b=header[pre+"ff.net.2.bias"];
+
+ const ffOK=
+  matrix(ff1)&&
+  matrix(ff2)&&
+  ff1.shape[1]===hidden&&
+  ff1.shape[0]===ff2.shape[1]*2&&
+  ff2.shape[0]===hidden;
+
+ check(
+  checks,
+  "Gated FFN split dimensions",
+  ffOK,
+  "ff1="+shape(ff1)+
+  " ff2="+shape(ff2)+
+  "（检查 first 输出=2×second 输入）"
+ );
+
+ if(ff1b){
+
+  check(
+   checks,
+   "FFN first bias",
+   vector(ff1b)&&
+   ff1b.shape[0]===ff1.shape[0],
+   shape(ff1b)
+  );
+
+ }
+
+ if(ff2b){
+
+  check(
+   checks,
+   "FFN second bias",
+   vector(ff2b)&&
+   ff2b.shape[0]===hidden,
+   shape(ff2b)
+  );
+
+ }
+
+ return{
+  block,
+  hidden,
+  checks,
+  attentions,
+  pass:checks.every(x=>x.pass)
+ };
+}
+
+/*
+ * 只读取 UNet/config.json。
+ * 不使用 text_encoder/config.json 代替。
+ */
+async function readUnetConfig(runtime){
+
+ const manifest=runtime.getModelManifest();
+
+ const f=manifest.find(x=>
+  /^unet\/config\.json$/i.test(x.path)
+ );
+
+ if(!f){
+
+  log(
+   "CONFIG INFO | 未找到 unet/config.json；"+
+   "不使用 text_encoder 配置替代。"
+  );
+
+  return null;
+ }
+
+ const file=runtime.findFile(f.path);
+
+ assert(
+  file,
+  "UNet 配置文件清单存在但 Runtime 找不到文件"
+ );
+
+ const size=Number(
+  file.actualSize||
+  file.expectedSize||
+  file.size||
+  f.size||
+  0
+ );
+
+ assert(
+  size>0&&size<=2*1024*1024,
+  "UNet 配置文件大小异常："+size
+ );
+
+ const bytes=await runtime
+  .getReader(file)
+  .read(0,size);
+
+ const cfg=JSON.parse(
+  new TextDecoder("utf-8",{fatal:true})
+   .decode(bytes)
+ );
+
+ log("UNET CONFIG | "+f.path);
+
+ const keys=[
+  "_class_name",
+  "in_channels",
+  "out_channels",
+  "block_out_channels",
+  "down_block_types",
+  "up_block_types",
+  "layers_per_block",
+  "transformer_layers_per_block",
+  "attention_head_dim",
+  "num_attention_heads",
+  "cross_attention_dim",
+  "use_linear_projection",
+  "only_cross_attention",
+  "addition_embed_type"
+ ];
+
+ for(const key of keys){
+
+  if(cfg[key]!==undefined){
+
+   log(
+    "UNET CONFIG | "+
+    key+" = "+
+    JSON.stringify(cfg[key])
+   );
+
+  }
+
+ }
+
+ return cfg;
+}
+
+/*
+ * 全部 Attention 模块审计
+ */
+async function audit(runtime){
+
+ log("\n========== UNET HEADER ==========");
+
+ const model=await runtime.readHeader(
+  "unet/diffusion_pytorch_model.safetensors"
+ );
+
+ assert(
+  model?.header&&model.tensorCount>0,
+  "UNet Safetensors Header 读取失败"
+ );
+
+ log(
+  "PASS | Header | tensors="+
+  model.tensorCount+
+  " bytes="+model.headerLength
+ );
+
+ const groups=new Map();
+
+ for(const [name,t] of Object.entries(model.header)){
+
+  if(name==="__metadata__")continue;
+
+  const p=modulePrefix(name);
+
+  if(!p)continue;
+
+  if(!groups.has(p)){
+   groups.set(p,[]);
+  }
+
+  groups.get(p).push(name);
+
+ }
+
+ log("\nATTENTION MODULES | "+groups.size);
+
+ const cfg=await readUnetConfig(runtime);
+
+ const results=[];
+
+ let totalBlocks=0;
+ let totalChecks=0;
+ let failed=0;
+
+ for(const [prefix,names] of
+  [...groups.entries()].sort((a,b)=>
+   a[0].localeCompare(b[0])
+  )
+ ){
+
+  const blockIds=[
+   ...new Set(
+    names.map(n=>{
+     const m=n.match(
+      /\.transformer_blocks\.(\d+)\./
+     );
+
+     return m?Number(m[1]):null;
+    }).filter(n=>n!==null)
+   )
+  ].sort((a,b)=>a-b);
+
+  log(
+   "\nMODULE | "+prefix+
+   " tensors="+names.length+
+   " transformer_blocks="+blockIds.length
+  );
+
+  const pin=model.header[prefix+"proj_in.weight"];
+
+  const hidden=matrix(pin)
+   ?pin.shape[1]
+   :null;
+
+  log(
+   "HIDDEN CHANNELS | "+hidden+
+   " proj_in="+shape(pin)+
+   " proj_out="+
+   shape(model.header[prefix+"proj_out.weight"])
+  );
+
+  for(const id of blockIds){
+
+   const r=validateBlock(
+    prefix,
+    id,
+    model.header
+   );
+
+   results.push({
+    prefix,
+    ...r
+   });
+
+   totalBlocks++;
+
+   for(const c of r.checks){
+
+    totalChecks++;
+
+    if(!c.pass)failed++;
+
+    log(
+     (c.pass?"PASS ":"FAIL ")+
+     prefix+"block."+id+
+     " | "+c.name+
+     " | "+c.detail
+    );
+
+   }
+
+   for(const a of r.attentions){
+
+    log(
+     "ATTENTION SUMMARY | "+a.kind+
+     " | Q input="+a.qIn+
+     " K/V input="+a.kIn+
+     " Q out="+a.qOut+
+     " KV out="+a.kOut+
+     " headDim="+a.headDim+
+     " GQA ratio candidate="+a.ratio
+    );
+
+   }
+
+  }
+
+ }
+
+ const pass=
+  results.length>0&&
+  failed===0;
+
+ log("\n========== V39.2.3 RESULT ==========");
+
+ log("Modules="+groups.size);
+ log("Transformer blocks="+totalBlocks);
+ log("Checks="+totalChecks);
+ log("Failed="+failed);
+
+ log(
+  "Attention dimension audit | "+
+  (pass?"PASS":"INCOMPLETE")
+ );
+
+ log(
+  "UNet config cross-check | "+
+  (cfg?"READ":"NOT AVAILABLE")
+ );
+
+ log("GPU Attention forward executed | NO");
+ log("CPU/GPU numerical parity executed | NO");
+ log("完整生图执行 | NO");
+
+ window.DreamLiteV3923AttentionAudit={
+  version:"39.2.3",
+  success:pass,
+  moduleCount:groups.size,
+  transformerBlockCount:totalBlocks,
+  totalChecks,
+  failedChecks:failed,
+  gpuAttentionExecuted:false,
+  cpuGpuParityExecuted:false,
+  generationExecuted:false
+ };
+
+ return pass;
+}
+
+async function run(){
+
+ $("run").disabled=true;
+
+ lines=[];
+ box.textContent="";
+
+ status.textContent="检查数据库……";
+
+ let runtime=null;
+
+ try{
+
+  log(
+   "========== DREAMLITE V39.2.3 DATABASE PREFLIGHT =========="
+  );
+
+  assert(
+   isSecureContext,
+   "需要 HTTPS 安全上下文"
+  );
+
+  assert(
+   navigator.gpu,
+   "当前浏览器不支持 WebGPU"
+  );
+
+  assert(
+   indexedDB,
+   "当前浏览器不支持 IndexedDB"
+  );
+
+  if(typeof indexedDB.databases==="function"){
+
+   try{
+
+    for(const d of await indexedDB.databases()){
+
+     log(
+      "DATABASE | "+d.name+
+      " | version="+d.version
+     );
+
+    }
+
+   }catch(e){
+
+    log("DATABASE INVENTORY INFO | "+err(e));
+
+   }
+
+  }else{
+
+   log(
+    "DATABASE INVENTORY INFO | "+
+    "当前浏览器不支持 databases()"
+   );
+
+  }
+
+  const db=await inspectDB(DB_NAME);
+
+  log(
+   "\nDATABASE | "+db.name+
+   " | version="+db.version+
+   " | stores="+db.stores.join(", ")
+  );
+
+  const missing=REQUIRED_STORES.filter(
+   s=>!db.stores.includes(s)
+  );
+
+  for(const s of db.stores){
+
+   try{
+
+    log(
+     "STORE COUNT | "+s+
+     " | "+await countStore(DB_NAME,s)
+    );
+
+   }catch(e){
+
+    log(
+     "STORE COUNT WARNING | "+
+     s+" | "+err(e)
+    );
+
+   }
+
+  }
+
+  assert(
+   missing.length===0,
+   "数据库缺少 Runtime 必需数据表："+missing.join(", ")
+  );
+
+  log(
+   "PASS | IndexedDB schema preflight（只读）"
+  );
+
+  log(
+   "\n========== START EXISTING MODEL RUNTIME =========="
+  );
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  assert(
+   init&&init.success===true,
+   "Runtime 初始化未返回 success:true"
+  );
+
+  log(
+   "PASS | Runtime initialized"+
+   " | files="+init.files+
+   " chunks="+init.chunks
+  );
+
+  const pass=await audit(runtime);
+
+  status.textContent=pass
+   ?"维度审计通过；GPU Attention 前向仍未执行。"
+   :"维度审计仍有未通过项目，请复制日志。";
+
+ }catch(e){
+
+  log("\n========== AUDIT FAILED ==========");
+
+  log("ERROR | "+err(e));
+
+  log(
+   "STACK | "+
+   (e?.stack||"Unavailable")
+  );
+
+  window.DreamLiteV3923AttentionAudit={
+   version:"39.2.3",
+   success:false,
+   error:err(e),
+   gpuAttentionExecuted:false
+  };
+
+  status.textContent="诊断失败，请复制完整日志。";
+
+ }finally{
+
+  if(runtime){
+
+   try{
+
+    runtime.destroy();
+
+    log(
+     "INFO | Runtime/GPU/DB 连接已释放；"+
+     "模型记录未删除。"
+    );
+
+   }catch(e){
+
+    log("DESTROY WARNING | "+err(e));
+
+   }
+
+  }
+
+  $("run").disabled=false;
+
+ }
+
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+
+ const value=lines.join("\n");
+
+ try{
+
+  await navigator.clipboard.writeText(value);
+
+  status.textContent="完整日志已复制。";
+
+ }catch(e){
+
+  const t=document.createElement("textarea");
+
+  t.value=value;
+
+  document.body.appendChild(t);
+
+  t.select();
+
+  document.execCommand("copy");
+
+  t.remove();
+
+  status.textContent="已尝试复制完整日志。";
+
+ }
+
+});
+</script>
+</body>
+</html>
