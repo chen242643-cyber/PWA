@@ -358,178 +358,264 @@ async function readTensor(model, tensor) {
     ) {
         const length = Math.min(
             rawTileElements,
-            tensor.elements - offset
-        );
-
-        const raw = await model.reader.read(
-            dataStart + offset * 2,
-            length * 2
-        );
-
-        assert(
-            raw.byteLength === length * 2,
-            "权重分块读取长度错误：" + tensor.name
-        );
-
-        const decoded = decodeBF16(raw);
-
-        output.set(decoded, offset);
-
-        completed += length;
-
-        log(
-            "WEIGHT TILE | " +
-            tensor.name +
-            " | " +
-            completed +
-            "/" +
-            tensor.elements
-        );
-
-        await new Promise(resolve =>
-            setTimeout(resolve, 0)
-        );
-    }
-
-    checkFinite(
-        "Weight " + tensor.name,
-        output
+                    name + " 权重 Shape 错误"
     );
 
-    log(
-        "PASS | 分块权重读取完成 | " +
-        tensor.name
+    return executeKernel(
+        device,
+        name,
+        RMS_SHADER,
+        [input, weight],
+        input.length,
+        makeParams(
+            [rows, dim, epsilon, 0],
+            [2]
+        ),
+        rows
     );
-
-    return output;
-}
-
-async function readOptionalBias(model, tensor, length) {
-    if (!tensor) {
-        return new Float32Array(length);
-    }
-
-    return readTensor(model, tensor);
 }
 
 /* =====================================
-   GPU PARAMS
+   LINEAR PROJECTION
 ===================================== */
 
-function makeParams(values, floatIndexes = []) {
-    const buffer = new ArrayBuffer(
-        values.length * 4
-    );
+const LINEAR_SHADER = `
+struct Params {
+    rows: u32,
+    inputDim: u32,
+    outputDim: u32,
+    pad: u32
+};
 
-    const view = new DataView(buffer);
+@group(0) @binding(0)
+var<storage, read> x: array<f32>;
 
-    for (let i = 0; i < values.length; i++) {
-        if (floatIndexes.includes(i)) {
-            view.setFloat32(
-                i * 4,
-                Number(values[i]),
-                true
-            );
-        } else {
-            view.setUint32(
-                i * 4,
-                Number(values[i]),
-                true
-            );
-        }
+@group(0) @binding(1)
+var<storage, read> w: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read> bias: array<f32>;
+
+@group(0) @binding(3)
+var<storage, read_write> y: array<f32>;
+
+@group(0) @binding(4)
+var<uniform> p: Params;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>
+) {
+    let index = gid.x;
+
+    let total = p.rows * p.outputDim;
+
+    if (index >= total) {
+        return;
     }
 
-    return new Uint8Array(buffer);
+    let row = index / p.outputDim;
+    let col = index % p.outputDim;
+
+    let inputBase = row * p.inputDim;
+    let weightBase = col * p.inputDim;
+
+    var sum = bias[col];
+
+    for (
+        var i = 0u;
+        i < p.inputDim;
+        i = i + 1u
+    ) {
+        sum +=
+            x[inputBase + i] *
+            w[weightBase + i];
+    }
+
+    y[index] = sum;
 }
+`;
 
-/* =====================================
-   GPU COMPUTE ENGINE
-===================================== */
-
-async function executeKernel(
+async function runLinear(
     device,
-    name,
-    shader,
-    inputs,
-    outputLength,
-    params,
-    dispatchCount
+    input,
+    weight,
+    bias,
+    rows,
+    inputDim,
+    outputDim,
+    name
 ) {
     assert(
-        outputLength > 0,
-        name + " 输出长度无效"
+        input.length === rows * inputDim,
+        name + " 输入 Shape 错误"
     );
+
+    assert(
+        weight.length === inputDim * outputDim,
+        name + " 权重 Shape 错误"
+    );
+
+    assert(
+        bias.length === outputDim,
+        name + " Bias Shape 错误"
+    );
+
+    return executeKernel(
+        device,
+        name,
+        LINEAR_SHADER,
+        [input, weight, bias],
+        rows * outputDim,
+        makeParams([
+            rows,
+            inputDim,
+            outputDim,
+            0
+        ]),
+        Math.ceil(
+            rows * outputDim / 64
+        )
+    );
+}
+
+/* =====================================
+   SPLIT QKV
+===================================== */
+
+const SPLIT_QKV_SHADER = `
+struct Params {
+    rows: u32,
+    hidden: u32,
+    qDim: u32,
+    kvDim: u32
+};
+
+@group(0) @binding(0)
+var<storage, read> fused: array<f32>;
+
+@group(0) @binding(1)
+var<storage, read_write> q: array<f32>;
+
+@group(0) @binding(2)
+var<storage, read_write> k: array<f32>;
+
+@group(0) @binding(3)
+var<storage, read_write> v: array<f32>;
+
+@group(0) @binding(4)
+var<uniform> p: Params;
+
+@compute @workgroup_size(64)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>
+) {
+    let index = gid.x;
+
+    let total = p.rows * (
+        p.qDim + p.kvDim + p.kvDim
+    );
+
+    if (index >= total) {
+        return;
+    }
+
+    let row = index / (
+        p.qDim + p.kvDim + p.kvDim
+    );
+
+    let col = index % (
+        p.qDim + p.kvDim + p.kvDim
+    );
+
+    let base = row * (
+        p.qDim + p.kvDim + p.kvDim
+    );
+
+    if (col < p.qDim) {
+        q[row * p.qDim + col] =
+            fused[base + col];
+
+    } else if (
+        col < p.qDim + p.kvDim
+    ) {
+        let kCol = col - p.qDim;
+
+        k[row * p.kvDim + kCol] =
+            fused[base + col];
+
+    } else {
+        let vCol =
+            col - p.qDim - p.kvDim;
+
+        v[row * p.kvDim + vCol] =
+            fused[base + col];
+    }
+}
+`;
+
+async function splitQKV(
+    device,
+    fused,
+    rows
+) {
+    const qDim = Q_HEADS * HEAD_DIM;
+    const kvDim = KV_HEADS * HEAD_DIM;
+
+    const q = new Float32Array(rows * qDim);
+    const k = new Float32Array(rows * kvDim);
+    const v = new Float32Array(rows * kvDim);
 
     const resources = [];
 
     try {
-        const inputBuffers = inputs.map(
-            (data, index) => {
-                assert(
-                    data instanceof Float32Array,
-                    name + " 输入不是 Float32Array"
-                );
-
-                const size = Math.max(
-                    4,
-                    Math.ceil(data.byteLength / 4) * 4
-                );
-
-                assert(
-                    size <= device.limits.maxBufferSize &&
-                    size <= device.limits.maxStorageBufferBindingSize,
-                    name + " 输入 GPU Buffer 超限"
-                );
-
-                const buffer = device.createBuffer({
-                    size,
-                    usage:
-                        GPUBufferUsage.STORAGE |
-                        GPUBufferUsage.COPY_DST,
-                    label:
-                        name + " Input " + index
-                });
-
-                device.queue.writeBuffer(
-                    buffer,
-                    0,
-                    data
-                );
-
-                resources.push(buffer);
-
-                return buffer;
-            }
-        );
-
-        const outputBytes = outputLength * 4;
-
-        assert(
-            outputBytes <= device.limits.maxBufferSize &&
-            outputBytes <= device.limits.maxStorageBufferBindingSize,
-            name + " 输出 GPU Buffer 超限"
-        );
-
-        const outputBuffer = device.createBuffer({
-            size: outputBytes,
+        const inputBuffer = device.createBuffer({
+            size: fused.byteLength,
             usage:
                 GPUBufferUsage.STORAGE |
-                GPUBufferUsage.COPY_SRC,
-            label: name + " Output"
+                GPUBufferUsage.COPY_DST
         });
 
-        resources.push(outputBuffer);
+        resources.push(inputBuffer);
+
+        device.queue.writeBuffer(
+            inputBuffer,
+            0,
+            fused
+        );
+
+        const qBuffer = device.createBuffer({
+            size: q.byteLength,
+            usage: GPUBufferUsage.STORAGE
+        });
+
+        const kBuffer = device.createBuffer({
+            size: k.byteLength,
+            usage: GPUBufferUsage.STORAGE
+        });
+
+        const vBuffer = device.createBuffer({
+            size: v.byteLength,
+            usage: GPUBufferUsage.STORAGE
+        });
+
+        resources.push(qBuffer, kBuffer, vBuffer);
+
+        const params = makeParams([
+            rows,
+            HIDDEN,
+            qDim,
+            kvDim
+        ]);
 
         const uniformBuffer = device.createBuffer({
-            size: Math.max(
-                16,
-                Math.ceil(params.byteLength / 16) * 16
-            ),
+            size: 16,
             usage:
                 GPUBufferUsage.UNIFORM |
-                GPUBufferUsage.COPY_DST,
-            label: name + " Uniform"
+                GPUBufferUsage.COPY_DST
         });
+
+        resources.push(uniformBuffer);
 
         device.queue.writeBuffer(
             uniformBuffer,
@@ -537,20 +623,8 @@ async function executeKernel(
             params
         );
 
-        resources.push(uniformBuffer);
-
-        const readBuffer = device.createBuffer({
-            size: outputBytes,
-            usage:
-                GPUBufferUsage.COPY_DST |
-                GPUBufferUsage.MAP_READ,
-            label: name + " Readback"
-        });
-
-        resources.push(readBuffer);
-
         const module = device.createShaderModule({
-            code: shader
+            code: SPLIT_QKV_SHADER
         });
 
         const pipeline = device.createComputePipeline({
@@ -561,49 +635,79 @@ async function executeKernel(
             }
         });
 
-        const entries = [];
-
-        inputBuffers.forEach((buffer, index) => {
-            entries.push({
-                binding: index,
-                resource: { buffer }
-            });
-        });
-
-        entries.push({
-            binding: inputBuffers.length,
-            resource: {
-                buffer: outputBuffer
-            }
-        });
-
-        entries.push({
-            binding: inputBuffers.length + 1,
-            resource: {
-                buffer: uniformBuffer
-            }
-        });
-
         const bindGroup = device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
-            entries
+            entries: [
+                {
+                    binding: 0,
+                    resource: { buffer: inputBuffer }
+                },
+                {
+                    binding: 1,
+                    resource: { buffer: qBuffer }
+                },
+                {
+                    binding: 2,
+                    resource: { buffer: kBuffer }
+                },
+                {
+                    binding: 3,
+                    resource: { buffer: vBuffer }
+                },
+                {
+                    binding: 4,
+                    resource: { buffer: uniformBuffer }
+                }
+            ]
         });
 
         const encoder = device.createCommandEncoder();
-
         const pass = encoder.beginComputePass();
 
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup);
-        pass.dispatchWorkgroups(dispatchCount);
+
+        pass.dispatchWorkgroups(
+            Math.ceil(
+                rows * (qDim + kvDim * 2) / 64
+            )
+        );
+
         pass.end();
 
+        const qRead = device.createBuffer({
+            size: q.byteLength,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        const kRead = device.createBuffer({
+            size: k.byteLength,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        const vRead = device.createBuffer({
+            size: v.byteLength,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ
+        });
+
+        resources.push(qRead, kRead, vRead);
+
         encoder.copyBufferToBuffer(
-            outputBuffer,
-            0,
-            readBuffer,
-            0,
-            outputBytes
+            qBuffer, 0, qRead, 0, q.byteLength
+        );
+
+        encoder.copyBufferToBuffer(
+            kBuffer, 0, kRead, 0, k.byteLength
+        );
+
+        encoder.copyBufferToBuffer(
+            vBuffer, 0, vRead, 0, v.byteLength
         );
 
         device.queue.submit([
@@ -612,22 +716,41 @@ async function executeKernel(
 
         await device.queue.onSubmittedWorkDone();
 
-        await readBuffer.mapAsync(
-            GPUMapMode.READ
+        await Promise.all([
+            qRead.mapAsync(GPUMapMode.READ),
+            kRead.mapAsync(GPUMapMode.READ),
+            vRead.mapAsync(GPUMapMode.READ)
+        ]);
+
+        q.set(
+            new Float32Array(
+                qRead.getMappedRange().slice(0)
+            )
         );
 
-        const result = new Float32Array(
-            readBuffer.getMappedRange().slice(0)
+        k.set(
+            new Float32Array(
+                kRead.getMappedRange().slice(0)
+            )
         );
 
-        readBuffer.unmap();
+        v.set(
+            new Float32Array(
+                vRead.getMappedRange().slice(0)
+            )
+        );
 
-        checkFinite(name, result);
+        qRead.unmap();
+        kRead.unmap();
+        vRead.unmap();
 
-        log("PASS | " + name + " GPU Dispatch");
-        log("PASS | " + name + " GPU Readback");
+        checkFinite("Q Projection", q);
+        checkFinite("K Projection", k);
+        checkFinite("V Projection", v);
 
-        return result;
+        log("PASS | GPU QKV Split");
+
+        return { q, k, v };
 
     } finally {
         for (const resource of resources) {
@@ -637,8 +760,7 @@ async function executeKernel(
         }
     }
 }
-
-/* =====================================
+    /* =====================================
    RMS NORM
 ===================================== */
 
@@ -1077,8 +1199,7 @@ async function runGQA(device, q, k, v, seq) {
         [q, k, v],
         seq * HIDDEN,
         makeParams([
-            seq,
-            Q_HEADS,
+            seq,            Q_HEADS,
             KV_HEADS,
             HEAD_DIM
         ]),
@@ -1368,8 +1489,7 @@ async function prepare() {
         tensors
     };
 }
-
-async function runPreflight() {
+    async function runPreflight() {
     const report = {
         version: VERSION,
         success: false,
@@ -1441,32 +1561,201 @@ function openStateDB() {
     });
 }
 
+/* =====================================
+   LAYER 1 CHECKPOINT COMPARISON
+===================================== */
+
+function sameLayer1Checkpoint(
+    previous,
+    result,
+    hiddenBuffer
+) {
+    if (!previous || !result) {
+        return false;
+    }
+
+    if (
+        previous.layerIndex !== 1 ||
+        previous.sequenceLength !== result.sequenceLength ||
+        previous.hiddenSize !== HIDDEN
+    ) {
+        return false;
+    }
+
+    if (
+        !Array.isArray(previous.tokenIds) ||
+        !Array.isArray(result.tokenIds) ||
+        previous.tokenIds.length !== result.tokenIds.length
+    ) {
+        return false;
+    }
+
+    for (
+        let i = 0;
+        i < result.tokenIds.length;
+        i++
+    ) {
+        if (
+            previous.tokenIds[i] !==
+            result.tokenIds[i]
+        ) {
+            return false;
+        }
+    }
+
+    if (
+        !(previous.hiddenStates instanceof ArrayBuffer) ||
+        previous.hiddenStates.byteLength !== hiddenBuffer.byteLength
+    ) {
+        return false;
+    }
+
+    const oldStates = new Float32Array(
+        previous.hiddenStates
+    );
+
+    const newStates = new Float32Array(
+        hiddenBuffer
+    );
+
+    if (
+        oldStates.length !== newStates.length
+    ) {
+        return false;
+    }
+
+    for (
+        let i = 0;
+        i < newStates.length;
+        i++
+    ) {
+        if (
+            !Object.is(
+                oldStates[i],
+                newStates[i]
+            )
+        ) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/* =====================================
+   SAVE LAYER 1 CHECKPOINT
+===================================== */
+
 async function saveLayerState(result) {
+    assert(
+        result &&
+        result.hiddenStates instanceof Float32Array,
+        "Layer 1 Hidden States 必须是 Float32Array"
+    );
+
+    assert(
+        result.hiddenStates.length ===
+        result.sequenceLength * HIDDEN,
+        "Layer 1 保存数据 Shape 错误"
+    );
+
+    checkFinite(
+        "Layer 1 Checkpoint",
+        result.hiddenStates
+    );
+
+    const source = result.hiddenStates;
+
+    const hiddenBuffer = source.buffer.slice(
+        source.byteOffset,
+        source.byteOffset + source.byteLength
+    );
+
     const db = await openStateDB();
 
     try {
-        await new Promise((resolve, reject) => {
+        const outcome = await new Promise((resolve, reject) => {
             const transaction = db.transaction(
                 [STATE_STORE],
                 "readwrite"
             );
 
-            transaction.objectStore(STATE_STORE).put({
-                key: STATE_KEY,
-                version: VERSION,
-                layerIndex: 1,
-                sequenceLength: result.sequenceLength,
-                hiddenSize: HIDDEN,
-                outputShape: result.outputShape,
-                tokenIds: result.tokenIds,
-                prompt: result.prompt || "",
-                ropeType: result.ropeType,
-                numericalParityVerified: false,
-                savedAt: new Date().toISOString(),
-                hiddenStates: result.hiddenStates.buffer.slice(0)
-            });
+            const store = transaction.objectStore(
+                STATE_STORE
+            );
 
-            transaction.oncomplete = resolve;
+            const getRequest = store.get(
+                STATE_KEY
+            );
+
+            let preserved = false;
+            let invalidatedCount = 0;
+
+            getRequest.onsuccess = () => {
+                try {
+                    const previous =
+                        getRequest.result || null;
+
+                    preserved = sameLayer1Checkpoint(
+                        previous,
+                        result,
+                        hiddenBuffer
+                    );
+
+                    if (!preserved) {
+                        for (
+                            let layer = 2;
+                            layer <= 27;
+                            layer++
+                        ) {
+                            const key = "layer-" + layer;
+
+                            store.delete(key);
+
+                            invalidatedCount++;
+                        }
+                    }
+
+                    store.put({
+                        key: STATE_KEY,
+                        version: VERSION,
+                        layerIndex: 1,
+                        sequenceLength: result.sequenceLength,
+                        hiddenSize: HIDDEN,
+                        outputShape: result.outputShape,
+                        tokenIds: result.tokenIds,
+                        prompt: result.prompt || "",
+                        ropeType: result.ropeType,
+                        numericalParityVerified: false,
+                        savedAt: new Date().toISOString(),
+                        hiddenStates: hiddenBuffer
+                    });
+
+                } catch (error) {
+                    reject(error);
+                    try {
+                        transaction.abort();
+                    } catch (_) {}
+                }
+            };
+
+            getRequest.onerror = () => {
+                reject(
+                    getRequest.error ||
+                    new Error("读取旧 Layer 1 checkpoint 失败")
+                );
+
+                try {
+                    transaction.abort();
+                } catch (_) {}
+            };
+
+            transaction.oncomplete = () => {
+                resolve({
+                    preserved,
+                    invalidatedCount
+                });
+            };
 
             transaction.onerror = () => {
                 reject(
@@ -1482,6 +1771,8 @@ async function saveLayerState(result) {
                 );
             };
         });
+
+        return outcome;
 
     } finally {
         db.close();
@@ -1559,8 +1850,7 @@ async function loadSavedState() {
         db.close();
     }
 }
-
-/* =====================================
+    /* =====================================
    COMPLETE LAYER 1 EXECUTION
 ===================================== */
 
@@ -2063,13 +2353,24 @@ async function run() {
         --------------------------------- */
 
         try {
-            await saveLayerState(result);
+            const saveOutcome = await saveLayerState(result);
 
             result.savedToIndexedDB = true;
+            result.downstreamCheckpointsPreserved =
+                saveOutcome.preserved;
+            result.downstreamCheckpointsInvalidated =
+                saveOutcome.invalidatedCount;
 
-            log(
-                "PASS | Layer 1 输出已保存到独立 IndexedDB"
-            );
+            if (saveOutcome.preserved) {
+                log(
+                    "PASS | Layer 1 与旧 checkpoint 完全一致 | Layer 2-27 保留"
+                );
+            } else {
+                log(
+                    "PASS | Layer 1 checkpoint 已更新 | 已清除旧 Layer 2-27 checkpoint | count=" +
+                    saveOutcome.invalidatedCount
+                );
+            }
 
         } catch (saveError) {
             result.savedToIndexedDB = false;
@@ -2090,6 +2391,12 @@ async function run() {
         resultReport.outputShape = result.outputShape;
         resultReport.savedToIndexedDB =
             result.savedToIndexedDB;
+
+        resultReport.downstreamCheckpointsPreserved =
+            result.downstreamCheckpointsPreserved === true;
+
+        resultReport.downstreamCheckpointsInvalidated =
+            result.downstreamCheckpointsInvalidated || 0;
 
         log("========== LAYER 1 FINAL SUMMARY ==========");
 
@@ -2196,8 +2503,7 @@ async function run() {
         }
     }
 }
-
-/* =====================================
+    /* =====================================
    UI
 ===================================== */
 
