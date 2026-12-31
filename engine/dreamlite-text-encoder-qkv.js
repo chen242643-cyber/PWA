@@ -6,12 +6,7 @@
  * Real Layer 0 RMSNorm
  * Real Q / K / V projection
  *
- * Reuse:
- * - Existing DreamLite Runtime
- * - Existing IndexedDB
- * - Existing GPU Device
- * - Existing local Tokenizer
- *
+ * Reuse existing Runtime / IndexedDB / GPU Device / Tokenizer
  * No API
  * No server
  * No model re-import
@@ -33,9 +28,7 @@ let running = false;
 const $ = id => document.getElementById(id);
 
 function assert(condition, message) {
-    if (!condition) {
-        throw new Error(message);
-    }
+    if (!condition) throw new Error(message);
 }
 
 function log(message) {
@@ -84,13 +77,10 @@ function decodeBF16(raw) {
         raw.byteLength / 2
     );
 
-    const bits = new Uint32Array(
-        output.buffer
-    );
+    const bits = new Uint32Array(output.buffer);
 
     for (let i = 0; i < output.length; i++) {
-        bits[i] =
-            view.getUint16(i * 2, true) << 16;
+        bits[i] = view.getUint16(i * 2, true) << 16;
     }
 
     return output;
@@ -99,17 +89,11 @@ function decodeBF16(raw) {
 function getTensor(model, name, expectedShape) {
     const item = model.header[name];
 
-    assert(
-        item,
-        "找不到真实模型权重：" + name
-    );
+    assert(item, "找不到真实模型权重：" + name);
 
     assert(
         item.dtype === "BF16",
-        "权重不是 BF16：" +
-        name +
-        " / " +
-        item.dtype
+        "权重不是 BF16：" + name + " / " + item.dtype
     );
 
     if (expectedShape) {
@@ -117,9 +101,7 @@ function getTensor(model, name, expectedShape) {
             JSON.stringify(item.shape) ===
             JSON.stringify(expectedShape),
             "权重 Shape 错误：" +
-            name +
-            " / " +
-            JSON.stringify(item.shape)
+            name + " / " + JSON.stringify(item.shape)
         );
     }
 
@@ -167,8 +149,7 @@ async function readTensorRange(
     );
 
     assert(
-        raw &&
-        raw.byteLength === length * 2,
+        raw && raw.byteLength === length * 2,
         "权重读取长度不正确：" + tensor.name
     );
 
@@ -187,13 +168,11 @@ async function readJSON(runtime, path) {
     );
 
     assert(
-        size > 0 &&
-        size < 5 * 1024 * 1024,
+        size > 0 && size < 5 * 1024 * 1024,
         "配置文件大小异常：" + path
     );
 
     const reader = runtime.getReader(file);
-
     const bytes = await reader.read(0, size);
 
     return JSON.parse(
@@ -216,9 +195,7 @@ function checkFinite(name, data) {
             continue;
         }
 
-        if (value !== 0) {
-            nonZero++;
-        }
+        if (value !== 0) nonZero++;
 
         min = Math.min(min, value);
         max = Math.max(max, value);
@@ -244,6 +221,10 @@ function checkFinite(name, data) {
     };
 }
 
+/*
+ * 修复重点：
+ * queue.writeBuffer 要求目标 Buffer 具有 COPY_DST 权限。
+ */
 function createBuffer(
     device,
     data,
@@ -267,7 +248,7 @@ function createBuffer(
 
     const buffer = device.createBuffer({
         size,
-        usage,
+        usage: usage | GPUBufferUsage.COPY_DST,
         label
     });
 
@@ -351,7 +332,6 @@ fn main(
         i = i + 1u
     ) {
         let value = inputData[base + i];
-
         squareSum += value * value;
     }
 
@@ -516,33 +496,19 @@ async function runRMSNorm(
         const bindGroup = device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
             entries: [
-                {
-                    binding: 0,
-                    resource: { buffer: inputBuffer }
-                },
-                {
-                    binding: 1,
-                    resource: { buffer: normBuffer }
-                },
-                {
-                    binding: 2,
-                    resource: { buffer: outputBuffer }
-                },
-                {
-                    binding: 3,
-                    resource: { buffer: paramsBuffer }
-                }
+                { binding: 0, resource: { buffer: inputBuffer } },
+                { binding: 1, resource: { buffer: normBuffer } },
+                { binding: 2, resource: { buffer: outputBuffer } },
+                { binding: 3, resource: { buffer: paramsBuffer } }
             ]
         });
 
         const encoder = device.createCommandEncoder();
-
         const pass = encoder.beginComputePass();
 
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup);
         pass.dispatchWorkgroups(seq);
-
         pass.end();
 
         encoder.copyBufferToBuffer(
@@ -553,12 +519,9 @@ async function runRMSNorm(
             seq * HIDDEN * 4
         );
 
-        device.queue.submit([
-            encoder.finish()
-        ]);
+        device.queue.submit([encoder.finish()]);
 
         await device.queue.onSubmittedWorkDone();
-
         await readBuffer.mapAsync(GPUMapMode.READ);
 
         const result = new Float32Array(
@@ -567,10 +530,7 @@ async function runRMSNorm(
 
         readBuffer.unmap();
 
-        const stats = checkFinite(
-            "RMSNorm",
-            result
-        );
+        const stats = checkFinite("RMSNorm", result);
 
         log("PASS | RMSNorm GPU Dispatch");
         log("PASS | RMSNorm GPU Readback");
@@ -620,8 +580,7 @@ async function runProjection(
         name + " Weight"
     );
 
-    const outputBytes =
-        seq * outputDim * 4;
+    const outputBytes = seq * outputDim * 4;
 
     const outputBuffer = createEmptyBuffer(
         device,
@@ -670,36 +629,21 @@ async function runProjection(
         const bindGroup = device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
             entries: [
-                {
-                    binding: 0,
-                    resource: { buffer: inputBuffer }
-                },
-                {
-                    binding: 1,
-                    resource: { buffer: weightBuffer }
-                },
-                {
-                    binding: 2,
-                    resource: { buffer: outputBuffer }
-                },
-                {
-                    binding: 3,
-                    resource: { buffer: paramsBuffer }
-                }
+                { binding: 0, resource: { buffer: inputBuffer } },
+                { binding: 1, resource: { buffer: weightBuffer } },
+                { binding: 2, resource: { buffer: outputBuffer } },
+                { binding: 3, resource: { buffer: paramsBuffer } }
             ]
         });
 
         const encoder = device.createCommandEncoder();
-
         const pass = encoder.beginComputePass();
 
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup);
 
         pass.dispatchWorkgroups(
-            Math.ceil(
-                (seq * outputDim) / 64
-            )
+            Math.ceil((seq * outputDim) / 64)
         );
 
         pass.end();
@@ -712,12 +656,9 @@ async function runProjection(
             outputBytes
         );
 
-        device.queue.submit([
-            encoder.finish()
-        ]);
+        device.queue.submit([encoder.finish()]);
 
         await device.queue.onSubmittedWorkDone();
-
         await readBuffer.mapAsync(GPUMapMode.READ);
 
         const result = new Float32Array(
@@ -726,10 +667,7 @@ async function runProjection(
 
         readBuffer.unmap();
 
-        const stats = checkFinite(
-            name,
-            result
-        );
+        const stats = checkFinite(name, result);
 
         log("PASS | " + name + " GPU Dispatch");
         log("PASS | " + name + " GPU Readback");
@@ -737,12 +675,8 @@ async function runProjection(
         log("PASS | " + name + " Infinity = 0");
 
         log(
-            name +
-            " OUTPUT SHAPE | [" +
-            seq +
-            "," +
-            outputDim +
-            "]"
+            name + " OUTPUT SHAPE | [" +
+            seq + "," + outputDim + "]"
         );
 
         log(name + " MIN | " + stats.min);
@@ -786,8 +720,7 @@ async function run() {
     try {
         log("========== DREAMLITE QKV GPU V0.1 ==========");
 
-        const runtime =
-            window.DreamLiteLocal?.runtime;
+        const runtime = window.DreamLiteLocal?.runtime;
 
         assert(
             runtime &&
@@ -803,15 +736,8 @@ async function run() {
         log("PASS | 复用现有 IndexedDB");
         log("INFO | 不重新导入模型");
 
-        log(
-            "GPU MAX BUFFER | " +
-            device.limits.maxBufferSize
-        );
-
-        log(
-            "GPU MAX STORAGE | " +
-            device.limits.maxStorageBufferBindingSize
-        );
+        log("GPU MAX BUFFER | " + device.limits.maxBufferSize);
+        log("GPU MAX STORAGE | " + device.limits.maxStorageBufferBindingSize);
 
         /* Tokenizer */
 
@@ -835,13 +761,9 @@ async function run() {
 
         /* Prompt */
 
-        const prompt =
-            $("imagePrompt")?.value.trim();
+        const prompt = $("imagePrompt")?.value.trim();
 
-        assert(
-            prompt,
-            "请先填写图片提示词"
-        );
+        assert(prompt, "请先填写图片提示词");
 
         const tokenIds = tokenizer.encode(prompt);
 
@@ -911,25 +833,17 @@ async function run() {
 
         /* Safetensors */
 
-        const model = await runtime.readHeader(
-            MODEL_PATH
-        );
+        const model = await runtime.readHeader(MODEL_PATH);
 
         assert(
             model.tensorCount === 625,
             "Text Encoder Tensor 数量异常"
         );
 
-        log(
-            "PASS | Safetensors Header = " +
-            model.tensorCount
-        );
+        log("PASS | Safetensors Header = " + model.tensorCount);
 
-        const prefix =
-            "model.language_model.layers.0.";
-
-        const attention =
-            prefix + "self_attn.";
+        const prefix = "model.language_model.layers.0.";
+        const attention = prefix + "self_attn.";
 
         const embeddingTensor = getTensor(
             model,
@@ -971,10 +885,7 @@ async function run() {
 
         log("========== REAL EMBEDDING GATHER ==========");
 
-        const embedding = new Float32Array(
-            seq * HIDDEN
-        );
-
+        const embedding = new Float32Array(seq * HIDDEN);
         const rowCache = new Map();
 
         for (let t = 0; t < seq; t++) {
@@ -993,25 +904,16 @@ async function run() {
                 rowCache.set(tokenId, row);
             }
 
-            embedding.set(
-                row,
-                t * HIDDEN
-            );
+            embedding.set(row, t * HIDDEN);
 
             log(
                 "PASS | Embedding Token " +
-                (t + 1) +
-                "/" +
-                seq +
-                " | ID=" +
-                tokenId
+                (t + 1) + "/" + seq +
+                " | ID=" + tokenId
             );
         }
 
-        checkFinite(
-            "Real Embedding",
-            embedding
-        );
+        checkFinite("Real Embedding", embedding);
 
         log("PASS | 多 Token Embedding Gather");
         log("EMBEDDING OUTPUT | [" + seq + "," + HIDDEN + "]");
@@ -1027,10 +929,7 @@ async function run() {
             HIDDEN
         );
 
-        checkFinite(
-            "RMSNorm Weight",
-            normWeight
-        );
+        checkFinite("RMSNorm Weight", normWeight);
 
         log("PASS | 真实 RMSNorm BF16 权重读取");
 
@@ -1057,16 +956,9 @@ async function run() {
             qTensor.elements
         );
 
-        checkFinite(
-            "Q Weight",
-            qWeight
-        );
+        checkFinite("Q Weight", qWeight);
 
-        log(
-            "PASS | Q Weight Read | " +
-            qWeight.byteLength +
-            " bytes"
-        );
+        log("PASS | Q Weight Read | " + qWeight.byteLength + " bytes");
 
         const qResult = await runProjection(
             device,
@@ -1076,8 +968,6 @@ async function run() {
             Q_DIM,
             "Q PROJECTION"
         );
-
-        /* Release CPU Q weight */
 
         /* K Projection */
 
@@ -1090,16 +980,9 @@ async function run() {
             kTensor.elements
         );
 
-        checkFinite(
-            "K Weight",
-            kWeight
-        );
+        checkFinite("K Weight", kWeight);
 
-        log(
-            "PASS | K Weight Read | " +
-            kWeight.byteLength +
-            " bytes"
-        );
+        log("PASS | K Weight Read | " + kWeight.byteLength + " bytes");
 
         const kResult = await runProjection(
             device,
@@ -1121,16 +1004,9 @@ async function run() {
             vTensor.elements
         );
 
-        checkFinite(
-            "V Weight",
-            vWeight
-        );
+        checkFinite("V Weight", vWeight);
 
-        log(
-            "PASS | V Weight Read | " +
-            vWeight.byteLength +
-            " bytes"
-        );
+        log("PASS | V Weight Read | " + vWeight.byteLength + " bytes");
 
         const vResult = await runProjection(
             device,
@@ -1215,16 +1091,11 @@ async function run() {
 ========================================= */
 
 function install() {
-    if ($("dreamliteQKVCard")) {
-        return true;
-    }
+    if ($("dreamliteQKVCard")) return true;
 
-    const target =
-        $("tab-image");
+    const target = $("tab-image");
 
-    if (!target) {
-        return false;
-    }
+    if (!target) return false;
 
     const card = document.createElement("div");
 
@@ -1277,12 +1148,9 @@ function install() {
 
             try {
                 await run();
-
                 button.textContent = "QKV GPU 测试完成";
-
             } catch (error) {
                 button.textContent = "测试失败，请查看日志";
-
             } finally {
                 button.disabled = false;
             }
@@ -1298,9 +1166,7 @@ function boot() {
     if (install()) return;
 
     const observer = new MutationObserver(() => {
-        if (install()) {
-            observer.disconnect();
-        }
+        if (install()) observer.disconnect();
     });
 
     observer.observe(
