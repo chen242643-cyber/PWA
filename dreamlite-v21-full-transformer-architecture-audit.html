@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V21 Full Transformer Architecture Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:16px;background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+main{max-width:900px;margin:auto}
+h2{color:#ff83bd}
+.card{
+ background:#1d1a29;border:1px solid #393249;
+ border-radius:14px;padding:15px;margin:12px 0
+}
+button{
+ width:100%;padding:15px;border:0;border-radius:11px;
+ background:#a78bfa;color:#fff;font-size:16px;font-weight:bold
+}
+button:disabled{opacity:.45}
+.progress{
+ height:9px;background:#393447;border-radius:9px;overflow:hidden
+}
+#bar{height:100%;width:0%;background:#ff83bd}
+#status{color:#ffcf8b;white-space:pre-wrap}
+#log{
+ white-space:pre-wrap;word-break:break-word;
+ font:12px/1.6 monospace;color:#c8f5d2;
+ max-height:72vh;overflow:auto
+}
+.small{font-size:12px;color:#aaa;line-height:1.8}
+.pass{color:#4ade80}
+.fail{color:#fb7185}
+.warn{color:#fbbf24}
+</style>
+</head>
+<body>
+<main>
+
+<h2>DreamLite V21 · Full Transformer Audit</h2>
+
+<div class="card">
+ <b>真实模型完整 Transformer 架构扫描</b>
+ <p class="small">
+  直接读取现有 IndexedDB 模型。<br>
+  不重新导入模型，不删除模型数据。<br>
+  扫描全部 Transformer Blocks。<br>
+  核对 Attention、Norm、GEGLU 和 FFN 维度。<br>
+  为下一阶段完整 GPU Transformer Block 提供真实配置。
+ </p>
+ <div class="progress"><div id="bar"></div></div>
+ <p id="percent" class="small">0%</p>
+ <button id="run">开始 V21 完整架构审计</button>
+</div>
+
+<div class="card">
+ <div id="status">等待开始</div>
+</div>
+
+<div class="card">
+ <b>运行日志</b>
+ <pre id="log">等待开始……</pre>
+</div>
+
+</main>
+
+<script type="module">
+import WebGPURuntime from "./engine/webgpu-runtime.js";
+
+"use strict";
+
+const UNET_PATH="unet/diffusion_pytorch_model.safetensors";
+
+const $=id=>document.getElementById(id);
+
+let runtime=null;
+let passCount=0;
+let failCount=0;
+let warnCount=0;
+let running=false;
+
+function log(s,type=""){
+ const el=document.createElement("div");
+ el.textContent=s;
+ if(type)el.className=type;
+ $("log").appendChild(el);
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log(s);
+}
+
+function pass(s){
+ passCount++;
+ log("PASS | "+s,"pass");
+}
+
+function fail(s){
+ failCount++;
+ log("FAIL | "+s,"fail");
+}
+
+function warn(s){
+ warnCount++;
+ log("WARN | "+s,"warn");
+}
+
+function info(s){
+ log("INFO | "+s);
+}
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("percent").textContent=p+"% · "+s;
+ $("status").textContent=s;
+}
+
+function sameShape(a,b){
+ return Array.isArray(a)&&
+  Array.isArray(b)&&
+  a.length===b.length&&
+  a.every((v,i)=>v===b[i]);
+}
+
+function shapeText(v){
+ return Array.isArray(v)?JSON.stringify(v):"缺失";
+}
+
+function getTensor(header,name){
+ return header[name]||null;
+}
+
+function classifyBlocks(header){
+ const groups=new Map();
+
+ for(const [name,tensor] of Object.entries(header)){
+  if(name==="__metadata__")continue;
+
+  const match=name.match(
+   /^(.*?transformer_blocks\.(\d+))\.(.+)$/
+  );
+
+  if(!match)continue;
+
+  const prefix=match[1]+".";
+  const index=Number(match[2]);
+  const local=match[3];
+
+  if(!groups.has(prefix)){
+   groups.set(prefix,{
+    prefix,
+    index,
+    tensors:{}
+   });
+  }
+
+  groups.get(prefix).tensors[local]=tensor;
+ }
+
+ return Array.from(groups.values()).sort((a,b)=>{
+  const x=a.prefix.localeCompare(b.prefix);
+  return x||a.index-b.index;
+ });
+}
+
+function findTensor(block,suffix){
+ return block.tensors[suffix]||null;
+}
+
+function findByEnding(block,ending){
+ const matches=Object.entries(block.tensors)
+  .filter(([name])=>name.endsWith(ending));
+
+ return matches.map(([name,tensor])=>({
+  name,
+  tensor
+ }));
+}
+
+function checkDtype(block){
+ const types={};
+
+ for(const t of Object.values(block.tensors)){
+  const d=t.dtype||"UNKNOWN";
+  types[d]=(types[d]||0)+1;
+ }
+
+ return types;
+}
+
+function inspectNorm(block,name,dimension){
+ const w=findTensor(block,name+".weight");
+ const b=findTensor(block,name+".bias");
+
+ if(!w||!b){
+  fail(block.prefix+name+" 权重不完整");
+  return false;
+ }
+
+ if(!sameShape(w.shape,[dimension])||
+    !sameShape(b.shape,[dimension])){
+  fail(block.prefix+name+" Shape异常");
+  return false;
+ }
+
+ pass(block.prefix+name+" "+dimension);
+ return true;
+}
+
+function inspectLinear(block,name,inputDim,outputDim){
+ const w=findTensor(block,name+".weight");
+ const b=findTensor(block,name+".bias");
+
+ if(!w){
+  fail(block.prefix+"缺少 "+name+".weight");
+  return false;
+ }
+
+ if(!sameShape(w.shape,[outputDim,inputDim])){
+  fail(
+   block.prefix+name+
+   " Shape错误，实际 "+shapeText(w.shape)+
+   "，预期 "+JSON.stringify([outputDim,inputDim])
+  );
+  return false;
+ }
+
+ if(b&&!sameShape(b.shape,[outputDim])){
+  fail(block.prefix+name+".bias Shape错误");
+  return false;
+ }
+
+ pass(
+  block.prefix+name+
+  " "+JSON.stringify(w.shape)
+ );
+
+ return true;
+}
+
+function inspectAttention(block,attentionName){
+ const prefix=attentionName+".";
+
+ const q=findTensor(block,prefix+"to_q.weight");
+ const k=findTensor(block,prefix+"to_k.weight");
+ const v=findTensor(block,prefix+"to_v.weight");
+ const o=findTensor(block,prefix+"to_out.0.weight");
+
+ if(!q&&!k&&!v&&!o){
+  return {
+   exists:false,
+   valid:true
+  };
+ }
+
+ if(!q||!k||!v||!o){
+  fail(block.prefix+attentionName+" 投影权重不完整");
+  return {
+   exists:true,
+   valid:false
+  };
+ }
+
+ const qShape=q.shape;
+ const kShape=k.shape;
+ const vShape=v.shape;
+ const oShape=o.shape;
+
+ const valid=
+  qShape.length===2&&
+  kShape.length===2&&
+  vShape.length===2&&
+  oShape.length===2&&
+  qShape[1]===oShape[0]&&
+  qShape[0]===oShape[1]&&
+  kShape[1]===vShape[1]&&
+  kShape[0]===vShape[0];
+
+ if(!valid){
+  fail(block.prefix+attentionName+" Q/K/V/O 维度不匹配");
+  return {
+   exists:true,
+   valid:false
+  };
+ }
+
+ const headNormQ=findTensor(
+  block,prefix+"norm_q.weight"
+ );
+
+ const headNormK=findTensor(
+  block,prefix+"norm_k.weight"
+ );
+
+ const headDim=kShape[0];
+
+ info(
+  attentionName+
+  " Q="+shapeText(qShape)+
+  " K="+shapeText(kShape)+
+  " V="+shapeText(vShape)+
+  " O="+shapeText(oShape)
+ );
+
+ if(headNormQ||headNormK){
+  if(!headNormQ||!headNormK||
+     !sameShape(headNormQ.shape,[headDim])||
+     !sameShape(headNormK.shape,[headDim])){
+   fail(block.prefix+attentionName+" Q/K Norm Shape异常");
+  }else{
+   pass(block.prefix+attentionName+" Q/K Norm "+headDim);
+  }
+ }
+
+ pass(block.prefix+attentionName+" 投影维度匹配");
+
+ return {
+  exists:true,
+  valid:true,
+  qDim:qShape[0],
+  inputDim:qShape[1],
+  kvDim:kShape[0],
+  headDim
+ };
+}
+
+function inspectFFN(block){
+ const w1=findTensor(block,"ff.net.0.proj.weight");
+ const b1=findTensor(block,"ff.net.0.proj.bias");
+ const w2=findTensor(block,"ff.net.2.weight");
+ const b2=findTensor(block,"ff.net.2.bias");
+
+ if(!w1||!w2){
+  fail(block.prefix+"FFN 权重不完整");
+  return {
+   valid:false
+  };
+ }
+
+ if(w1.shape.length!==2||w2.shape.length!==2){
+  fail(block.prefix+"FFN 不是二维 Linear 权重");
+  return {
+   valid:false
+  };
+ }
+
+ const expanded=w1.shape[0];
+ const hidden=w1.shape[1];
+
+ const output=w2.shape[0];
+ const inner=w2.shape[1];
+
+ const gated=expanded===inner*2;
+ const connected=hidden===output;
+
+ if(!gated||!connected){
+  fail(
+   block.prefix+
+   " FFN 维度不匹配："+
+   JSON.stringify(w1.shape)+" → "+
+   JSON.stringify(w2.shape)
+  );
+ }else{
+  pass(
+   block.prefix+
+   " GEGLU 候选维度 "+
+   hidden+" → "+expanded+
+   " → "+inner+" → "+output
+  );
+ }
+
+ if(b1&&!sameShape(b1.shape,[expanded])){
+  fail(block.prefix+"FFN Linear1 Bias Shape异常");
+ }
+
+ if(b2&&!sameShape(b2.shape,[output])){
+  fail(block.prefix+"FFN Linear2 Bias Shape异常");
+ }
+
+ return {
+  valid:gated&&connected,
+  hidden,
+  expanded,
+  inner,
+  output,
+  gated
+ };
+}
+
+function inspectBlock(block){
+ const names=Object.keys(block.tensors);
+ const dtype=checkDtype(block);
+
+ info("");
+ info("========================================");
+ info("Transformer Block："+block.prefix);
+ info("Tensor 数量："+names.length);
+ info("数据类型："+JSON.stringify(dtype));
+
+ const norm1=findTensor(block,"norm1.weight");
+ const norm2=findTensor(block,"norm2.weight");
+ const norm3=findTensor(block,"norm3.weight");
+
+ const hiddenDim=
+  norm1?.shape?.[0]||
+  norm2?.shape?.[0]||
+  norm3?.shape?.[0]||
+  null;
+
+ if(!hiddenDim){
+  fail(block.prefix+"无法确定 Hidden Dimension");
+  return null;
+ }
+
+ pass("Hidden Dimension = "+hiddenDim);
+
+ const n1=inspectNorm(block,"norm1",hiddenDim);
+ const n2=inspectNorm(block,"norm2",hiddenDim);
+ const n3=inspectNorm(block,"norm3",hiddenDim);
+
+ const attn1=inspectAttention(block,"attn1");
+ const attn2=inspectAttention(block,"attn2");
+
+ if(attn1.exists){
+  pass(block.prefix+"存在 Self-Attention");
+ }else{
+  info(block.prefix+"没有 attn1：该 Block 可能移除 Self-Attention");
+ }
+
+ if(attn2.exists){
+  pass(block.prefix+"存在 Cross-Attention");
+ }else{
+  fail(block.prefix+"缺少 Cross-Attention");
+ }
+
+ const ffn=inspectFFN(block);
+
+ return {
+  prefix:block.prefix,
+  tensors:names.length,
+  hiddenDim,
+  norm1:n1,
+  norm2:n2,
+  norm3:n3,
+  selfAttention:attn1.exists,
+  selfAttentionValid:attn1.valid,
+  crossAttention:attn2.exists,
+  crossAttentionValid:attn2.valid,
+  ffn
+ };
+}
+
+async function run(){
+ if(running)return;
+ running=true;
+
+ $("run").disabled=true;
+ $("log").textContent="";
+ $("bar").style.width="0%";
+
+ passCount=0;
+ failCount=0;
+ warnCount=0;
+
+ try{
+  progress(2,"检查安全上下文");
+
+  assert(isSecureContext,"必须通过 HTTPS Pages 运行");
+  assert(navigator.gpu,"当前浏览器不支持 WebGPU");
+  assert(indexedDB,"当前浏览器不支持 IndexedDB");
+
+  pass("HTTPS Secure Context");
+  pass("WebGPU API");
+  pass("IndexedDB");
+
+  progress(8,"初始化 DreamLite Runtime");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  assert(init.success,"Runtime 初始化失败");
+
+  pass("现有 IndexedDB Runtime 连接成功");
+
+  info("模型文件："+runtime.files.length);
+  info("模型分块："+runtime.chunks.length);
+
+  progress(18,"查找本地 UNet");
+
+  const file=runtime.findFile(UNET_PATH);
+
+  assert(file,"找不到本地 UNet 权重文件");
+
+  info(
+   "UNet 文件大小："+
+   Number(file.actualSize||file.expectedSize).toLocaleString()+
+   " bytes"
+  );
+
+  progress(28,"读取 Safetensors Header");
+
+  const model=await runtime.readHeader(UNET_PATH);
+
+  const header=model.header;
+
+  const tensorNames=Object.keys(header)
+   .filter(k=>k!=="__metadata__");
+
+  assert(
+   tensorNames.length>0,
+   "Safetensors Header 中没有 Tensor"
+  );
+
+  pass("Safetensors Header 读取成功");
+  info("UNet Tensor 总数："+tensorNames.length);
+  info("Header 长度："+model.headerLength);
+
+  const dtypeCount={};
+
+  for(const name of tensorNames){
+   const dtype=header[name].dtype||"UNKNOWN";
+   dtypeCount[dtype]=(dtypeCount[dtype]||0)+1;
+  }
+
+  info("全模型 dtype："+JSON.stringify(dtypeCount));
+
+  progress(40,"扫描 Transformer Blocks");
+
+  const blocks=classifyBlocks(header);
+
+  assert(
+   blocks.length>0,
+   "没有发现 transformer_blocks 权重"
+  );
+
+  pass("发现 Transformer Blocks："+blocks.length);
+
+  const results=[];
+
+  for(let i=0;i<blocks.length;i++){
+   progress(
+    40+Math.round((i+1)/blocks.length*45),
+    "审计 Block "+(i+1)+"/"+blocks.length
+   );
+
+   const result=inspectBlock(blocks[i]);
+
+   if(result)results.push(result);
+
+   await new Promise(resolve=>setTimeout(resolve,0));
+  }
+
+  progress(90,"生成架构汇总");
+
+  const selfCount=results.filter(x=>x.selfAttention).length;
+  const crossCount=results.filter(x=>x.crossAttention).length;
+  const ffnCount=results.filter(x=>x.ffn?.valid).length;
+  const normCount=results.filter(
+   x=>x.norm1&&x.norm2&&x.norm3
+  ).length;
+
+  const hiddenStats={};
+
+  for(const r of results){
+   const key=String(r.hiddenDim);
+   hiddenStats[key]=(hiddenStats[key]||0)+1;
+  }
+
+  info("");
+  info("========== V21 架构汇总 ==========");
+  info("Transformer Blocks："+results.length);
+  info("Hidden Dimension 分布："+JSON.stringify(hiddenStats));
+  info("含 Self-Attention："+selfCount);
+  info("含 Cross-Attention："+crossCount);
+  info("Norm1/2/3 完整："+normCount);
+  info("FFN 门控维度匹配："+ffnCount);
+
+  const missing=[];
+
+  for(const r of results){
+   if(!r.norm1||!r.norm2||!r.norm3){
+    missing.push(r.prefix+"Norm");
+   }
+
+   if(!r.crossAttention||!r.crossAttentionValid){
+    missing.push(r.prefix+"CrossAttention");
+   }
+
+   if(!r.ffn?.valid){
+    missing.push(r.prefix+"FFN");
+   }
+  }
+
+  info("");
+  info("========== 需要处理的结构 ==========");
+
+  if(missing.length){
+   for(const item of missing){
+    warn("待处理："+item);
+   }
+  }else{
+   pass("所有扫描到的 Block 关键权重结构完整");
+  }
+
+  progress(96,"保存审计结果");
+
+  const report={
+   version:"V21",
+   time:new Date().toISOString(),
+   tensorCount:tensorNames.length,
+   transformerBlockCount:results.length,
+   selfAttentionCount:selfCount,
+   crossAttentionCount:crossCount,
+   completeNormCount:normCount,
+   validFFNCount:ffnCount,
+   hiddenDimensionDistribution:hiddenStats,
+   blocks:results,
+   missing
+  };
+
+  window.DREAMLITE_V21_REPORT=report;
+
+  info("");
+  info("========== 最终结果 ==========");
+  info("PASS："+passCount);
+  info("FAIL："+failCount);
+  info("WARN："+warnCount);
+  info("完整报告已保存至 window.DREAMLITE_V21_REPORT");
+
+  if(failCount===0){
+   pass("V21 架构审计没有失败项");
+  }else{
+   warn("存在结构问题，必须先解决再进行完整 Block GPU 实现");
+  }
+
+  info("");
+  info("说明：");
+  info("本版本读取真实模型 Header 和真实 Tensor 元数据。");
+  info("没有执行 Transformer GPU Forward。");
+  info("没有执行完整 Text Encoder。");
+  info("没有执行完整 UNet。");
+  info("没有执行 Scheduler 或 VAE。");
+  info("因此本版本不代表已经可以完整生图。");
+
+  progress(100,"V21 架构审计完成");
+
+ }catch(error){
+  fail("执行异常："+(error.stack||error.message||error));
+  console.error(error);
+
+  $("status").textContent="审计失败："+error.message;
+
+ }finally{
+  if(runtime){
+   try{
+    runtime.destroy();
+    info("Runtime/GPU/IndexedDB 连接已释放；模型数据未删除。");
+   }catch(e){
+    console.warn(e);
+   }
+  }
+
+  $("run").disabled=false;
+  running=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+</script>
+</body>
+</html>
