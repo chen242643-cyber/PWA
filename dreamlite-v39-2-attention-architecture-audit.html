@@ -4,78 +4,50 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <meta name="theme-color" content="#100f18">
-<title>DreamLite V39.2.1 Attention Architecture Audit</title>
-
+<title>DreamLite V39.2.2 Attention Audit</title>
 <style>
 :root{color-scheme:dark}
 body{
- margin:0;
- padding:16px;
- background:#100f18;
- color:#f5f1fa;
+ margin:0;padding:16px;background:#100f18;color:#f5f1fa;
  font:14px -apple-system,BlinkMacSystemFont,sans-serif
 }
 main{max-width:900px;margin:auto}
 h2{color:#ff83bd}
 .card{
- background:#211e2d;
- border:1px solid #393348;
- border-radius:12px;
- padding:14px;
- margin:12px 0
+ background:#211e2d;border:1px solid #393348;
+ border-radius:12px;padding:14px;margin:12px 0
 }
 button{
- width:100%;
- padding:14px;
- border:0;
- border-radius:9px;
- background:#a78bfa;
- color:#171321;
- font-weight:700;
- font-size:15px;
- margin-top:8px
+ width:100%;padding:14px;border:0;border-radius:9px;
+ background:#a78bfa;color:#171321;font-weight:700;
+ font-size:15px;margin-top:8px
 }
 button:disabled{opacity:.5}
 pre{
- white-space:pre-wrap;
- overflow-wrap:anywhere;
- background:#090811;
- padding:12px;
- border-radius:9px;
- max-height:65vh;
- overflow:auto;
- font:12px/1.6 ui-monospace,monospace
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#090811;padding:12px;border-radius:9px;
+ max-height:65vh;overflow:auto;font:12px/1.6 ui-monospace,monospace
 }
-.note{
- color:#bdb3d1;
- line-height:1.7;
- font-size:12px
-}
+.note{color:#bdb3d1;line-height:1.7;font-size:12px}
 .status{
- padding:10px;
- border-radius:8px;
- background:#171421;
- margin-top:10px;
- line-height:1.6
+ padding:10px;border-radius:8px;background:#171421;
+ margin-top:10px;line-height:1.7
 }
 </style>
 </head>
-
 <body>
 <main>
 
-<h2>DreamLite V39.2.1 · Attention 真实架构审计</h2>
+<h2>DreamLite V39.2.2 · 数据库与 Attention 审计</h2>
 
 <div class="card">
  <div class="note">
- 读取已经导入 IndexedDB 的 UNet Safetensors Header。<br>
- 读取小型 JSON 配置文件。<br>
- 不重新导入模型、不下载完整权重、不执行生图。<br>
- 本版本重点核对 Attention、GQA、Projection 和维度关系。
+ 第一阶段：检查现有 IndexedDB 数据库结构。<br>
+ 第二阶段：数据库符合 Runtime 要求时，读取 UNet Header。<br>
+ 第三阶段：审计 Attention 权重与维度关系。<br><br>
+ 本版本不会删除数据库、清空模型、重新导入模型或执行生图。
  </div>
-
- <button id="run">开始真实 Attention 架构审计</button>
-
+ <button id="run">开始完整诊断</button>
  <div class="status" id="status">等待运行……</div>
 </div>
 
@@ -92,9 +64,11 @@ pre{
 import WebGPURuntime from "./engine/webgpu-runtime.js?v=18.0.1";
 
 const $=id=>document.getElementById(id);
-
 const box=$("log");
 const status=$("status");
+
+const DB_NAME="dreamlite-chunk-store-v1";
+const REQUIRED_STORES=["files","chunks"];
 
 let lines=[];
 
@@ -106,6 +80,176 @@ function log(s=""){
 
 function assert(v,m){
  if(!v)throw new Error(m);
+}
+
+function errorText(e){
+ return [
+  "name="+(e?.name||"Unknown"),
+  "message="+(e?.message||String(e)),
+  "code="+(e?.code||0)
+ ].join(" | ");
+}
+
+function getStores(db){
+ const out=[];
+ for(let i=0;i<db.objectStoreNames.length;i++){
+  out.push(db.objectStoreNames.item(i));
+ }
+ return out;
+}
+
+/*
+ * 只检查数据库。
+ * 不指定版本，不触发升级。
+ * 不创建、不删除任何数据表。
+ */
+function inspectExistingDatabase(name){
+
+ return new Promise((resolve,reject)=>{
+
+  let request;
+
+  try{
+   request=indexedDB.open(name);
+  }catch(e){
+   reject(e);
+   return;
+  }
+
+  request.onupgradeneeded=()=>{
+   /*
+    * 如果触发 onupgradeneeded，说明数据库原先不存在。
+    * 立即中止，避免留下新建的空数据库。
+    */
+   try{
+    request.transaction.abort();
+   }catch(e){}
+  };
+
+  request.onsuccess=()=>{
+
+   const db=request.result;
+
+   const info={
+    name:db.name,
+    version:db.version,
+    stores:getStores(db),
+    hasFiles:db.objectStoreNames.contains("files"),
+    hasChunks:db.objectStoreNames.contains("chunks")
+   };
+
+   db.close();
+
+   resolve(info);
+  };
+
+  request.onerror=()=>{
+   reject(request.error||new Error("数据库打开失败"));
+  };
+
+  request.onblocked=()=>{
+   reject(new Error("数据库打开被其他页面阻塞"));
+  };
+
+ });
+
+}
+
+/*
+ * 在已有数据库上只读查询记录数量。
+ */
+function countStore(name,storeName){
+
+ return new Promise((resolve,reject)=>{
+
+  const request=indexedDB.open(name);
+
+  request.onupgradeneeded=()=>{
+   try{
+    request.transaction.abort();
+   }catch(e){}
+  };
+
+  request.onsuccess=()=>{
+
+   const db=request.result;
+
+   if(!db.objectStoreNames.contains(storeName)){
+    db.close();
+    resolve(null);
+    return;
+   }
+
+   let tx;
+
+   try{
+
+    tx=db.transaction(storeName,"readonly");
+
+    const req=tx.objectStore(storeName).count();
+
+    req.onsuccess=()=>{
+     const count=req.result;
+     db.close();
+     resolve(count);
+    };
+
+    req.onerror=()=>{
+     const error=req.error;
+     db.close();
+     reject(error);
+    };
+
+   }catch(e){
+    db.close();
+    reject(e);
+   }
+
+  };
+
+  request.onerror=()=>{
+   reject(request.error);
+  };
+
+ });
+
+}
+
+/*
+ * 列出浏览器支持的数据库名称。
+ * Safari 若不支持 databases()，则显示提示。
+ */
+async function listDatabases(){
+
+ if(typeof indexedDB.databases!=="function"){
+  log("INFO | 当前浏览器不支持 indexedDB.databases()");
+  return [];
+ }
+
+ try{
+
+  const list=await indexedDB.databases();
+
+  log("\n========== BROWSER DATABASE INVENTORY ==========");
+
+  for(const item of list){
+
+   log(
+    "DATABASE | "+(item.name||"(unnamed)")+
+    " | version="+(item.version??"unknown")
+   );
+
+  }
+
+  return list;
+
+ }catch(e){
+
+  log("DATABASE INVENTORY WARNING | "+errorText(e));
+
+  return [];
+ }
+
 }
 
 function shape(t){
@@ -123,66 +267,9 @@ function isMatrix(t){
  );
 }
 
-function getTensor(header,name){
- return header[name]||null;
-}
-
-function getNumber(t,index){
- if(!t||!Array.isArray(t.shape))return null;
- return Number(t.shape[index]);
-}
-
-function same(a,b){
- return Number(a)===Number(b);
-}
-
-function findConfig(manifest){
-
- const exact=manifest.find(f=>
-  /^(unet|vae|text_encoder)\/config\.json$/i.test(f.path)
- );
-
- if(exact)return exact;
-
- return manifest.find(f=>
-  /\/config\.json$/i.test(f.path)
- )||null;
-}
-
-async function readSmallJSON(runtime,file){
-
- const f=runtime.findFile(file.path);
-
- assert(f,"找不到配置文件："+file.path);
-
- const n=Number(
-  f.actualSize||
-  f.expectedSize||
-  f.size||
-  file.size||
-  0
- );
-
- assert(
-  Number.isFinite(n)&&n>0&&n<=2*1024*1024,
-  "配置文件大小异常："+n
- );
-
- const reader=runtime.getReader(f);
-
- const bytes=await reader.read(0,n);
-
- const text=new TextDecoder("utf-8",{fatal:true})
-  .decode(bytes);
-
- return JSON.parse(text);
-}
-
 function getModulePrefix(name){
 
- const m=name.match(
-  /^(.*?\.attentions?\.\d+)\./
- );
+ const m=name.match(/^(.*?\.attentions?\.\d+)\./);
 
  return m?m[1]+".":null;
 }
@@ -190,38 +277,19 @@ function getModulePrefix(name){
 function classify(name){
 
  if(/\.attn1\./.test(name))return "SELF_ATTENTION";
-
  if(/\.attn2\./.test(name))return "CROSS_ATTENTION";
-
  if(/\.attn[0-9]*\./.test(name))return "ATTENTION_OTHER";
-
  if(/\.ff\./.test(name))return "FEED_FORWARD";
-
  if(/norm/i.test(name))return "NORMALIZATION";
-
  if(/proj_in|proj_out/.test(name))return "TRANSFORMER_PROJECTION";
 
  return "OTHER";
 }
 
-function validateProjection(header,prefix,name){
-
- const w=getTensor(header,prefix+name+".weight");
- const b=getTensor(header,prefix+name+".bias");
-
- return{
-  weight:w,
-  bias:b,
-  exists:!!w,
-  matrix:isMatrix(w),
-  biasExists:!!b
- };
-}
-
 function validateModule(prefix,header){
 
  const all=Object.entries(header).filter(
-  ([n])=>n.startsWith(prefix)
+  ([name])=>name.startsWith(prefix)
  );
 
  const required=[
@@ -240,284 +308,161 @@ function validateModule(prefix,header){
  ];
 
  const missing=required.filter(
-  s=>!header[prefix+s]
+  suffix=>!header[prefix+suffix]
  );
 
- const q=getTensor(
-  header,
-  prefix+"transformer_blocks.0.attn2.to_q.weight"
- );
+ const get=suffix=>header[prefix+suffix]||null;
 
- const k=getTensor(
-  header,
-  prefix+"transformer_blocks.0.attn2.to_k.weight"
- );
+ const q=get("transformer_blocks.0.attn2.to_q.weight");
+ const k=get("transformer_blocks.0.attn2.to_k.weight");
+ const v=get("transformer_blocks.0.attn2.to_v.weight");
+ const o=get("transformer_blocks.0.attn2.to_out.0.weight");
 
- const v=getTensor(
-  header,
-  prefix+"transformer_blocks.0.attn2.to_v.weight"
- );
+ const projIn=get("proj_in.weight");
+ const projOut=get("proj_out.weight");
 
- const o=getTensor(
-  header,
-  prefix+"transformer_blocks.0.attn2.to_out.0.weight"
- );
-
- const projIn=getTensor(
-  header,
-  prefix+"proj_in.weight"
- );
-
- const projOut=getTensor(
-  header,
-  prefix+"proj_out.weight"
- );
+ const normQ=get("transformer_blocks.0.attn2.norm_q.weight");
+ const normK=get("transformer_blocks.0.attn2.norm_k.weight");
 
  const checks=[];
 
  function check(name,pass,detail){
-  checks.push({
-   name,
-   pass:!!pass,
-   detail:detail||""
-  });
+  checks.push({name,pass:!!pass,detail:detail||""});
  }
 
- const matrices={
-  q:isMatrix(q),
-  k:isMatrix(k),
-  v:isMatrix(v),
-  o:isMatrix(o),
-  projIn:isMatrix(projIn),
-  projOut:isMatrix(projOut)
- };
+ const qkvMatrices=isMatrix(q)&&isMatrix(k)&&isMatrix(v);
 
- check(
-  "Q matrix",
-  matrices.q,
-  shape(q)
- );
-
- check(
-  "K matrix",
-  matrices.k,
-  shape(k)
- );
-
- check(
-  "V matrix",
-  matrices.v,
-  shape(v)
- );
-
- check(
-  "Output matrix",
-  matrices.o,
-  shape(o)
- );
-
- check(
-  "proj_in matrix",
-  matrices.projIn,
-  shape(projIn)
- );
-
- check(
-  "proj_out matrix",
-  matrices.projOut,
-  shape(projOut)
- );
+ check("Q matrix",isMatrix(q),shape(q));
+ check("K matrix",isMatrix(k),shape(k));
+ check("V matrix",isMatrix(v),shape(v));
+ check("Output matrix",isMatrix(o),shape(o));
+ check("proj_in matrix",isMatrix(projIn),shape(projIn));
+ check("proj_out matrix",isMatrix(projOut),shape(projOut));
 
  let qkvInputOK=false;
  let kvOutputOK=false;
  let gqaOK=false;
  let outputOK=false;
-
- let qOutput=null;
- let kOutput=null;
- let vOutput=null;
- let qInput=null;
- let kInput=null;
- let vInput=null;
- let outputInput=null;
- let outputOutput=null;
  let gqaRatio=null;
 
- if(matrices.q&&matrices.k&&matrices.v){
+ if(qkvMatrices){
 
-  qOutput=getNumber(q,0);
-  qInput=getNumber(q,1);
+  const qi=q.shape[1];
+  const ki=k.shape[1];
+  const vi=v.shape[1];
 
-  kOutput=getNumber(k,0);
-  kInput=getNumber(k,1);
-
-  vOutput=getNumber(v,0);
-  vInput=getNumber(v,1);
-
-  qkvInputOK=same(qInput,kInput)&&same(kInput,vInput);
-
-  kvOutputOK=same(kOutput,vOutput);
+  qkvInputOK=qi===ki&&ki===vi;
 
   check(
-   "Q/K/V context input dimensions",
+   "Q/K/V input dimensions",
    qkvInputOK,
-   "Q="+qInput+" K="+kInput+" V="+vInput
+   "Q="+qi+" K="+ki+" V="+vi
   );
+
+  kvOutputOK=k.shape[0]===v.shape[0];
 
   check(
    "K/V output dimensions",
    kvOutputOK,
-   "K="+kOutput+" V="+vOutput
+   "K="+k.shape[0]+" V="+v.shape[0]
   );
 
-  if(kOutput>0&&qOutput>0){
+  gqaRatio=q.shape[0]/k.shape[0];
 
-   gqaRatio=qOutput/kOutput;
+  gqaOK=
+   Number.isInteger(gqaRatio)&&
+   gqaRatio>=1;
 
-   gqaOK=
-    Number.isInteger(gqaRatio)&&
-    gqaRatio>=1;
-
-   check(
-    "GQA dimension ratio",
-    gqaOK,
-    "Q output="+qOutput+
-    " | KV output="+kOutput+
-    " | ratio="+gqaRatio
-   );
-
-  }else{
-
-   check(
-    "GQA dimension ratio",
-    false,
-    "无法推导"
-   );
-
-  }
+  check(
+   "GQA output ratio candidate",
+   gqaOK,
+   "Q="+q.shape[0]+
+   " KV="+k.shape[0]+
+   " ratio="+gqaRatio
+  );
 
  }else{
 
-  check(
-   "Q/K/V dimensions",
-   false,
-   "缺少矩阵或矩阵维度不正确"
-  );
+  check("Q/K/V dimensions",false,"矩阵缺失或维度不正确");
 
  }
 
- if(matrices.o&&qOutput!==null){
+ if(isMatrix(o)&&isMatrix(q)){
 
-  outputInput=getNumber(o,1);
-  outputOutput=getNumber(o,0);
-
-  outputOK=same(outputInput,qOutput);
+  outputOK=o.shape[1]===q.shape[0];
 
   check(
-   "Attention Output Projection",
+   "Output projection input",
    outputOK,
-   "Output input="+outputInput+
-   " | Q output="+qOutput+
-   " | Output output="+outputOutput
+   "Output input="+o.shape[1]+
+   " Q output="+q.shape[0]
+  );
+
+ }else{
+
+  check("Output projection input",false,"无法验证");
+
+ }
+
+ let transformerProjectionOK=false;
+
+ if(isMatrix(projIn)&&isMatrix(projOut)){
+
+  transformerProjectionOK=
+   projIn.shape[0]===projOut.shape[1]&&
+   projIn.shape[1]===projOut.shape[0];
+
+  check(
+   "Transformer projection dimensions",
+   transformerProjectionOK,
+   "proj_in="+shape(projIn)+
+   " proj_out="+shape(projOut)
   );
 
  }else{
 
   check(
-   "Attention Output Projection",
+   "Transformer projection dimensions",
    false,
    "无法验证"
   );
 
  }
 
- let projInOK=null;
- let projOutOK=null;
-
- if(matrices.projIn&&matrices.projOut){
-
-  projInOK=
-   getNumber(projIn,0)===getNumber(projOut,1);
-
-  projOutOK=
-   getNumber(projIn,1)===getNumber(projOut,0);
-
-  check(
-   "Transformer projection dimensions",
-   projInOK&&projOutOK,
-   "proj_in="+shape(projIn)+
-   " | proj_out="+shape(projOut)
-  );
-
- }
-
- const normQ=getTensor(
-  header,
-  prefix+"transformer_blocks.0.attn2.norm_q.weight"
- );
-
- const normK=getTensor(
-  header,
-  prefix+"transformer_blocks.0.attn2.norm_k.weight"
- );
-
- const optionalQKNorm={
-  normQ:!!normQ,
-  normK:!!normK,
-  both:!!normQ&&!!normK,
-  neither:!normQ&&!normK
- };
-
- const normQKConsistent=
-  optionalQKNorm.both||optionalQKNorm.neither;
+ const qkNormConsistent=
+  (!!normQ&&!!normK)||(!normQ&&!normK);
 
  check(
   "Optional Q/K normalization pair",
-  normQKConsistent,
-  "norm_q="+
-  (normQ?shape(normQ):"ABSENT")+
-  " | norm_k="+
-  (normK?shape(normK):"ABSENT")
+  qkNormConsistent,
+  "norm_q="+(normQ?shape(normQ):"ABSENT")+
+  " norm_k="+(normK?shape(normK):"ABSENT")
  );
 
- const missingBias=[];
-
- const biasNames=[
+ const missingBias=[
   "proj_in.bias",
   "proj_out.bias",
   "transformer_blocks.0.attn2.to_q.bias",
   "transformer_blocks.0.attn2.to_k.bias",
   "transformer_blocks.0.attn2.to_v.bias",
   "transformer_blocks.0.attn2.to_out.0.bias"
- ];
-
- for(const name of biasNames){
-
-  if(!header[prefix+name]){
-   missingBias.push(name);
-  }
-
- }
-
- const allShapeChecks=checks.every(x=>x.pass);
+ ].filter(suffix=>!header[prefix+suffix]);
 
  return{
   all,
+  required,
   missing,
   q,k,v,o,
-  projIn,
-  projOut,
-  matrices,
+  projIn,projOut,
+  normQ,normK,
   checks,
-  allShapeChecks,
   qkvInputOK,
   kvOutputOK,
   gqaOK,
   gqaRatio,
   outputOK,
-  optionalQKNorm,
-  normQ,
-  normK,
+  transformerProjectionOK,
+  qkNormConsistent,
   missingBias
  };
 
@@ -531,17 +476,15 @@ function printModule(prefix,items){
 
  for(const x of items){
 
-  const c=classify(x.name);
+  const category=classify(x.name);
 
-  counts[c]=(counts[c]||0)+1;
+  counts[category]=(counts[category]||0)+1;
 
  }
 
  log("CATEGORIES | "+JSON.stringify(counts));
 
- items.sort(
-  (a,b)=>a.name.localeCompare(b.name)
- );
+ items.sort((a,b)=>a.name.localeCompare(b.name));
 
  for(const x of items){
 
@@ -555,7 +498,20 @@ function printModule(prefix,items){
 
 }
 
-function printValidation(result){
+function printValidation(result,header,prefix){
+
+ log("\n========== REQUIRED WEIGHTS ==========");
+
+ for(const suffix of result.required){
+
+  const t=header[prefix+suffix];
+
+  log(
+   (t?"FOUND ":"MISSING ")+suffix+
+   (t?" | "+t.dtype+" | "+shape(t):"")
+  );
+
+ }
 
  log("\n========== DIMENSION VALIDATION ==========");
 
@@ -563,93 +519,19 @@ function printValidation(result){
 
   log(
    (c.pass?"PASS ":"FAIL ")+
-   c.name+
-   " | "+c.detail
-  );
-
- }
-
- log("\n========== REQUIRED WEIGHTS ==========");
-
- const required=[
-  "norm.weight",
-  "norm.bias",
-  "proj_in.weight",
-  "proj_in.bias",
-  "proj_out.weight",
-  "proj_out.bias",
-  "transformer_blocks.0.norm1.weight",
-  "transformer_blocks.0.norm1.bias",
-  "transformer_blocks.0.norm2.weight",
-  "transformer_blocks.0.norm2.bias",
-  "transformer_blocks.0.attn2.to_q.weight",
-  "transformer_blocks.0.attn2.to_k.weight",
-  "transformer_blocks.0.attn2.to_v.weight",
-  "transformer_blocks.0.attn2.to_out.0.weight",
-  "transformer_blocks.0.ff.net.0.proj.weight",
-  "transformer_blocks.0.ff.net.2.weight"
- ];
-
- for(const suffix of required){
-
-  const t=result.all.find(
-   x=>x.name.endsWith(suffix)
-  );
-
-  log(
-   (t?"FOUND ":"MISSING ")+
-   suffix+
-   (t?" | "+t.t.dtype+" | "+shape(t.t):"")
+   c.name+" | "+c.detail
   );
 
  }
 
  log("\n========== OPTIONAL Q/K NORMALIZATION ==========");
 
- log(
-  "norm_q: "+
-  (result.normQ?shape(result.normQ):"ABSENT")
- );
-
- log(
-  "norm_k: "+
-  (result.normK?shape(result.normK):"ABSENT")
- );
-
- log(
-  "Q/K normalization pair: "+
-  (result.optionalQKNorm.both?"BOTH PRESENT":
-   result.optionalQKNorm.neither?"BOTH ABSENT":"INCONSISTENT")
- );
-
- log("\n========== GQA DIMENSIONS ==========");
-
- if(result.q&&result.k&&result.v){
-
-  log("Q weight："+shape(result.q));
-  log("K weight："+shape(result.k));
-  log("V weight："+shape(result.v));
-
-  log("Q output channels："+result.q.shape[0]);
-  log("K output channels："+result.k.shape[0]);
-  log("V output channels："+result.v.shape[0]);
-
-  log(
-   "推导 Q/KV 输出维度比例："+result.gqaRatio
-  );
-
-  log(
-   "注意：维度比例只能提供 GQA 候选关系，"+
-   "不能单独确定真实 Head 数。"
-  );
-
- }
+ log("norm_q | "+(result.normQ?shape(result.normQ):"ABSENT"));
+ log("norm_k | "+(result.normK?shape(result.normK):"ABSENT"));
 
  log("\n========== OPTIONAL BIAS ==========");
 
- log(
-  "缺失的 Bias 数量："+result.missingBias.length
- );
+ log("缺失 Bias 数量："+result.missingBias.length);
 
  for(const b of result.missingBias){
   log("OPTIONAL ABSENT | "+b);
@@ -657,31 +539,284 @@ function printValidation(result){
 
 }
 
+async function auditAttention(runtime){
+
+ log("\n========== UNET HEADER AUDIT ==========");
+
+ const model=await runtime.readHeader(
+  "unet/diffusion_pytorch_model.safetensors"
+ );
+
+ assert(model&&model.header,"UNet Header 读取失败");
+ assert(model.tensorCount>0,"UNet Header 没有 Tensor");
+
+ log(
+  "PASS | UNet Safetensors Header | "+
+  model.tensorCount+" tensors"
+ );
+
+ log("Header bytes："+model.headerLength);
+
+ const entries=Object.entries(model.header).filter(
+  ([name])=>name!=="__metadata__"
+ );
+
+ const groups=new Map();
+
+ for(const [name,t] of entries){
+
+  const prefix=getModulePrefix(name);
+
+  if(!prefix)continue;
+
+  if(!groups.has(prefix)){
+   groups.set(prefix,[]);
+  }
+
+  groups.get(prefix).push({name,t});
+
+ }
+
+ log("\n========== ALL ATTENTION MODULES ==========");
+
+ log("识别到 Attention 模块数："+groups.size);
+
+ for(const [prefix,items] of [...groups.entries()].sort(
+  (a,b)=>a[0].localeCompare(b[0])
+ )){
+
+  printModule(prefix,items);
+
+ }
+
+ const first="down_blocks.0.attentions.0.";
+
+ log("\n========== FIRST DOWN ATTENTION VALIDATION ==========");
+
+ const result=validateModule(first,model.header);
+
+ log("目标模块："+first);
+ log("模块 Tensor 数："+result.all.length);
+
+ printValidation(result,model.header,first);
+
+ log("\n========== CONFIG CROSS-CHECK ==========");
+
+ const manifest=runtime.getModelManifest();
+
+ const configFile=manifest.find(f=>
+  /^(unet|vae|text_encoder)\/config\.json$/i.test(f.path)
+ )||manifest.find(f=>/\/config\.json$/i.test(f.path));
+
+ if(configFile){
+
+  log(
+   "发现配置文件："+configFile.path
+  );
+
+  try{
+
+   const file=runtime.findFile(configFile.path);
+
+   assert(file,"配置文件在 Runtime 中不存在");
+
+   const size=Number(
+    file.actualSize||
+    file.expectedSize||
+    file.size||
+    configFile.size||
+    0
+   );
+
+   assert(
+    size>0&&size<=2*1024*1024,
+    "配置文件大小异常："+size
+   );
+
+   const bytes=await runtime.getReader(file).read(0,size);
+
+   const config=JSON.parse(
+    new TextDecoder("utf-8",{fatal:true}).decode(bytes)
+   );
+
+   const keys=[
+    "_class_name",
+    "model_type",
+    "in_channels",
+    "out_channels",
+    "block_out_channels",
+    "down_block_types",
+    "up_block_types",
+    "layers_per_block",
+    "transformer_layers_per_block",
+    "attention_head_dim",
+    "num_attention_heads",
+    "cross_attention_dim",
+    "norm_num_groups",
+    "norm_eps",
+    "use_linear_projection",
+    "only_cross_attention",
+    "addition_embed_type"
+   ];
+
+   for(const key of keys){
+
+    if(config[key]!==undefined){
+
+     log(
+      "CONFIG | "+key+
+      " = "+JSON.stringify(config[key])
+     );
+
+    }
+
+   }
+
+  }catch(e){
+
+   log("CONFIG WARNING | "+errorText(e));
+
+  }
+
+ }else{
+
+  log("CONFIG WARNING | 未发现标准 config.json");
+
+ }
+
+ const requiredPass=result.missing.length===0;
+
+ const dimensionPass=result.checks.every(c=>c.pass);
+
+ const auditPass=
+  result.all.length>0&&
+  requiredPass&&
+  dimensionPass;
+
+ log("\n========== ATTENTION AUDIT RESULT ==========");
+
+ log("Required keys："+(requiredPass?"PASS":"INCOMPLETE"));
+ log("Dimension checks："+(dimensionPass?"PASS":"FAIL"));
+ log("Attention architecture audit："+(auditPass?"PASS":"INCOMPLETE"));
+
+ log("GPU Attention forward executed：NO");
+ log("CPU/GPU numerical parity executed：NO");
+
+ log(
+  "注意：GQA 输出比例仅为维度候选关系，"+
+  "真实 Head 数还需要结合配置和模型实现核实。"
+ );
+
+ window.DreamLiteV392AttentionAudit={
+  version:"39.2.2",
+  success:auditPass,
+  module:first,
+  tensorCount:result.all.length,
+  missing:result.missing,
+  checks:result.checks,
+  gqaRatio:result.gqaRatio,
+  gpuAttentionExecuted:false,
+  cpuGpuParityExecuted:false
+ };
+
+ return auditPass;
+
+}
+
 async function run(){
 
  $("run").disabled=true;
-
  lines=[];
-
  box.textContent="";
-
- status.textContent="正在审计……";
+ status.textContent="正在检查数据库……";
 
  let runtime=null;
 
  try{
 
-  log("========== DREAMLITE V39.2.1 ATTENTION AUDIT ==========");
+  log("========== DREAMLITE V39.2.2 DATABASE PREFLIGHT ==========");
 
-  assert(
-   isSecureContext,
-   "需要 HTTPS 安全上下文"
+  assert(isSecureContext,"需要 HTTPS 安全上下文");
+  assert(navigator.gpu,"当前浏览器不支持 WebGPU");
+  assert(indexedDB,"当前浏览器不支持 IndexedDB");
+
+  await listDatabases();
+
+  log("\n========== EXPECTED DATABASE ==========");
+
+  log("数据库名称："+DB_NAME);
+
+  const dbInfo=await inspectExistingDatabase(DB_NAME);
+
+  log("数据库版本："+dbInfo.version);
+  log("实际数据表："+(dbInfo.stores.join(", ")||"(空)"));
+  log("files 存在："+dbInfo.hasFiles);
+  log("chunks 存在："+dbInfo.hasChunks);
+
+  window.DreamLiteDatabasePreflight=dbInfo;
+
+  for(const store of REQUIRED_STORES){
+
+   if(!dbInfo.stores.includes(store)){
+    log("MISSING STORE | "+store);
+   }
+
+  }
+
+  log("\n========== DATABASE RECORD COUNTS ==========");
+
+  for(const store of dbInfo.stores){
+
+   try{
+
+    const count=await countStore(DB_NAME,store);
+
+    log("STORE COUNT | "+store+" | "+count);
+
+   }catch(e){
+
+    log("STORE COUNT ERROR | "+store+" | "+errorText(e));
+
+   }
+
+  }
+
+  const missingStores=REQUIRED_STORES.filter(
+   store=>!dbInfo.stores.includes(store)
   );
 
-  assert(
-   navigator.gpu,
-   "当前浏览器不支持 WebGPU"
-  );
+  if(missingStores.length){
+
+   log("\n========== DATABASE PREFLIGHT FAILED ==========");
+
+   log("Runtime 需要的表："+REQUIRED_STORES.join(", "));
+   log("当前缺少的表："+missingStores.join(", "));
+   log("当前数据库实际结构与 Runtime V18 不一致。");
+
+   log("为保护模型，本页面没有启动 Runtime。");
+   log("没有创建、删除或修改任何数据库内容。");
+   log("没有重新导入模型。");
+
+   window.DreamLiteV392AttentionAudit={
+    version:"39.2.2",
+    success:false,
+    stage:"DATABASE_PREFLIGHT",
+    database:dbInfo,
+    missingStores,
+    runtimeStarted:false,
+    gpuAttentionExecuted:false
+   };
+
+   status.textContent=
+    "数据库结构不匹配。已停止，模型数据未修改。请把完整日志发给我。";
+
+   return;
+
+  }
+
+  log("\nPASS | 数据库结构符合 Runtime V18 要求");
+
+  log("\n========== START WEBGPU RUNTIME ==========");
 
   runtime=new WebGPURuntime();
 
@@ -692,293 +827,37 @@ async function run(){
    "Runtime 初始化失败"
   );
 
-  log("PASS | Runtime / IndexedDB 连接");
+  log("PASS | Runtime 初始化完成");
 
-  log(
-   "模型文件："+(init.files??"UNKNOWN")+
-   " | 分块："+(init.chunks??"UNKNOWN")
-  );
+  log("模型文件："+init.files);
+  log("模型分块："+init.chunks);
 
-  const manifest=runtime.getModelManifest();
+  const result=await auditAttention(runtime);
 
-  assert(
-   Array.isArray(manifest),
-   "Model Manifest 格式异常"
-  );
-
-  log("\n========== MODEL FILE INVENTORY ==========");
-
-  for(const f of manifest){
-
-   log(
-    "FILE | "+f.path+
-    " | "+(f.size??f.actualSize??"UNKNOWN")+" bytes"
-   );
-
-  }
-
-  const weightPath=
-   "unet/diffusion_pytorch_model.safetensors";
-
-  log("\n========== UNET HEADER ==========");
-
-  const model=await runtime.readHeader(weightPath);
-
-  assert(
-   model&&model.header,
-   "UNet Header 读取失败"
-  );
-
-  assert(
-   model.tensorCount>0,
-   "UNet Header 没有 Tensor"
-  );
-
-  log(
-   "PASS | UNet Safetensors Header | "+
-   model.tensorCount+" tensors"
-  );
-
-  log("Header bytes："+model.headerLength);
-
-  const entries=Object.entries(model.header).filter(
-   ([n])=>n!=="__metadata__"
-  );
-
-  const groups=new Map();
-
-  for(const [name,t] of entries){
-
-   const prefix=getModulePrefix(name);
-
-   if(!prefix)continue;
-
-   if(!groups.has(prefix)){
-    groups.set(prefix,[]);
-   }
-
-   groups.get(prefix).push({name,t});
-
-  }
-
-  log("\n========== ALL ATTENTION MODULES ==========");
-
-  log("识别到 Attention 模块数："+groups.size);
-
-  for(
-   const [prefix,items]
-   of [...groups.entries()].sort(
-    (a,b)=>a[0].localeCompare(b[0])
-   )
-  ){
-
-   printModule(prefix,items);
-
-  }
-
-  log("\n========== FIRST DOWN ATTENTION ==========");
-
-  const first="down_blocks.0.attentions.0.";
-
-  const result=validateModule(
-   first,
-   model.header
-  );
-
-  log("目标模块："+first);
-
-  log("模块 Tensor 数："+result.all.length);
-
-  printValidation(result);
-
-  log("\n========== CONFIG CROSS-CHECK ==========");
-
-  const configFile=findConfig(manifest);
-
-  let config=null;
-
-  if(configFile){
-
-   try{
-
-    config=await readSmallJSON(
-     runtime,
-     configFile
-    );
-
-    log("CONFIG FILE | "+configFile.path);
-
-    const keys=[
-     "_class_name",
-     "model_type",
-     "in_channels",
-     "out_channels",
-     "block_out_channels",
-     "down_block_types",
-     "up_block_types",
-     "layers_per_block",
-     "transformer_layers_per_block",
-     "attention_head_dim",
-     "num_attention_heads",
-     "cross_attention_dim",
-     "norm_num_groups",
-     "norm_eps",
-     "use_linear_projection",
-     "only_cross_attention",
-     "addition_embed_type",
-     "num_attention_heads",
-     "attention_head_dim"
-    ];
-
-    for(const key of [...new Set(keys)]){
-
-     if(config[key]!==undefined){
-
-      log(
-       "CONFIG | "+key+
-       " = "+JSON.stringify(config[key])
-      );
-
-     }
-
-    }
-
-   }catch(e){
-
-    log("CONFIG WARNING | "+e.message);
-
-   }
-
-  }else{
-
-   log(
-    "CONFIG WARNING | 未发现标准 config.json；"+
-    "不猜测模型架构参数。"
-   );
-
-  }
-
-  log("\n========== FINAL RESULT ==========");
-
-  const requiredPass=result.missing.length===0;
-
-  const dimensionPass=result.allShapeChecks;
-
-  const qknormPass=result.optionalQKNorm.both||
-   result.optionalQKNorm.neither;
-
-  log(
-   "Header mapping："+ 
-   (result.all.length?"PASS":"FAIL")
-  );
-
-  log(
-   "Required keys："+ 
-   (requiredPass?"PASS":"INCOMPLETE")
-  );
-
-  log(
-   "Dimension validation："+ 
-   (dimensionPass?"PASS":"FAIL")
-  );
-
-  log(
-   "Q/K normalization consistency："+ 
-   (qknormPass?"PASS":"FAIL")
-  );
-
-  log(
-   "GPU Attention forward executed：NO"
-  );
-
-  log(
-   "CPU/GPU parity test executed：NO"
-  );
-
-  log("\n========== HONEST READINESS ==========");
-
-  const auditPass=
-   result.all.length>0&&
-   requiredPass&&
-   dimensionPass&&
-   qknormPass;
-
-  log(
-   "Attention architecture audit："+ 
-   (auditPass?"PASS":"INCOMPLETE")
-  );
-
-  log(
-   "说明：本报告只验证 Header、权重键和部分维度关系。"
-  );
-
-  log(
-   "它不代表 Attention GPU 前向计算已经完成。"
-  );
-
-  log(
-   "真实 GPU 实现仍需验证 Head 拆分、Q/K 归一化、"+
-   "Attention Scale、Mask、Softmax、GQA、Residual 和 FFN。"
-  );
-
-  window.DreamLiteV392AttentionAudit={
-
-   version:"39.2.1",
-
-   success:auditPass,
-
-   headerLoaded:true,
-
-   module:first,
-
-   tensorCount:result.all.length,
-
-   missing:result.missing,
-
-   checks:result.checks,
-
-   dimensionPass,
-
-   requiredPass,
-
-   qknormPass,
-
-   gqaRatio:result.gqaRatio,
-
-   configFile:configFile?configFile.path:null,
-
-   gpuAttentionExecuted:false,
-
-   cpuGpuParityExecuted:false
-
-  };
-
-  status.textContent=
-   auditPass
-   ?"V39.2.1 审计通过：架构映射与维度检查完成，GPU 前向尚未执行。"
-   :"V39.2.1 审计未完全通过：请检查日志中的缺失权重或维度错误。";
+  status.textContent=result
+   ?"Attention Header 审计通过；GPU 前向仍未执行。"
+   :"Attention Header 审计未完全通过，请检查日志。";
 
  }catch(e){
 
   log("\n========== AUDIT FAILED ==========");
 
-  log(
-   "FAIL | "+(e.stack||e.message||String(e))
-  );
+  log("ERROR NAME | "+(e?.name||"Unknown"));
+  log("ERROR MESSAGE | "+(e?.message||String(e)));
+  log("ERROR DETAILS | "+errorText(e));
+  log("ERROR STACK | "+(e?.stack||"Unavailable"));
 
   window.DreamLiteV392AttentionAudit={
-
-   version:"39.2.1",
-
+   version:"39.2.2",
    success:false,
-
-   error:e.message||String(e),
-
+   stage:"RUNTIME_OR_AUDIT",
+   errorName:e?.name||"Unknown",
+   error:e?.message||String(e),
+   runtimeStarted:!!runtime,
    gpuAttentionExecuted:false
-
   };
 
-  status.textContent="审计失败，请复制完整日志。";
+  status.textContent="诊断失败，请复制完整日志。";
 
  }finally{
 
@@ -986,8 +865,9 @@ async function run(){
 
    try{
     runtime.destroy();
+    log("INFO | 本页面创建的 Runtime 已释放");
    }catch(e){
-    log("INFO | Runtime destroy："+e.message);
+    log("RUNTIME DESTROY WARNING | "+errorText(e));
    }
 
   }
@@ -1008,21 +888,21 @@ $("copy").addEventListener("click",async()=>{
 
   await navigator.clipboard.writeText(content);
 
-  status.textContent="日志已复制。";
+  status.textContent="完整日志已复制。";
 
  }catch(e){
 
-  const a=document.createElement("textarea");
+  const area=document.createElement("textarea");
 
-  a.value=content;
+  area.value=content;
 
-  document.body.appendChild(a);
+  document.body.appendChild(area);
 
-  a.select();
+  area.select();
 
   document.execCommand("copy");
 
-  a.remove();
+  area.remove();
 
   status.textContent="已尝试复制日志。";
 
