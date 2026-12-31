@@ -2367,4 +2367,33 @@ window.DreamLiteLayer1GPU = {
     loadSaved: loadSavedState
 };
 
+/* =====================================
+   PUBLIC GPU KERNEL API
+   Used by the resumable Layer 2-27 Runner
+===================================== */
+
+window.DreamLiteLayerKernel = {
+    constants: {
+        MODEL_PATH,
+        CONFIG_PATH,
+        HIDDEN,
+        INTERMEDIATE,
+        Q_HEADS,
+        KV_HEADS,
+        HEAD_DIM,
+        MAX_TOKENS
+    },
+    readConfig,
+    tensorInfo,
+    readTensor,
+    readOptionalBias,
+    runRMS,
+    runLinear,
+    runRoPE,
+    runGQA,
+    runResidual,
+    runSwiGLU,
+    checkFinite
+};
+
 })();
