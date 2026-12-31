@@ -1,0 +1,528 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V49 Conditioning Interface Audit</title>
+<style>
+:root{
+ --bg:#100f18;--panel:#1c1a29;--pink:#ff83bd;
+ --violet:#a78bfa;--green:#54e6a5;--red:#ff667e;
+ --text:#f5f1fa;--muted:#aaa3ba
+}
+*{box-sizing:border-box}
+body{
+ margin:0;padding:18px 16px 40px;background:var(--bg);
+ color:var(--text);font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:16px}
+.panel{
+ background:var(--panel);border:1px solid #393348;
+ border-radius:14px;padding:15px;margin:14px 0
+}
+.hint{font-size:13px;color:var(--muted);line-height:1.8}
+.status,#log{
+ background:#090811;padding:12px;border-radius:9px;
+ font-size:12px;line-height:1.7;overflow-wrap:anywhere
+}
+#log{
+ white-space:pre-wrap;font-family:monospace;
+ max-height:65vh;overflow:auto
+}
+button{
+ width:100%;padding:14px;margin-top:12px;border:0;
+ border-radius:10px;background:var(--violet);
+ color:#171321;font-weight:bold;font-size:15px
+}
+button:disabled{opacity:.45}
+#progress{height:10px;background:#090811;border-radius:20px;overflow:hidden}
+#bar{height:100%;width:0;background:linear-gradient(90deg,#a78bfa,#ff83bd)}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V49</h1>
+
+<div class="hint">
+Text Encoder 2048 → UNet 2304 条件接口审计<br>
+读取已导入的 Text Encoder / UNet Safetensors Header<br>
+扫描全部 Tensor 名称、维度、dtype<br>
+查找潜在投影层、Merger、Conditioning Adapter<br>
+不执行完整模型前向，不修改模型和 IndexedDB
+</div>
+
+<div class="panel">
+<h2>审计目标</h2>
+<div class="status">
+Text Encoder hidden_size = 2048<br>
+UNet cross_attention_dim = 2304<br>
+重点寻找 [2304,2048] 或其他有效条件转换结构
+</div>
+</div>
+
+<div class="panel">
+<h2>运行状态</h2>
+<div id="status" class="status">等待启动</div>
+<div id="progress" style="margin-top:12px">
+<div id="bar"></div>
+</div>
+<button id="run">开始 V49 条件接口审计</button>
+</div>
+
+<div class="panel">
+<h2>完整诊断日志</h2>
+<div id="log">等待运行……</div>
+<button id="copy">复制完整日志</button>
+</div>
+
+<div class="panel">
+<h2>审计结论</h2>
+<div id="result" class="status">尚未运行</div>
+</div>
+
+<script type="module">
+import {
+ WebGPURuntime
+} from "./engine/webgpu-runtime.js?v=18.0.0";
+
+const $=id=>document.getElementById(id);
+let runtime=null;
+let busy=false;
+let lines=[];
+
+function log(s){
+ const stamp=new Date().toLocaleTimeString();
+ const line=stamp+" | "+s;
+ lines.push(line);
+ $("log").textContent=lines.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log("[V49]",s);
+}
+
+function check(v,m){
+ if(!v)throw new Error(m);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("status").textContent=s;
+}
+
+function pathOf(file){
+ return String(
+  file.relativePath||file.path||file.name||""
+ ).replace(/\\/g,"/").replace(/^\/+/,"");
+}
+
+function shapeText(shape){
+ return Array.isArray(shape)?shape.join("×"):"?";
+}
+
+function countParams(shape){
+ if(!Array.isArray(shape))return 0;
+ return shape.reduce((a,b)=>a*b,1);
+}
+
+function containsAny(s,words){
+ return words.some(w=>s.toLowerCase().includes(w));
+}
+
+function isProjectionCandidate(item){
+ const s=item.shape||[];
+ return (
+  s.length===2 &&
+  (
+   (s[0]===2304&&s[1]===2048) ||
+   (s[0]===2048&&s[1]===2304)
+  )
+ );
+}
+
+function logTensor(name,item,tag){
+ log(
+  tag+" | "+name+
+  " | "+shapeText(item.shape)+
+  " | "+item.dtype+
+  " | params="+countParams(item.shape)
+ );
+}
+
+async function readSmallJSON(path){
+ const file=runtime.findFile(path);
+ if(!file){
+  log("CONFIG MISSING | "+path);
+  return null;
+ }
+
+ try{
+  const reader=runtime.getReader(file);
+  const size=reader.size;
+  check(size>0&&size<=2*1024*1024,
+   "配置文件大小异常："+path+" size="+size);
+
+  const bytes=await reader.read(0,size);
+  const text=new TextDecoder().decode(bytes);
+  const json=JSON.parse(text);
+
+  log("CONFIG PASS | "+path+" | bytes="+size);
+  return json;
+ }catch(e){
+  log("CONFIG ERROR | "+path+" | "+e.message);
+  return null;
+ }
+}
+
+function inspectTextEncoder(header){
+ const keys=Object.keys(header).filter(k=>k!=="__metadata__");
+ const all=keys.map(name=>({name,item:header[name]}));
+
+ log("========== TEXT ENCODER HEADER ==========");
+ log("Tensor count="+all.length);
+
+ const language=all.filter(x=>
+  x.name.startsWith("model.language_model.")
+ );
+ const visual=all.filter(x=>
+  x.name.startsWith("model.visual.")
+ );
+
+ log("Language tensors="+language.length);
+ log("Visual tensors="+visual.length);
+
+ const projections=all.filter(x=>isProjectionCandidate(x.item));
+
+ log("========== 2048 / 2304 EXACT PROJECTION CANDIDATES ==========");
+ if(!projections.length){
+  log("NO EXACT [2304,2048] OR [2048,2304] MATRIX FOUND");
+ }else{
+  for(const x of projections){
+   logTensor(x.name,x.item,"PROJECTION CANDIDATE");
+  }
+ }
+
+ const candidates=all.filter(x=>
+  containsAny(x.name,[
+   "merger","projector","projection",
+   "adapter","connector","bridge",
+   "text_projection","multi_modal_projector",
+   "language_model.norm","deepstack"
+  ])
+ );
+
+ log("========== CONDITIONING / MERGER CANDIDATES ==========");
+ for(const x of candidates){
+  logTensor(x.name,x.item,"TEXT CANDIDATE");
+ }
+
+ log("========== LANGUAGE OUTPUT STRUCTURE ==========");
+ for(const x of language.filter(x=>
+  containsAny(x.name,[
+   "embed_tokens.weight",
+   "language_model.norm",
+   "layers.27",
+   "mlp.gate_proj",
+   "mlp.up_proj",
+   "mlp.down_proj"
+  ])
+ )){
+  logTensor(x.name,x.item,"LANGUAGE");
+ }
+
+ log("========== VISUAL MERGER STRUCTURE ==========");
+ for(const x of visual.filter(x=>
+  containsAny(x.name,[
+   "merger","deepstack_merger_list"
+  ])
+ )){
+  logTensor(x.name,x.item,"VISUAL");
+ }
+
+ return {all,language,visual,projections,candidates};
+}
+
+function inspectUNet(header){
+ const keys=Object.keys(header).filter(k=>k!=="__metadata__");
+ const all=keys.map(name=>({name,item:header[name]}));
+
+ log("========== UNET HEADER ==========");
+ log("Tensor count="+all.length);
+
+ const cross=all.filter(x=>
+  /attentions\.\d+\.transformer_blocks\.\d+\.attn2\./.test(x.name)
+ );
+
+ log("Cross-Attention tensor count="+cross.length);
+
+ const kv=cross.filter(x=>
+  /\.to_[kv]\.weight$/.test(x.name)
+ );
+
+ log("========== CROSS ATTENTION K/V ==========");
+ const dims={};
+ for(const x of kv){
+  const shape=shapeText(x.item.shape);
+  dims[shape]=(dims[shape]||0)+1;
+  logTensor(x.name,x.item,"CROSS KV");
+ }
+
+ log("========== CROSS K/V DIMENSION SUMMARY ==========");
+ for(const [shape,n] of Object.entries(dims)){
+  log("K/V SHAPE | "+shape+" | count="+n);
+ }
+
+ const exact=all.filter(x=>isProjectionCandidate(x.item));
+
+ log("========== UNET EXACT 2048 / 2304 MATRIX ==========");
+ if(!exact.length){
+  log("NO EXACT 2048/2304 MATRIX FOUND IN UNET");
+ }else{
+  for(const x of exact){
+   logTensor(x.name,x.item,"UNET MATRIX CANDIDATE");
+  }
+ }
+
+ const special=all.filter(x=>
+  containsAny(x.name,[
+   "context","condition","encoder_hid",
+   "add_embedding","text_proj","proj_in",
+   "proj_out","time_embedding"
+  ])
+ );
+
+ log("========== UNET CONDITIONING-RELATED TENSORS ==========");
+ for(const x of special){
+  logTensor(x.name,x.item,"UNET CONDITION");
+ }
+
+ return {all,cross,kv,dims,exact,special};
+}
+
+async function run(){
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+ $("log").textContent="";
+ lines=[];
+
+ let textAudit=null;
+ let unetAudit=null;
+
+ try{
+  log("========== DREAMLITE V49 ==========");
+  log("START | Conditioning Interface Audit");
+
+  check(window.isSecureContext,
+   "必须通过 HTTPS 或 localhost 运行");
+  check(navigator.gpu,"当前浏览器没有 WebGPU");
+  check(window.indexedDB,"IndexedDB 不可用");
+
+  log("PASS | Secure Context / WebGPU / IndexedDB");
+
+  progress(5,"初始化现有 Runtime");
+
+  runtime=new WebGPURuntime();
+  const init=await runtime.init();
+
+  check(init.success,"Runtime 初始化失败");
+
+  log("PASS | Runtime 初始化");
+  log("MODEL FILES | "+init.files);
+  log("MODEL CHUNKS | "+init.chunks);
+  log("GPU maxBufferSize | "+init.limits.maxBufferSize);
+  log("GPU maxStorageBufferBindingSize | "+
+   init.limits.maxStorageBufferBindingSize);
+
+  window.DreamLiteLocal={
+   runtime:{
+    status:"ready",
+    findFile:p=>runtime.findFile(p),
+    getReader:f=>runtime.getReader(f)
+   }
+  };
+
+  progress(20,"读取模型配置");
+
+  const textConfig=await readSmallJSON(
+   "text_encoder/config.json"
+  );
+
+  const unetConfig=await readSmallJSON(
+   "unet/config.json"
+  );
+
+  if(textConfig){
+   const tc=textConfig.text_config||textConfig;
+   log("TEXT CONFIG | model_type="+
+    (tc.model_type||textConfig.model_type));
+   log("TEXT CONFIG | hidden_size="+tc.hidden_size);
+   log("TEXT CONFIG | layers="+tc.num_hidden_layers);
+   log("TEXT CONFIG | heads="+tc.num_attention_heads);
+   log("TEXT CONFIG | kv_heads="+tc.num_key_value_heads);
+   log("TEXT CONFIG | intermediate_size="+tc.intermediate_size);
+   log("TEXT CONFIG | rope_theta="+tc.rope_theta);
+   log("TEXT CONFIG | rope_scaling="+
+    JSON.stringify(tc.rope_scaling||null));
+  }
+
+  if(unetConfig){
+   log("UNET CONFIG | class="+unetConfig._class_name);
+   log("UNET CONFIG | cross_attention_dim="+
+    JSON.stringify(unetConfig.cross_attention_dim));
+   log("UNET CONFIG | block_out_channels="+
+    JSON.stringify(unetConfig.block_out_channels));
+   log("UNET CONFIG | attention_head_dim="+
+    JSON.stringify(unetConfig.attention_head_dim));
+   log("UNET CONFIG | num_kv_heads="+
+    unetConfig.num_kv_heads);
+   log("UNET CONFIG | qk_norm="+unetConfig.qk_norm);
+  }
+
+  progress(40,"读取 Text Encoder Header");
+
+  const textFile=runtime.findFile(
+   "text_encoder/model.safetensors"
+  );
+
+  check(textFile,"找不到 text_encoder/model.safetensors");
+
+  const textModel=await runtime.readHeader(
+   "text_encoder/model.safetensors"
+  );
+
+  log("PASS | Text Encoder Safetensors Header");
+  log("TEXT HEADER LENGTH | "+textModel.headerLength);
+  log("TEXT TENSOR COUNT | "+textModel.tensorCount);
+
+  textAudit=inspectTextEncoder(textModel.header);
+
+  progress(70,"读取 UNet Header");
+
+  const unetFile=runtime.findFile(
+   "unet/diffusion_pytorch_model.safetensors"
+  );
+
+  check(unetFile,"找不到 UNet diffusion_pytorch_model.safetensors");
+
+  const unetModel=await runtime.readHeader(
+   "unet/diffusion_pytorch_model.safetensors"
+  );
+
+  log("PASS | UNet Safetensors Header");
+  log("UNET HEADER LENGTH | "+unetModel.headerLength);
+  log("UNET TENSOR COUNT | "+unetModel.tensorCount);
+
+  unetAudit=inspectUNet(unetModel.header);
+
+  progress(90,"分析条件维度");
+
+  const textDim=textConfig?.text_config?.hidden_size||
+   textConfig?.hidden_size||2048;
+
+  const crossDim=unetConfig?.cross_attention_dim||2304;
+
+  log("========== DIMENSION VERDICT ==========");
+  log("TEXT HIDDEN DIM | "+textDim);
+  log("UNET CROSS ATTENTION DIM | "+crossDim);
+
+  if(textDim===crossDim){
+   log("PASS | Text / UNet conditioning dimensions match");
+  }else{
+   log("WARN | Text / UNet dimensions do not match directly");
+  }
+
+  const exactProjection=textAudit.projections.filter(x=>
+   x.item.shape[0]===crossDim&&
+   x.item.shape[1]===textDim
+  );
+
+  if(exactProjection.length){
+   log("CANDIDATE FOUND | Exact Text→UNet matrix count="+
+    exactProjection.length);
+   for(const x of exactProjection){
+    logTensor(x.name,x.item,"EXACT DIMENSION CANDIDATE");
+   }
+  }else{
+   log("NO EXACT DIRECT TEXT→UNET PROJECTION FOUND");
+  }
+
+  const visualOutput=textAudit.visual.filter(x=>
+   /merger\.linear_fc2\.weight$/.test(x.name)
+  );
+
+  for(const x of visualOutput){
+   log("VISUAL MERGER OUTPUT DIM | "+
+    shapeText(x.item.shape));
+  }
+
+  const kv2304=unetAudit.kv.filter(x=>
+   Array.isArray(x.item.shape)&&x.item.shape[1]===crossDim
+  );
+
+  log("UNET K/V INPUT DIMENSION MATCHES 2304 | "+kv2304.length);
+
+  log("========== V49 FINAL RESULT ==========");
+
+  log("Text Encoder tensors="+textAudit.all.length);
+  log("UNet tensors="+unetAudit.all.length);
+  log("Text exact projection candidates="+
+   textAudit.projections.length);
+  log("UNet Cross-Attention K/V tensors="+
+   unetAudit.kv.length);
+
+  log("HEADER AUDIT | COMPLETE");
+  log("GPU MODEL FORWARD | NOT EXECUTED");
+  log("TEXT CONDITIONING FORWARD | NOT EXECUTED");
+  log("UNET FORWARD | NOT EXECUTED");
+  log("FULL IMAGE GENERATION | NOT EXECUTED");
+
+  log("INFO | 本次只读取 Header 和配置文件");
+  log("INFO | 没有读取或修改完整模型权重");
+  log("INFO | 没有删除或重建 IndexedDB");
+
+  progress(100,"V49 条件接口审计完成");
+
+  $("result").textContent=
+   "V49 审计完成。请复制完整日志。"+
+   "重点查看 EXACT DIMENSION CANDIDATE、"+
+   "VISUAL MERGER OUTPUT DIM 和 UNET K/V DIMENSION。";
+
+ }catch(e){
+  log("========== V49 FAILED ==========");
+  log("ERROR | "+(e.stack||e.message||String(e)));
+  $("status").textContent="运行失败，请复制日志";
+  $("result").textContent="审计失败："+e.message;
+ }finally{
+  if(runtime){
+   try{runtime.destroy()}catch(e){
+    log("Runtime destroy warning | "+e.message);
+   }
+   runtime=null;
+  }
+  busy=false;
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText(lines.join("\n"));
+  $("result").textContent="完整日志已复制";
+ }catch(e){
+  const area=document.createElement("textarea");
+  area.value=lines.join("\n");
+  document.body.appendChild(area);
+  area.select();
+  const ok=document.execCommand("copy");
+  area.remove();
+  $("result").textContent=ok?
+   "完整日志已复制":"复制失败，请长按日志手动复制";
+ }
+});
+</script>
+</body>
+</html>
