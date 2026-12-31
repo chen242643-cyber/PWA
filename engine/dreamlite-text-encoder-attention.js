@@ -1,11 +1,14 @@
 /**
  * DreamLite Text Encoder Attention GPU
- * V0.2.0
+ * V0.2.1
  *
- * Qwen3-VL:
- * - Q/K RMSNorm
- * - Text mRoPE / split-half RoPE
- * - Causal Grouped Query Attention
+ * Qwen3-VL Layer 0 Attention:
+ * - Real Embedding
+ * - Input RMSNorm
+ * - Q / K / V Projection
+ * - Q / K RMSNorm
+ * - Text Split-Half RoPE
+ * - Causal GQA Attention
  * - O Projection
  * - Attention Residual
  *
@@ -16,7 +19,7 @@
 (() => {
 "use strict";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const MODEL_PATH = "text_encoder/model.safetensors";
 
 const HIDDEN = 2048;
@@ -30,14 +33,14 @@ let running = false;
 
 const $ = id => document.getElementById(id);
 
-function assert(ok, message) {
-    if (!ok) throw new Error(message);
+function assert(condition, message) {
+    if (!condition) throw new Error(message);
 }
 
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | ATTENTION GPU V0.2 | " +
+        " | ATTENTION GPU V0.2.1 | " +
         message;
 
     console.log("[DreamLite Attention]", line);
@@ -47,6 +50,7 @@ function log(message) {
         "dreamliteLog"
     ]) {
         const box = $(id);
+
         if (box) {
             box.textContent += "\n" + line;
             box.scrollTop = box.scrollHeight;
@@ -54,12 +58,18 @@ function log(message) {
     }
 }
 
-function elements(shape) {
-    return shape.reduce((a, b) => a * Number(b), 1);
+function countElements(shape) {
+    return shape.reduce(
+        (a, b) => a * Number(b),
+        1
+    );
 }
 
 function decodeBF16(raw) {
-    assert(raw.byteLength % 2 === 0, "BF16 长度错误");
+    assert(
+        raw.byteLength % 2 === 0,
+        "BF16 字节长度错误"
+    );
 
     const view = new DataView(
         raw.buffer,
@@ -67,66 +77,122 @@ function decodeBF16(raw) {
         raw.byteLength
     );
 
-    const out = new Float32Array(raw.byteLength / 2);
-    const bits = new Uint32Array(out.buffer);
+    const output = new Float32Array(
+        raw.byteLength / 2
+    );
 
-    for (let i = 0; i < out.length; i++) {
+    const bits = new Uint32Array(output.buffer);
+
+    for (let i = 0; i < output.length; i++) {
         bits[i] = view.getUint16(i * 2, true) << 16;
     }
 
-    return out;
+    return output;
 }
 
-function getTensor(model, name, shape) {
+/* =========================================
+   SAFETENSORS
+========================================= */
+
+function getTensor(model, name, expectedShape) {
     const item = model.header[name];
 
-    assert(item, "缺少权重：" + name);
-    assert(item.dtype === "BF16", "权重不是 BF16：" + name);
-
-    if (shape) {
-        assert(
-            JSON.stringify(item.shape) === JSON.stringify(shape),
-            "权重 Shape 错误：" + name +
-            " " + JSON.stringify(item.shape)
-        );
-    }
-
-    const count = elements(item.shape);
-    const bytes =
-        Number(item.data_offsets[1]) -
-        Number(item.data_offsets[0]);
-
-    assert(bytes === count * 2, "权重字节长度错误：" + name);
-
-    return { name, item, elements: count };
-}
-
-function optionalTensor(model, name, shape) {
-    if (!model.header[name]) return null;
-    return getTensor(model, name, shape);
-}
-
-async function readTensor(model, tensor) {
-    const start =
-        model.dataStart +
-        Number(tensor.item.data_offsets[0]);
-
-    const raw = await model.reader.read(
-        start,
-        tensor.elements * 2
+    assert(
+        item,
+        "找不到真实模型权重：" + name
     );
 
     assert(
-        raw && raw.byteLength === tensor.elements * 2,
-        "读取权重失败：" + tensor.name
+        item.dtype === "BF16",
+        "权重不是 BF16：" + name + " / " + item.dtype
+    );
+
+    if (expectedShape) {
+        assert(
+            JSON.stringify(item.shape) ===
+            JSON.stringify(expectedShape),
+            "权重 Shape 错误：" +
+            name + " / " + JSON.stringify(item.shape)
+        );
+    }
+
+    const elements = countElements(item.shape);
+
+    const actualBytes =
+        Number(item.data_offsets[1]) -
+        Number(item.data_offsets[0]);
+
+    assert(
+        actualBytes === elements * 2,
+        "权重字节长度错误：" + name
+    );
+
+    return {
+        name,
+        item,
+        elements
+    };
+}
+
+function optionalTensor(model, name, expectedShape) {
+    if (!model.header[name]) return null;
+
+    return getTensor(
+        model,
+        name,
+        expectedShape
+    );
+}
+
+async function readTensorRange(
+    model,
+    tensor,
+    offset,
+    length
+) {
+    assert(
+        Number.isSafeInteger(offset) &&
+        Number.isSafeInteger(length) &&
+        offset >= 0 &&
+        length > 0 &&
+        offset + length <= tensor.elements,
+        "Tensor 读取范围错误：" + tensor.name
+    );
+
+    const byteOffset =
+        model.dataStart +
+        Number(tensor.item.data_offsets[0]) +
+        offset * 2;
+
+    const raw = await model.reader.read(
+        byteOffset,
+        length * 2
+    );
+
+    assert(
+        raw && raw.byteLength === length * 2,
+        "权重读取长度不正确：" + tensor.name
     );
 
     return decodeBF16(raw);
 }
 
+async function readTensor(model, tensor) {
+    return readTensorRange(
+        model,
+        tensor,
+        0,
+        tensor.elements
+    );
+}
+
 async function readJSON(runtime, path) {
     const file = runtime.findFile(path);
-    assert(file, "找不到配置：" + path);
+
+    assert(
+        file,
+        "找不到配置文件：" + path
+    );
 
     const size = Number(
         file.actualSize ||
@@ -134,86 +200,138 @@ async function readJSON(runtime, path) {
         0
     );
 
-    assert(size > 0 && size < 5 * 1024 * 1024,
-        "配置文件大小异常：" + path);
+    assert(
+        size > 0 && size < 5 * 1024 * 1024,
+        "配置文件大小异常：" + path
+    );
 
     const reader = runtime.getReader(file);
+
+    assert(
+        reader && typeof reader.read === "function",
+        "配置文件读取器不可用：" + path
+    );
+
     const bytes = await reader.read(0, size);
 
     return JSON.parse(
-        new TextDecoder().decode(bytes)
+        new TextDecoder("utf-8").decode(bytes)
     );
 }
+
+/* =========================================
+   NUMERIC DIAGNOSTICS
+========================================= */
 
 function checkFinite(name, data) {
     let invalid = 0;
     let nonZero = 0;
+    let zero = 0;
+
     let min = Infinity;
     let max = -Infinity;
     let sum = 0;
 
-    for (const x of data) {
-        if (!Number.isFinite(x)) {
+    for (const value of data) {
+        if (!Number.isFinite(value)) {
             invalid++;
             continue;
         }
 
-        if (x !== 0) nonZero++;
+        if (value !== 0) nonZero++;
+        else zero++;
 
-        min = Math.min(min, x);
-        max = Math.max(max, x);
-        sum += x;
+        min = Math.min(min, value);
+        max = Math.max(max, value);
+        sum += value;
     }
 
-    assert(invalid === 0, name + " 出现 NaN / Infinity");
-    assert(nonZero > 0, name + " 输出全部为零");
+    const valid = data.length - invalid;
+
+    const mean = valid > 0
+        ? sum / valid
+        : NaN;
 
     log(
         "DIAG | " + name +
         " | length=" + data.length +
         " | invalid=" + invalid +
         " | nonZero=" + nonZero +
+        " | zero=" + zero +
         " | min=" + min +
         " | max=" + max +
-        " | mean=" + sum / data.length
+        " | mean=" + mean
+    );
+
+    assert(
+        invalid === 0,
+        name + " 出现 NaN / Infinity"
+    );
+
+    assert(
+        nonZero > 0,
+        name + " 输出全部为零"
     );
 
     return {
         length: data.length,
         invalid,
         nonZero,
+        zero,
         min,
         max,
-        mean: sum / data.length
+        mean
     };
 }
 
+/* =========================================
+   GPU BUFFER
+========================================= */
+
 function makeParams(values, floatIndexes = []) {
-    const buffer = new ArrayBuffer(values.length * 4);
+    const buffer = new ArrayBuffer(
+        values.length * 4
+    );
+
     const view = new DataView(buffer);
 
     for (let i = 0; i < values.length; i++) {
         if (floatIndexes.includes(i)) {
-            view.setFloat32(i * 4, Number(values[i]), true);
+            view.setFloat32(
+                i * 4,
+                Number(values[i]),
+                true
+            );
         } else {
-            view.setUint32(i * 4, Number(values[i]), true);
+            view.setUint32(
+                i * 4,
+                Number(values[i]),
+                true
+            );
         }
     }
 
     return new Uint8Array(buffer);
 }
 
-function createInputBuffer(device, data, label) {
-    const size = Math.max(4, data.byteLength);
+function createStorageBuffer(
+    device,
+    data,
+    label
+) {
+    const size = Math.max(
+        4,
+        Math.ceil(data.byteLength / 4) * 4
+    );
 
     assert(
         size <= device.limits.maxBufferSize,
-        "GPU Buffer 超限：" + label
+        "GPU Buffer 超出限制：" + label
     );
 
     assert(
         size <= device.limits.maxStorageBufferBindingSize,
-        "GPU Storage 超限：" + label
+        "GPU Storage Binding 超出限制：" + label
     );
 
     const buffer = device.createBuffer({
@@ -224,24 +342,45 @@ function createInputBuffer(device, data, label) {
         label
     });
 
-    device.queue.writeBuffer(buffer, 0, data);
+    if (data.byteLength > 0) {
+        device.queue.writeBuffer(
+            buffer,
+            0,
+            data
+        );
+    }
 
     return buffer;
 }
 
-function createOutputBuffer(device, size, usage, label) {
-    assert(size > 0, "Buffer 大小错误：" + label);
+function createEmptyStorageBuffer(
+    device,
+    size,
+    label
+) {
     assert(
+        size > 0 &&
         size <= device.limits.maxBufferSize,
-        "GPU Buffer 超限：" + label
+        "GPU Output Buffer 大小错误：" + label
+    );
+
+    assert(
+        size <= device.limits.maxStorageBufferBindingSize,
+        "GPU Output Storage 超限：" + label
     );
 
     return device.createBuffer({
         size,
-        usage,
+        usage:
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_SRC,
         label
     });
 }
+
+/* =========================================
+   GENERIC GPU COMPUTE
+========================================= */
 
 async function runKernel(
     device,
@@ -255,42 +394,64 @@ async function runKernel(
     const resources = [];
 
     try {
-        const inputBuffers = inputs.map((data, i) => {
-            const b = createInputBuffer(
-                device,
-                data,
-                name + " Input " + i
-            );
+        const inputBuffers = inputs.map(
+            (data, index) => {
+                const buffer = createStorageBuffer(
+                    device,
+                    data,
+                    name + " Input " + index
+                );
 
-            resources.push(b);
-            return b;
-        });
+                resources.push(buffer);
 
-        const outputBuffer = createOutputBuffer(
+                return buffer;
+            }
+        );
+
+        const outputBuffer = createEmptyStorageBuffer(
             device,
             outputLength * 4,
-            GPUBufferUsage.STORAGE |
-            GPUBufferUsage.COPY_SRC,
             name + " Output"
         );
 
         resources.push(outputBuffer);
 
-        const paramsBuffer = createInputBuffer(
-            device,
-            params,
-            name + " Params"
+        /*
+         * IMPORTANT FIX:
+         *
+         * WGSL uses var<uniform>.
+         * Therefore the buffer MUST use
+         * GPUBufferUsage.UNIFORM.
+         *
+         * It must NOT use STORAGE.
+         */
+
+        const paramsBuffer = device.createBuffer({
+            size: Math.max(
+                16,
+                Math.ceil(params.byteLength / 16) * 16
+            ),
+            usage:
+                GPUBufferUsage.UNIFORM |
+                GPUBufferUsage.COPY_DST,
+            label: name + " Uniform Params"
+        });
+
+        device.queue.writeBuffer(
+            paramsBuffer,
+            0,
+            params
         );
 
         resources.push(paramsBuffer);
 
-        const readBuffer = createOutputBuffer(
-            device,
-            outputLength * 4,
-            GPUBufferUsage.COPY_DST |
-            GPUBufferUsage.MAP_READ,
-            name + " Readback"
-        );
+        const readBuffer = device.createBuffer({
+            size: outputLength * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ,
+            label: name + " Readback"
+        });
 
         resources.push(readBuffer);
 
@@ -317,12 +478,16 @@ async function runKernel(
 
         entries.push({
             binding: inputBuffers.length,
-            resource: { buffer: outputBuffer }
+            resource: {
+                buffer: outputBuffer
+            }
         });
 
         entries.push({
             binding: inputBuffers.length + 1,
-            resource: { buffer: paramsBuffer }
+            resource: {
+                buffer: paramsBuffer
+            }
         });
 
         const bindGroup = device.createBindGroup({
@@ -331,6 +496,7 @@ async function runKernel(
         });
 
         const encoder = device.createCommandEncoder();
+
         const pass = encoder.beginComputePass();
 
         pass.setPipeline(pipeline);
@@ -346,11 +512,15 @@ async function runKernel(
             outputLength * 4
         );
 
-        device.queue.submit([encoder.finish()]);
+        device.queue.submit([
+            encoder.finish()
+        ]);
 
         await device.queue.onSubmittedWorkDone();
 
-        await readBuffer.mapAsync(GPUMapMode.READ);
+        await readBuffer.mapAsync(
+            GPUMapMode.READ
+        );
 
         const result = new Float32Array(
             readBuffer.getMappedRange().slice(0)
@@ -399,7 +569,9 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>
+) {
     let row = gid.x;
 
     if (row >= p.rows) {
@@ -407,19 +579,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let base = row * p.dim;
+
     var squareSum = 0.0;
 
-    for (var i = 0u; i < p.dim; i = i + 1u) {
-        let v = x[base + i];
-        squareSum += v * v;
+    for (
+        var i = 0u;
+        i < p.dim;
+        i = i + 1u
+    ) {
+        let value = x[base + i];
+        squareSum += value * value;
     }
 
-    let inv = inverseSqrt(
+    let inverseRms = inverseSqrt(
         squareSum / f32(p.dim) + p.epsilon
     );
 
-    for (var i = 0u; i < p.dim; i = i + 1u) {
-        y[base + i] = x[base + i] * inv * w[i];
+    for (
+        var i = 0u;
+        i < p.dim;
+        i = i + 1u
+    ) {
+        y[base + i] =
+            x[base + i] *
+            inverseRms *
+            w[i];
     }
 }
 `;
@@ -433,13 +617,29 @@ async function runRMS(
     epsilon,
     name
 ) {
+    assert(
+        input.length === rows * dim,
+        name + " 输入 Shape 错误"
+    );
+
+    assert(
+        weight.length === dim,
+        name + " 权重 Shape 错误"
+    );
+
     return runKernel(
         device,
         name,
         RMS_SHADER,
-        [input, weight],
+        [
+            input,
+            weight
+        ],
         input.length,
-        makeParams([rows, dim, epsilon, 0], [2]),
+        makeParams(
+            [rows, dim, epsilon, 0],
+            [2]
+        ),
         rows
     );
 }
@@ -472,7 +672,9 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>
+) {
     let index = gid.x;
     let total = p.seq * p.outputDim;
 
@@ -481,16 +683,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let token = index / p.outputDim;
-    let outIndex = index % p.outputDim;
+    let outputIndex = index % p.outputDim;
 
     let inputBase = token * p.inputDim;
-    let weightBase = outIndex * p.inputDim;
+    let weightBase = outputIndex * p.inputDim;
 
-    var sum = b[outIndex];
+    var sum = b[outputIndex];
 
-    for (var i = 0u; i < p.inputDim; i = i + 1u) {
-        sum += x[inputBase + i] *
-               w[weightBase + i];
+    for (
+        var i = 0u;
+        i < p.inputDim;
+        i = i + 1u
+    ) {
+        sum +=
+            x[inputBase + i] *
+            w[weightBase + i];
     }
 
     y[index] = sum;
@@ -507,39 +714,46 @@ async function runProjection(
     outputDim,
     name
 ) {
-    assert(weight.length === inputDim * outputDim,
-        name + " 权重长度错误");
+    assert(
+        input.length === seq * inputDim,
+        name + " 输入长度错误"
+    );
 
-    assert(bias.length === outputDim,
-        name + " Bias 长度错误");
+    assert(
+        weight.length === inputDim * outputDim,
+        name + " 权重长度错误"
+    );
+
+    assert(
+        bias.length === outputDim,
+        name + " Bias 长度错误"
+    );
 
     return runKernel(
         device,
         name,
         LINEAR_SHADER,
-        [input, weight, bias],
+        [
+            input,
+            weight,
+            bias
+        ],
         seq * outputDim,
-        makeParams([seq, inputDim, outputDim, 0]),
-        Math.ceil(seq * outputDim / 64)
+        makeParams([
+            seq,
+            inputDim,
+            outputDim,
+            0
+        ]),
+        Math.ceil(
+            seq * outputDim / 64
+        )
     );
 }
 
 /* =========================================
-   QWEN3-VL SPLIT-HALF ROPE
+   TEXT ROPE
 ========================================= */
-
-/*
- * Qwen3-VL rotate_half:
- *
- * x1 = x[..., :dim/2]
- * x2 = x[..., dim/2:]
- *
- * rotate_half(x) = [-x2, x1]
- *
- * Text tokens use identical T/H/W positions.
- * Therefore the text path uses the standard
- * 1D frequency sequence with repeated cos/sin.
- */
 
 const ROPE_SHADER = `
 struct Params {
@@ -559,10 +773,15 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>
+) {
     let index = gid.x;
+
     let halfDim = p.dim / 2u;
-    let total = p.seq * p.heads * halfDim;
+
+    let total =
+        p.seq * p.heads * halfDim;
 
     if (index >= total) {
         return;
@@ -574,9 +793,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let base = row * p.dim;
 
-    let exponent = f32(pair * 2u) / f32(p.dim);
-    let invFreq = pow(p.theta, -exponent);
-    let angle = f32(token) * invFreq;
+    let exponent =
+        f32(pair * 2u) / f32(p.dim);
+
+    let invFreq =
+        pow(p.theta, -exponent);
+
+    let angle =
+        f32(token) * invFreq;
 
     let c = cos(angle);
     let s = sin(angle);
@@ -584,8 +808,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let a = x[base + pair];
     let b = x[base + pair + halfDim];
 
-    y[base + pair] = a * c - b * s;
-    y[base + pair + halfDim] = b * c + a * s;
+    y[base + pair] =
+        a * c - b * s;
+
+    y[base + pair + halfDim] =
+        b * c + a * s;
 }
 `;
 
@@ -597,6 +824,11 @@ async function runRoPE(
     theta,
     name
 ) {
+    assert(
+        input.length === seq * heads * HEAD_DIM,
+        name + " 输入 Shape 错误"
+    );
+
     return runKernel(
         device,
         name,
@@ -604,7 +836,12 @@ async function runRoPE(
         [input],
         input.length,
         makeParams(
-            [seq, heads, HEAD_DIM, theta],
+            [
+                seq,
+                heads,
+                HEAD_DIM,
+                theta
+            ],
             [3]
         ),
         Math.ceil(
@@ -641,9 +878,13 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>
+) {
     let row = gid.x;
-    let totalRows = p.seq * p.qHeads;
+
+    let totalRows =
+        p.seq * p.qHeads;
 
     if (row >= totalRows) {
         return;
@@ -652,47 +893,83 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let token = row / p.qHeads;
     let qHead = row % p.qHeads;
 
-    let groups = p.qHeads / p.kvHeads;
-    let kvHead = qHead / groups;
+    let groups =
+        p.qHeads / p.kvHeads;
 
-    let qBase = row * p.dim;
+    let kvHead =
+        qHead / groups;
+
+    let qBase =
+        row * p.dim;
 
     var scores: array<f32, 16>;
+
     var maximum = -3.402823e+38;
 
-    let scale = inverseSqrt(f32(p.dim));
+    let scale =
+        inverseSqrt(f32(p.dim));
 
-    for (var t = 0u; t <= token; t = t + 1u) {
+    for (
+        var t = 0u;
+        t <= token;
+        t = t + 1u
+    ) {
         let kBase =
             (t * p.kvHeads + kvHead) * p.dim;
 
         var score = 0.0;
 
-        for (var d = 0u; d < p.dim; d = d + 1u) {
-            score += q[qBase + d] * k[kBase + d];
+        for (
+            var d = 0u;
+            d < p.dim;
+            d = d + 1u
+        ) {
+            score +=
+                q[qBase + d] *
+                k[kBase + d];
         }
 
         score *= scale;
 
         scores[t] = score;
-        maximum = max(maximum, score);
+
+        maximum = max(
+            maximum,
+            score
+        );
     }
 
     var denominator = 0.0;
 
-    for (var t = 0u; t <= token; t = t + 1u) {
-        let value = exp(scores[t] - maximum);
+    for (
+        var t = 0u;
+        t <= token;
+        t = t + 1u
+    ) {
+        let value = exp(
+            scores[t] - maximum
+        );
 
         scores[t] = value;
+
         denominator += value;
     }
 
-    let outBase = row * p.dim;
+    let outBase =
+        row * p.dim;
 
-    for (var d = 0u; d < p.dim; d = d + 1u) {
+    for (
+        var d = 0u;
+        d < p.dim;
+        d = d + 1u
+    ) {
         var value = 0.0;
 
-        for (var t = 0u; t <= token; t = t + 1u) {
+        for (
+            var t = 0u;
+            t <= token;
+            t = t + 1u
+        ) {
             let vBase =
                 (t * p.kvHeads + kvHead) * p.dim;
 
@@ -706,15 +983,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-async function runGQA(device, q, k, v, seq) {
-    assert(seq <= MAX_TOKENS,
-        "GQA 当前最多支持 16 Token");
+async function runGQA(
+    device,
+    q,
+    k,
+    v,
+    seq
+) {
+    assert(
+        seq <= MAX_TOKENS,
+        "GQA 当前最多支持 16 Token"
+    );
 
     const output = await runKernel(
         device,
         "Causal GQA Attention",
         GQA_SHADER,
-        [q, k, v],
+        [
+            q,
+            k,
+            v
+        ],
         seq * HIDDEN,
         makeParams([
             seq,
@@ -728,7 +1017,7 @@ async function runGQA(device, q, k, v, seq) {
     log("PASS | Query Heads = 16");
     log("PASS | Key/Value Heads = 8");
     log("PASS | GQA Group Size = 2");
-    log("PASS | Causal Mask");
+    log("PASS | Causal Attention");
 
     return output;
 }
@@ -758,28 +1047,44 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>
+) {
+    let index = gid.x;
 
-    if (i >= p.length) {
+    if (index >= p.length) {
         return;
     }
 
-    y[i] = a[i] + b[i];
+    y[index] = a[index] + b[index];
 }
 `;
 
-async function runResidual(device, a, b) {
-    assert(a.length === b.length,
-        "Residual Shape 不一致");
+async function runResidual(
+    device,
+    a,
+    b
+) {
+    assert(
+        a.length === b.length,
+        "Residual Shape 不一致"
+    );
 
     return runKernel(
         device,
         "Attention Residual",
         ADD_SHADER,
-        [a, b],
+        [
+            a,
+            b
+        ],
         a.length,
-        makeParams([a.length, 0, 0, 0]),
+        makeParams([
+            a.length,
+            0,
+            0,
+            0
+        ]),
         Math.ceil(a.length / 64)
     );
 }
@@ -790,29 +1095,30 @@ async function runResidual(device, a, b) {
 
 async function run() {
     if (running) {
-        throw new Error("Attention GPU 正在运行");
+        throw new Error(
+            "Attention GPU 正在运行"
+        );
     }
 
     running = true;
 
     const button = $("dreamliteAttentionRun");
-
-    if (button) button.disabled = true;
-
     const output = $("dreamliteAttentionLog");
 
+    if (button) button.disabled = true;
     if (output) output.textContent = "";
 
     try {
-        log("========== DREAMLITE ATTENTION GPU V0.2.0 ==========");
+        log("========== DREAMLITE ATTENTION GPU V0.2.1 ==========");
 
-        const runtime = window.DreamLiteLocal?.runtime;
+        const runtime =
+            window.DreamLiteLocal?.runtime;
 
         assert(
             runtime &&
             runtime.status === "ready" &&
             runtime.device,
-            "现有 Runtime 尚未就绪"
+            "现有 Runtime 尚未就绪，请先连接本地模型"
         );
 
         const device = runtime.device;
@@ -822,8 +1128,15 @@ async function run() {
         log("PASS | 复用现有 IndexedDB");
         log("PASS | 不重新导入模型");
 
-        log("GPU MAX BUFFER | " + device.limits.maxBufferSize);
-        log("GPU MAX STORAGE | " + device.limits.maxStorageBufferBindingSize);
+        log(
+            "GPU MAX BUFFER | " +
+            device.limits.maxBufferSize
+        );
+
+        log(
+            "GPU MAX STORAGE | " +
+            device.limits.maxStorageBufferBindingSize
+        );
 
         /* Tokenizer */
 
@@ -835,24 +1148,32 @@ async function run() {
 
         await window.DreamLiteTokenizerLoader.initialize();
 
-        const tokenizer = window.DreamLiteTokenizer;
+        const tokenizer =
+            window.DreamLiteTokenizer;
 
         assert(
             tokenizer &&
             typeof tokenizer.encode === "function",
-            "Tokenizer 未初始化"
+            "Tokenizer 尚未初始化"
         );
 
-        const prompt = $("imagePrompt")?.value.trim();
+        const prompt =
+            $("imagePrompt")?.value.trim();
 
-        assert(prompt, "请先填写图片提示词");
+        assert(
+            prompt,
+            "请先填写图片提示词"
+        );
 
-        const tokenIds = Array.from(tokenizer.encode(prompt));
+        const tokenIds = Array.from(
+            tokenizer.encode(prompt)
+        );
 
         assert(
             tokenIds.length > 0 &&
             tokenIds.length <= MAX_TOKENS,
-            "当前 Attention 测试支持 1–16 Token，请缩短提示词"
+            "当前测试支持 1–16 Token，请缩短提示词。当前 Token 数：" +
+            tokenIds.length
         );
 
         assert(
@@ -861,7 +1182,7 @@ async function run() {
                 id >= 0 &&
                 id < VOCAB_SIZE
             ),
-            "Token ID 超出词表"
+            "Token ID 超出词表范围"
         );
 
         const seq = tokenIds.length;
@@ -878,19 +1199,31 @@ async function run() {
             "text_encoder/config.json"
         );
 
-        const config = root.text_config || root;
+        const config =
+            root.text_config || root;
 
-        assert(Number(config.hidden_size) === HIDDEN,
-            "Hidden Size 不匹配");
+        assert(
+            Number(config.hidden_size) === HIDDEN,
+            "Hidden Size 不匹配"
+        );
 
-        assert(Number(config.num_attention_heads) === Q_HEADS,
-            "Q Heads 不匹配");
+        assert(
+            Number(config.num_attention_heads) === Q_HEADS,
+            "Q Heads 不匹配"
+        );
 
-        assert(Number(config.num_key_value_heads) === KV_HEADS,
-            "KV Heads 不匹配");
+        assert(
+            Number(config.num_key_value_heads) === KV_HEADS,
+            "KV Heads 不匹配"
+        );
 
-        const epsilon = Number(config.rms_norm_eps || 1e-6);
-        const theta = Number(config.rope_theta || 5000000);
+        const epsilon = Number(
+            config.rms_norm_eps || 1e-6
+        );
+
+        const theta = Number(
+            config.rope_theta || 5000000
+        );
 
         const mropeSection =
             config.mrope_section ||
@@ -901,8 +1234,11 @@ async function run() {
         assert(
             Array.isArray(mropeSection) &&
             mropeSection.length === 3 &&
-            mropeSection.reduce((a, b) => a + Number(b), 0) === 64,
-            "mRoPE Section 不符合 Head Dim"
+            mropeSection.reduce(
+                (a, b) => a + Number(b),
+                0
+            ) === 64,
+            "mRoPE Section 配置不符合 Head Dim"
         );
 
         assert(
@@ -917,22 +1253,34 @@ async function run() {
         log("CONFIG | Head Dim = " + HEAD_DIM);
         log("CONFIG | RMSNorm epsilon = " + epsilon);
         log("CONFIG | RoPE Theta = " + theta);
-        log("CONFIG | mRoPE Section = " + JSON.stringify(mropeSection));
+        log(
+            "CONFIG | mRoPE Section = " +
+            JSON.stringify(mropeSection)
+        );
 
-        log("INFO | Text-only positions use identical T/H/W positions");
-        log("INFO | Text path uses Qwen3-VL split-half RoPE");
+        log("INFO | 当前执行 Text-only RoPE 路径");
 
-        /* Model */
+        /* Safetensors */
 
-        const model = await runtime.readHeader(MODEL_PATH);
+        const model = await runtime.readHeader(
+            MODEL_PATH
+        );
 
-        assert(model.tensorCount === 625,
-            "Text Encoder Tensor 数量异常");
+        assert(
+            model.tensorCount === 625,
+            "Text Encoder Tensor 数量异常"
+        );
 
-        log("PASS | Safetensors Header = " + model.tensorCount);
+        log(
+            "PASS | Safetensors Header = " +
+            model.tensorCount
+        );
 
-        const prefix = "model.language_model.layers.0.";
-        const attention = prefix + "self_attn.";
+        const prefix =
+            "model.language_model.layers.0.";
+
+        const attention =
+            prefix + "self_attn.";
 
         const embeddingTensor = getTensor(
             model,
@@ -1012,9 +1360,11 @@ async function run() {
         log("PASS | Q/K RMSNorm Tensor");
         log("PASS | O Projection Tensor");
 
-        /* Embedding */
+        /* Embedding Gather */
 
-        const embedding = new Float32Array(seq * HIDDEN);
+        const embedding = new Float32Array(
+            seq * HIDDEN
+        );
 
         const rowCache = new Map();
 
@@ -1022,32 +1372,37 @@ async function run() {
             let row = rowCache.get(tokenIds[t]);
 
             if (!row) {
-                row = await readTensor(
+                const start =
+                    tokenIds[t] * HIDDEN;
+
+                row = await readTensorRange(
                     model,
-                    {
-                        name: "Embedding Row",
-                        item: {
-                            ...embeddingTensor.item,
-                            data_offsets: [
-                                Number(embeddingTensor.item.data_offsets[0]) +
-                                tokenIds[t] * HIDDEN * 2,
-                                Number(embeddingTensor.item.data_offsets[0]) +
-                                (tokenIds[t] + 1) * HIDDEN * 2
-                            ]
-                        },
-                        elements: HIDDEN
-                    }
+                    embeddingTensor,
+                    start,
+                    HIDDEN
                 );
 
-                rowCache.set(tokenIds[t], row);
+                rowCache.set(
+                    tokenIds[t],
+                    row
+                );
             }
 
-            embedding.set(row, t * HIDDEN);
+            embedding.set(
+                row,
+                t * HIDDEN
+            );
 
-            log("PASS | Embedding " + (t + 1) + "/" + seq);
+            log(
+                "PASS | Embedding " +
+                (t + 1) + "/" + seq
+            );
         }
 
-        checkFinite("Real Embedding", embedding);
+        checkFinite(
+            "Real Embedding",
+            embedding
+        );
 
         /* Input RMSNorm */
 
@@ -1066,13 +1421,24 @@ async function run() {
             "Input RMSNorm"
         );
 
-        /* Load projection weights */
+        /* Read QKV weights */
 
         log("========== LOAD REAL QKV WEIGHTS ==========");
 
-        const qWeight = await readTensor(model, qTensor);
-        const kWeight = await readTensor(model, kTensor);
-        const vWeight = await readTensor(model, vTensor);
+        const qWeight = await readTensor(
+            model,
+            qTensor
+        );
+
+        const kWeight = await readTensor(
+            model,
+            kTensor
+        );
+
+        const vWeight = await readTensor(
+            model,
+            vTensor
+        );
 
         const qBias = qBiasTensor
             ? await readTensor(model, qBiasTensor)
@@ -1087,11 +1453,23 @@ async function run() {
             : new Float32Array(KV_HEADS * HEAD_DIM);
 
         log("PASS | Q/K/V Real Weights");
-        log("INFO | Q Bias = " + Boolean(qBiasTensor));
-        log("INFO | K Bias = " + Boolean(kBiasTensor));
-        log("INFO | V Bias = " + Boolean(vBiasTensor));
 
-        /* QKV */
+        log(
+            "INFO | Q Bias = " +
+            Boolean(qBiasTensor)
+        );
+
+        log(
+            "INFO | K Bias = " +
+            Boolean(kBiasTensor)
+        );
+
+        log(
+            "INFO | V Bias = " +
+            Boolean(vBiasTensor)
+        );
+
+        /* QKV Projection */
 
         const q = await runProjection(
             device,
@@ -1185,7 +1563,7 @@ async function run() {
             "Qwen3-VL K RoPE"
         );
 
-        log("PASS | Qwen3-VL Split-Half Text RoPE");
+        log("PASS | Qwen3-VL Text Split-Half RoPE");
 
         /* GQA */
 
@@ -1221,7 +1599,7 @@ async function run() {
 
         log("PASS | O Projection GPU");
 
-        /* Residual */
+        /* Attention Residual */
 
         const hiddenStates = await runResidual(
             device,
@@ -1242,40 +1620,61 @@ async function run() {
         const result = {
             version: VERSION,
             success: true,
+
             prompt,
             tokenIds,
             sequenceLength: seq,
+
             qHeads: Q_HEADS,
             kvHeads: KV_HEADS,
             headDim: HEAD_DIM,
+
             qShape: [seq, HIDDEN],
             kShape: [seq, KV_HEADS * HEAD_DIM],
             vShape: [seq, KV_HEADS * HEAD_DIM],
+
             attentionShape: [seq, HIDDEN],
             hiddenShape: [seq, HIDDEN],
-            qNorm: true,
-            kNorm: true,
+
+            inputRMSNorm: true,
+            qRMSNorm: true,
+            kRMSNorm: true,
+
             textRoPE: true,
-            ropeType: "Qwen3-VL split-half",
+            ropeType: "Qwen3-VL split-half text path",
+
             gqa: true,
             oProjection: true,
             attentionResidual: true,
+
             outputStats: stats,
+
             hiddenStates,
+
             fullLayer0: false,
             fullTextEncoder: false
         };
 
-        window.DreamLiteTextEncoderAttentionResult = result;
+        window.DreamLiteTextEncoderAttentionResult =
+            result;
 
         log("========== ATTENTION FINAL REPORT ==========");
-        log("PASS | Q RMSNorm");
-        log("PASS | K RMSNorm");
-        log("PASS | Qwen3-VL Text RoPE");
-        log("PASS | Causal GQA Attention");
-        log("PASS | O Projection");
-        log("PASS | Attention Residual");
-        log("PASS | Output Shape = [" + seq + ",2048]");
+
+        log("PASS | Real Prompt Tokenization");
+        log("PASS | Real Embedding Gather");
+        log("PASS | Input RMSNorm GPU");
+        log("PASS | Q/K/V Projection GPU");
+        log("PASS | Q RMSNorm GPU");
+        log("PASS | K RMSNorm GPU");
+        log("PASS | Text Split-Half RoPE GPU");
+        log("PASS | Causal GQA Attention GPU");
+        log("PASS | O Projection GPU");
+        log("PASS | Attention Residual GPU");
+
+        log(
+            "PASS | Output Shape = [" +
+            seq + ",2048]"
+        );
 
         log("WAIT | Post Attention RMSNorm");
         log("WAIT | MLP Gate / Up / Down");
@@ -1286,17 +1685,32 @@ async function run() {
         log("TEXT ENCODER FULL FORWARD = false");
         log("IMAGE GENERATION READY = false");
 
-        log("========== ATTENTION GPU V0.2 PASS ==========");
+        log("========== ATTENTION GPU V0.2.1 PASS ==========");
 
         return result;
 
     } catch (error) {
         log("========== ATTENTION ERROR ==========");
-        log("ERROR NAME | " + (error.name || "Unknown"));
-        log("ERROR MESSAGE | " + (error.message || String(error)));
-        log("ERROR STACK | " + (error.stack || "无"));
 
-        console.error("[DreamLite Attention Error]", error);
+        log(
+            "ERROR NAME | " +
+            (error.name || "Unknown")
+        );
+
+        log(
+            "ERROR MESSAGE | " +
+            (error.message || String(error))
+        );
+
+        log(
+            "ERROR STACK | " +
+            (error.stack || "无")
+        );
+
+        console.error(
+            "[DreamLite Attention Error]",
+            error
+        );
 
         window.DreamLiteTextEncoderAttentionResult = {
             version: VERSION,
@@ -1309,7 +1723,9 @@ async function run() {
     } finally {
         running = false;
 
-        if (button) button.disabled = false;
+        if (button) {
+            button.disabled = false;
+        }
     }
 }
 
@@ -1318,11 +1734,15 @@ async function run() {
 ========================================= */
 
 function install() {
-    if ($("dreamliteAttentionCard")) return true;
+    if ($("dreamliteAttentionCard")) {
+        return true;
+    }
 
     const target = $("tab-image");
 
-    if (!target) return false;
+    if (!target) {
+        return false;
+    }
 
     const card = document.createElement("div");
 
@@ -1335,17 +1755,18 @@ function install() {
         </h3>
 
         <p class="hint">
-            Qwen3-VL 真实权重 GPU 前向：
-            Q/K RMSNorm、Split-Half RoPE、
-            Causal GQA、O Projection、Residual。
-            复用现有本地模型，不重新导入。
+            Qwen3-VL Layer 0 Attention GPU 测试：
+            真实 Embedding、Input RMSNorm、
+            Q/K/V、Q/K RMSNorm、Text RoPE、
+            Causal GQA、O Projection 和 Residual。
+            复用本地模型，不重新导入。
         </p>
 
         <button
             id="dreamliteAttentionRun"
             type="button"
             style="width:100%">
-            执行 Attention GPU V0.2
+            执行 Attention GPU V0.2.1
         </button>
 
         <pre
@@ -1376,16 +1797,23 @@ function install() {
 
             try {
                 await run();
-                btn.textContent = "Attention GPU 测试完成";
+
+                btn.textContent =
+                    "Attention GPU 测试完成";
+
             } catch (error) {
-                btn.textContent = "测试失败，请查看日志";
+                btn.textContent =
+                    "测试失败，请查看日志";
+
             } finally {
                 btn.disabled = false;
             }
         }
     );
 
-    log("PASS | Attention GPU V0.2 测试卡片已安装");
+    log(
+        "PASS | Attention GPU V0.2.1 测试卡片已安装"
+    );
 
     return true;
 }
@@ -1394,7 +1822,9 @@ function boot() {
     if (install()) return;
 
     const observer = new MutationObserver(() => {
-        if (install()) observer.disconnect();
+        if (install()) {
+            observer.disconnect();
+        }
     });
 
     observer.observe(
