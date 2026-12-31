@@ -93,6 +93,47 @@ display:block;text-align:center;text-decoration:none;
 background:#1f2937;color:#93c5fd;
 padding:12px;border-radius:12px;margin-top:10px
 }
+
+/* DreamLite Studio canvas layout */
+#tab-image.studio{padding:0;max-width:100%;overflow:hidden}
+.studio-shell{display:grid;grid-template-columns:64px minmax(0,1fr) 290px;gap:10px;min-height:calc(100vh - 180px)}
+.studio-tools,.studio-stage,.studio-panel,.studio-bottom{background:#111827;border:1px solid #30264b;border-radius:15px}
+.studio-tools{display:flex;flex-direction:column;align-items:center;padding:7px 3px;gap:5px}
+.studio-tool{width:56px;min-height:54px;padding:6px 2px;background:transparent;color:#c4b5fd;font-size:11px;display:flex;flex-direction:column;gap:3px;align-items:center;justify-content:center}
+.studio-tool .ico{font-size:20px}
+.studio-tool.active{background:linear-gradient(145deg,#7c3aed,#c026d3);color:#fff}
+.studio-stage{padding:9px;min-width:0;display:flex;flex-direction:column;gap:9px}
+.studio-canvasbar{display:flex;align-items:center;gap:7px;flex-wrap:wrap;background:#0b1020;border-radius:11px;padding:8px}
+.studio-canvasbar button,.studio-bottom button{background:#29243e;color:#e9d5ff;padding:8px 10px}
+.studio-canvasbar .zoom-label{min-width:48px;text-align:center;font-size:12px;color:#ddd6fe}
+.studio-canvas-wrap{position:relative;flex:1;min-height:420px;overflow:hidden;border:1px dashed #62558e;border-radius:8px;background-color:#090d19;background-image:linear-gradient(45deg,#171729 25%,transparent 25%),linear-gradient(-45deg,#171729 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#171729 75%),linear-gradient(-45deg,transparent 75%,#171729 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0}
+#studioCanvas{display:block;width:100%;height:100%;min-height:420px;touch-action:none;cursor:grab;transform-origin:center center}
+#studioCanvas.dragging{cursor:grabbing}
+.studio-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;padding:22px;color:#9890b8;pointer-events:none;line-height:1.8}
+.studio-panel{padding:13px;overflow:auto}
+.studio-panel h3{font-size:16px;margin:2px 0 12px;color:#e9d5ff}
+.studio-panel label{margin-top:11px}
+.studio-panel textarea{min-height:80px;height:auto;resize:vertical}
+.studio-model{background:#201e35;padding:11px;border-radius:11px;margin-top:6px;color:#e9d5ff}
+.studio-presets{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:7px}
+.studio-preset{padding:9px 2px;background:#29243e;color:#c4b5fd;font-size:12px}
+.studio-preset.active{outline:2px solid #a855f7;background:#3b2460}
+.studio-bottom{display:flex;align-items:center;gap:7px;padding:9px;margin-top:9px;flex-wrap:wrap}
+.studio-bottom .generate{background:linear-gradient(100deg,#a21caf,#7c3aed);padding:11px 15px}
+.studio-bottom .spacer{flex:1}
+#studioImport{display:none}
+@media(max-width:900px){
+.studio-shell{grid-template-columns:1fr;min-height:0}
+.studio-stage{order:1;padding:7px}
+.studio-tools{order:2;flex-direction:row;overflow-x:auto;justify-content:flex-start}
+.studio-tool{min-width:54px}
+.studio-panel{order:3}
+.studio-canvas-wrap,#studioCanvas{min-height:46vh}
+.studio-bottom{position:relative;background:#111827;flex-wrap:wrap}
+.studio-bottom .spacer{display:none}
+.studio-bottom button{flex:1;font-size:12px;padding:9px 6px}
+.studio-bottom .generate{flex:1.4}
+}
 </style>
 </head>
 
@@ -116,28 +157,87 @@ padding:12px;border-radius:12px;margin-top:10px
 </div>
 </section>
 
-<section id="tab-image" class="tab">
-<div class="card">
-<label>图片提示词</label>
-<textarea id="imagePrompt" style="height:90px"
-placeholder="例如：一只穿宇航服的柴犬，超写实摄影，电影感光效，8K高清"></textarea>
-<div style="height:10px"></div>
-<button id="imageBtn" type="button" onclick="generateImage()">
-本地生成图片
-</button>
-<div id="imageResult" class="hint" style="margin-top:10px">
-DreamLite 本地推理引擎尚在接通阶段。
+<section id="tab-image" class="tab studio">
+<div class="studio-shell">
+
+<aside class="studio-tools" aria-label="画布工具">
+<button class="studio-tool active" type="button" data-studio-tool="select"><span class="ico">↖</span>选择</button>
+<button class="studio-tool" type="button" data-studio-tool="move"><span class="ico">✥</span>移动</button>
+<button class="studio-tool" type="button" data-studio-tool="crop"><span class="ico">▣</span>裁剪</button>
+<button class="studio-tool" type="button" data-studio-tool="brush"><span class="ico">🖌</span>画笔</button>
+<button class="studio-tool" type="button" data-studio-tool="text"><span class="ico">T</span>文字</button>
+<button class="studio-tool" type="button" onclick="document.getElementById('studioImport').click()"><span class="ico">▧</span>导入</button>
+</aside>
+
+<div class="studio-stage">
+<div class="studio-canvasbar">
+<button type="button" onclick="studioZoom(-0.1)">－</button>
+<span class="zoom-label" id="studioZoomLabel">100%</span>
+<button type="button" onclick="studioZoom(0.1)">＋</button>
+<button type="button" onclick="studioFit()">适合屏幕</button>
+<span style="flex:1"></span>
+<button type="button" onclick="studioUndo()">↶</button>
+<button type="button" onclick="studioRedo()">↷</button>
 </div>
+
+<div class="studio-canvas-wrap">
+<canvas id="studioCanvas" width="1024" height="1024" aria-label="DreamLite创作画布"></canvas>
+<div class="studio-empty" id="studioEmpty">✦<br>导入参考图片，或在右侧填写提示词<br>生成结果会显示在这里</div>
 </div>
+
+<div class="hint">画布支持导入图片、缩放、拖动和保存。其他编辑工具先作为界面入口，不会假装已经具备绘画/裁剪功能。</div>
+</div>
+
+<aside class="studio-panel">
+<h3>✦ 创作设置</h3>
+
+<label for="imagePrompt">正向提示词</label>
+<textarea id="imagePrompt" placeholder="描述人物、环境、构图、光线与镜头效果"></textarea>
+
+<label for="negativePrompt">负面提示词</label>
+<textarea id="negativePrompt" placeholder="模糊、低质量、水印、畸形结构……" style="min-height:66px"></textarea>
+
+<label>模型</label>
+<div class="studio-model">⬡ DreamLite 本地模型 · IndexedDB</div>
+
+<label for="studioSize">图片尺寸</label>
+<select id="studioSize">
+<option value="1024">1024 × 1024</option>
+<option value="768">768 × 768</option>
+<option value="512">512 × 512</option>
+</select>
+
+<label for="studioSteps">采样步数</label>
+<input id="studioSteps" type="number" min="1" max="50" value="4">
+
+<label>风格</label>
+<div class="studio-presets">
+<button class="studio-preset active" type="button" data-style="写实">写实</button>
+<button class="studio-preset" type="button" data-style="动漫">动漫</button>
+<button class="studio-preset" type="button" data-style="3D">3D</button>
+<button class="studio-preset" type="button" data-style="艺术">艺术</button>
+</div>
+
+<p class="hint" style="margin-top:13px">本地模式 · 不调用在线生图 API<br>沿用现有本机模型数据。</p>
+</aside>
+
+</div>
+
+<div class="studio-bottom">
+<button type="button" onclick="studioUndo()">↶ 撤销</button>
+<button type="button" onclick="studioRedo()">↷ 重做</button>
+<button type="button" onclick="studioClear()">清空画布</button>
+<button class="generate" id="imageBtn" type="button" onclick="generateImage()">✦ 开始生成</button>
+<button type="button" onclick="studioSave()">↓ 保存图片</button>
+<button type="button" onclick="document.getElementById('studioImport').click()">▧ 导入参考图</button>
+<input id="studioImport" type="file" accept="image/*" onchange="studioImportImage(event)">
+</div>
+
+<div id="imageResult" class="hint" style="margin:8px 4px">DreamLite 本地推理引擎尚在接通阶段。</div>
 
 <div class="card">
 <h3 style="margin:0 0 10px;color:#93c5fd">本地模型状态</h3>
-<div class="hint">
-模型保存在本机 IndexedDB。<br>
-不会重新下载模型。<br>
-不会重新导入模型。<br>
-不会调用在线生图 API。
-</div>
+<div class="hint">模型保存在本机 IndexedDB。<br>不会重新下载或重新导入模型。<br>不会调用在线生图 API。</div>
 </div>
 </section>
 
@@ -309,6 +409,190 @@ box.textContent=
 toast("本地生图引擎尚未完成");
 }
 
+/* DreamLite Studio canvas interaction */
+let studioScale=1,studioOffsetX=0,studioOffsetY=0,studioImage=null;
+let studioHistory=[],studioHistoryIndex=-1,studioDragging=false,studioLastPoint=null;
+
+function studioCanvas(){
+return document.getElementById("studioCanvas");
+}
+
+function studioDraw(){
+const c=studioCanvas();
+if(!c)return;
+
+const ctx=c.getContext("2d");
+ctx.clearRect(0,0,c.width,c.height);
+
+if(studioImage){
+const q=Math.min(c.width/studioImage.width,c.height/studioImage.height);
+const w=studioImage.width*q;
+const h=studioImage.height*q;
+
+ctx.drawImage(studioImage,(c.width-w)/2,(c.height-h)/2,w,h);
+document.getElementById("studioEmpty").style.display="none";
+}else{
+document.getElementById("studioEmpty").style.display="flex";
+}
+
+c.style.transform="translate("+studioOffsetX+"px,"+studioOffsetY+"px) scale("+studioScale+")";
+document.getElementById("studioZoomLabel").textContent=Math.round(studioScale*100)+"%";
+}
+
+function studioZoom(delta){
+studioScale=Math.max(.25,Math.min(3,studioScale+delta));
+studioDraw();
+}
+
+function studioFit(){
+studioScale=1;
+studioOffsetX=0;
+studioOffsetY=0;
+studioDraw();
+}
+
+function studioSnapshot(){
+if(studioHistoryIndex<studioHistory.length-1){
+studioHistory=studioHistory.slice(0,studioHistoryIndex+1);
+}
+
+studioHistory.push(studioImage?studioImage.src:null);
+
+if(studioHistory.length>10){
+studioHistory.shift();
+}
+
+studioHistoryIndex=studioHistory.length-1;
+}
+
+function studioRestore(src){
+if(!src){
+studioImage=null;
+studioDraw();
+return;
+}
+
+const im=new Image();
+
+im.onload=()=>{
+studioImage=im;
+studioDraw();
+};
+
+im.src=src;
+}
+
+function studioUndo(){
+if(studioHistoryIndex>0){
+studioHistoryIndex--;
+studioRestore(studioHistory[studioHistoryIndex]);
+}
+}
+
+function studioRedo(){
+if(studioHistoryIndex<studioHistory.length-1){
+studioHistoryIndex++;
+studioRestore(studioHistory[studioHistoryIndex]);
+}
+}
+
+function studioClear(){
+studioImage=null;
+studioSnapshot();
+studioDraw();
+toast("画布已清空");
+}
+
+function studioImportImage(event){
+const file=event.target.files&&event.target.files[0];
+if(!file)return;
+
+if(!file.type.startsWith("image/")){
+toast("请选择图片文件");
+return;
+}
+
+const reader=new FileReader();
+
+reader.onload=()=>{
+const im=new Image();
+
+im.onload=()=>{
+studioImage=im;
+studioSnapshot();
+studioFit();
+toast("参考图片已导入");
+};
+
+im.onerror=()=>toast("图片读取失败");
+im.src=reader.result;
+};
+
+reader.readAsDataURL(file);
+event.target.value="";
+}
+
+function studioSave(){
+const c=studioCanvas();
+const a=document.createElement("a");
+
+a.download="dreamlite-canvas.png";
+a.href=c.toDataURL("image/png");
+a.click();
+}
+
+(function initStudioCanvas(){
+const c=studioCanvas();
+if(!c)return;
+
+studioSnapshot();
+studioDraw();
+
+c.addEventListener("pointerdown",event=>{
+studioDragging=true;
+studioLastPoint={x:event.clientX,y:event.clientY};
+c.classList.add("dragging");
+c.setPointerCapture(event.pointerId);
+});
+
+c.addEventListener("pointermove",event=>{
+if(!studioDragging||!studioLastPoint)return;
+
+studioOffsetX+=event.clientX-studioLastPoint.x;
+studioOffsetY+=event.clientY-studioLastPoint.y;
+
+studioLastPoint={x:event.clientX,y:event.clientY};
+studioDraw();
+});
+
+const stop=()=>{
+studioDragging=false;
+studioLastPoint=null;
+c.classList.remove("dragging");
+};
+
+c.addEventListener("pointerup",stop);
+c.addEventListener("pointercancel",stop);
+
+document.querySelectorAll("[data-studio-tool]").forEach(button=>{
+button.addEventListener("click",()=>{
+document.querySelectorAll("[data-studio-tool]").forEach(item=>{
+item.classList.remove("active");
+});
+button.classList.add("active");
+});
+});
+
+document.querySelectorAll("[data-style]").forEach(button=>{
+button.addEventListener("click",()=>{
+document.querySelectorAll("[data-style]").forEach(item=>{
+item.classList.remove("active");
+});
+button.classList.add("active");
+});
+});
+})();
+
 function saveSettings(){
 const prompt=
 document.getElementById("systemPrompt").value.trim()
@@ -350,6 +634,7 @@ button.textContent=template.name;
 button.onclick=()=>{
 document.getElementById("chatInput").value=template.prompt;
 const chatButton=document.querySelector('nav button[data-tab="chat"]');
+
 switchTab("chat",chatButton);
 document.getElementById("chatInput").focus();
 };
