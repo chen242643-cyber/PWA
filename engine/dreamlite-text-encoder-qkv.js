@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder QKV GPU
- * V0.1.0
+ * V0.1.0 Diagnostic Build
  *
  * Real multi-token Embedding
  * Real Layer 0 RMSNorm
@@ -180,9 +180,14 @@ async function readJSON(runtime, path) {
     );
 }
 
+/* =========================================
+   DETAILED NUMERIC DIAGNOSTICS
+========================================= */
+
 function checkFinite(name, data) {
     let invalid = 0;
     let nonZero = 0;
+    let zero = 0;
     let min = Infinity;
     let max = -Infinity;
     let sum = 0;
@@ -196,35 +201,69 @@ function checkFinite(name, data) {
         }
 
         if (value !== 0) nonZero++;
+        else zero++;
 
         min = Math.min(min, value);
         max = Math.max(max, value);
         sum += value;
     }
 
-    assert(
-        invalid === 0,
-        name + " 出现 NaN / Infinity"
-    );
+    const mean = invalid < data.length
+        ? sum / (data.length - invalid)
+        : NaN;
 
-    assert(
-        nonZero > 0,
-        name + " 输出全部为零"
-    );
+    const sample = Array.from(data.slice(0, 12));
+
+    console.log("[DreamLite QKV DIAGNOSTIC]", {
+        name,
+        length: data.length,
+        invalid,
+        nonZero,
+        zero,
+        min,
+        max,
+        mean,
+        sample
+    });
+
+    log("DIAG | " + name + " LENGTH | " + data.length);
+    log("DIAG | INVALID | " + invalid);
+    log("DIAG | NON ZERO | " + nonZero);
+    log("DIAG | ZERO | " + zero);
+    log("DIAG | MIN | " + min);
+    log("DIAG | MAX | " + max);
+    log("DIAG | MEAN | " + mean);
+    log("DIAG | FIRST 12 | " + JSON.stringify(sample));
+
+    if (invalid > 0) {
+        throw new Error(
+            name + " 出现 NaN / Infinity，数量：" + invalid
+        );
+    }
+
+    if (nonZero === 0) {
+        throw new Error(
+            name + " 输出全部为零；长度=" +
+            data.length +
+            "，GPU 输出可能没有正确写入。"
+        );
+    }
 
     return {
         invalid,
         nonZero,
+        zero,
         min,
         max,
-        mean: sum / data.length
+        mean,
+        sample
     };
 }
 
-/*
- * 修复重点：
- * queue.writeBuffer 要求目标 Buffer 具有 COPY_DST 权限。
- */
+/* =========================================
+   GPU BUFFER
+========================================= */
+
 function createBuffer(
     device,
     data,
@@ -1067,14 +1106,17 @@ async function run() {
         return window.DreamLiteTextEncoderQKVResult;
 
     } catch (error) {
-        log("FAIL | " + (error.stack || error.message));
+        log("========== QKV ERROR DETAILS ==========");
+        log("ERROR NAME | " + (error.name || "Unknown"));
+        log("ERROR MESSAGE | " + (error.message || String(error)));
+        log("ERROR STACK | " + (error.stack || "无"));
 
-        console.error(error);
+        console.error("[DreamLite QKV FULL ERROR]", error);
 
         window.DreamLiteTextEncoderQKVResult = {
             version: VERSION,
             success: false,
-            error: error.message
+            error: error.message || String(error)
         };
 
         throw error;
