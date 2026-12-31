@@ -117,29 +117,21 @@ padding:12px;border-radius:12px;margin-top:10px
 </section>
 
 <section id="tab-image" class="tab">
-
 <div class="card">
 <label>图片提示词</label>
-
 <textarea id="imagePrompt" style="height:90px"
 placeholder="例如：一只穿宇航服的柴犬，超写实摄影，电影感光效，8K高清"></textarea>
-
 <div style="height:10px"></div>
-
 <button id="imageBtn" type="button" onclick="generateImage()">
 本地生成图片
 </button>
-
 <div id="imageResult" class="hint" style="margin-top:10px">
 DreamLite 本地推理引擎尚在接通阶段。
 </div>
 </div>
 
 <div class="card">
-<h3 style="margin:0 0 10px;color:#93c5fd">
-本地模型状态
-</h3>
-
+<h3 style="margin:0 0 10px;color:#93c5fd">本地模型状态</h3>
 <div class="hint">
 模型保存在本机 IndexedDB。<br>
 不会重新下载模型。<br>
@@ -147,14 +139,11 @@ DreamLite 本地推理引擎尚在接通阶段。
 不会调用在线生图 API。
 </div>
 </div>
-
 </section>
 
 <section id="tab-settings" class="tab">
-
 <div class="card">
 <h3 style="margin:0 0 10px;color:#93c5fd">本地运行设置</h3>
-
 <div class="hint">
 当前使用 DreamLite 本地模式。<br>
 模型通过本机 IndexedDB 读取。<br>
@@ -164,7 +153,6 @@ DreamLite 本地推理引擎尚在接通阶段。
 
 <label>系统提示词</label>
 <textarea id="systemPrompt" style="height:80px"></textarea>
-
 <div style="height:12px"></div>
 
 <div class="row">
@@ -175,12 +163,10 @@ DreamLite 本地推理引擎尚在接通阶段。
 
 <div class="card">
 <label>本地能力检测</label>
-
 <a class="link-btn" href="./dreamlite-v39-full-resnet-chain.html">
 打开 WebGPU / 本地 AI 检测页
 </a>
 </div>
-
 </section>
 
 </main>
@@ -214,9 +200,7 @@ let messages=[];
 let busy=false;
 
 try{
-messages=JSON.parse(
-localStorage.getItem(LS.messages)||"[]"
-);
+messages=JSON.parse(localStorage.getItem(LS.messages)||"[]");
 }catch(error){
 messages=[];
 }
@@ -229,9 +213,7 @@ function toast(text){
 const el=document.getElementById("toast");
 el.textContent=text;
 el.style.display="block";
-
 clearTimeout(window.__dreamliteToastTimer);
-
 window.__dreamliteToastTimer=setTimeout(()=>{
 el.style.display="none";
 },1800);
@@ -243,23 +225,16 @@ el.classList.remove("active");
 });
 
 const target=document.getElementById("tab-"+name);
-
-if(target){
-target.classList.add("active");
-}
+if(target)target.classList.add("active");
 
 document.querySelectorAll("nav button").forEach(el=>{
 el.classList.remove("active");
 });
 
-if(btn){
-btn.classList.add("active");
-}
+if(btn)btn.classList.add("active");
 
 const composer=document.getElementById("composer");
-
-composer.style.display=
-name==="chat"?"flex":"none";
+composer.style.display=name==="chat"?"flex":"none";
 
 if(name==="chat"){
 setTimeout(()=>{
@@ -273,10 +248,7 @@ behavior:"smooth"
 
 function saveMessages(){
 try{
-localStorage.setItem(
-LS.messages,
-JSON.stringify(messages)
-);
+localStorage.setItem(LS.messages,JSON.stringify(messages));
 }catch(error){
 console.warn("保存聊天记录失败",error);
 }
@@ -284,24 +256,18 @@ console.warn("保存聊天记录失败",error);
 
 function renderMessages(){
 const box=document.getElementById("messages");
-
 box.innerHTML="";
 
 messages.forEach(message=>{
 const div=document.createElement("div");
-
-div.className=
-"msg "+(message.role==="user"?"user":"assistant");
-
+div.className="msg "+(message.role==="user"?"user":"assistant");
 div.textContent=message.content;
-
 box.appendChild(div);
 });
 }
 
 function updateBusy(){
 const button=document.getElementById("sendBtn");
-
 button.disabled=busy;
 button.textContent=busy?"处理中":"发送";
 }
@@ -309,16 +275,10 @@ button.textContent=busy?"处理中":"发送";
 async function sendChat(){
 const input=document.getElementById("chatInput");
 const text=input.value.trim();
-
 if(!text||busy)return;
 
 input.value="";
-
-messages.push({
-role:"user",
-content:text
-});
-
+messages.push({role:"user",content:text});
 messages.push({
 role:"assistant",
 content:
@@ -332,10 +292,7 @@ renderMessages();
 }
 
 async function generateImage(){
-const prompt=document
-.getElementById("imagePrompt")
-.value.trim();
-
+const prompt=document.getElementById("imagePrompt").value.trim();
 const box=document.getElementById("imageResult");
 
 if(!prompt){
@@ -344,10 +301,8 @@ return;
 }
 
 box.textContent=
-"已收到提示词：\n"+
-prompt+
-"\n\n"+
-"当前状态：本地推理引擎尚未完成。\n"+
+"已收到提示词：\n"+prompt+
+"\n\n当前状态：本地推理引擎尚未完成。\n"+
 "Text Encoder GPU 前向、UNet GPU 前向和完整采样仍需接通。\n"+
 "当前不会调用在线生图 API。";
 
@@ -360,11 +315,7 @@ document.getElementById("systemPrompt").value.trim()
 ||DEFAULT_PROMPT;
 
 try{
-localStorage.setItem(
-LS.systemPrompt,
-prompt
-);
-
+localStorage.setItem(LS.systemPrompt,prompt);
 toast("设置已保存");
 }catch(error){
 toast("保存失败："+error.message);
@@ -373,60 +324,33 @@ toast("保存失败："+error.message);
 
 function clearHistory(){
 messages=[];
-
 saveMessages();
 renderMessages();
-
 toast("历史已清空");
 }
 
 const templates=[
-{
-name:"写作",
-prompt:"请帮我写一篇结构清晰、语言自然的文章，主题是："
-},
-{
-name:"翻译",
-prompt:"请把下面内容翻译成中文，保留原意："
-},
-{
-name:"总结",
-prompt:"请总结下面内容的要点，用5条以内："
-},
-{
-name:"代码",
-prompt:"请帮我写代码并解释关键步骤，需求是："
-},
-{
-name:"写实图片词",
-prompt:"请把下面想法改写成超写实摄影风格的图片提示词，包含光线、镜头、细节："
-},
-{
-name:"润色",
-prompt:"请润色下面文字，使其更通顺专业："
-}
+{name:"写作",prompt:"请帮我写一篇结构清晰、语言自然的文章，主题是："},
+{name:"翻译",prompt:"请把下面内容翻译成中文，保留原意："},
+{name:"总结",prompt:"请总结下面内容的要点，用5条以内："},
+{name:"代码",prompt:"请帮我写代码并解释关键步骤，需求是："},
+{name:"写实图片词",prompt:"请把下面想法改写成超写实摄影风格的图片提示词，包含光线、镜头、细节："},
+{name:"润色",prompt:"请润色下面文字，使其更通顺专业："}
 ];
 
 function renderTemplates(){
 const grid=document.getElementById("templateGrid");
-
 grid.innerHTML="";
 
 templates.forEach(template=>{
 const button=document.createElement("button");
-
 button.type="button";
 button.textContent=template.name;
 
 button.onclick=()=>{
-document.getElementById("chatInput").value=
-template.prompt;
-
-const chatButton=
-document.querySelector('nav button[data-tab="chat"]');
-
+document.getElementById("chatInput").value=template.prompt;
+const chatButton=document.querySelector('nav button[data-tab="chat"]');
 switchTab("chat",chatButton);
-
 document.getElementById("chatInput").focus();
 };
 
@@ -436,8 +360,7 @@ grid.appendChild(button);
 
 function initSettings(){
 document.getElementById("systemPrompt").value=
-localStorage.getItem(LS.systemPrompt)
-||DEFAULT_PROMPT;
+localStorage.getItem(LS.systemPrompt)||DEFAULT_PROMPT;
 
 document.getElementById("statusBadge").textContent=
 "DreamLite 本地模式";
@@ -448,15 +371,11 @@ initSettings();
 renderMessages();
 updateBusy();
 
-/* DreamLite Service Worker V4 */
 if("serviceWorker" in navigator){
 window.addEventListener("load",()=>{
 navigator.serviceWorker.register("./sw.js?v=4")
 .then(registration=>{
-console.log(
-"DreamLite Service Worker 注册成功：",
-registration.scope
-);
+console.log("DreamLite Service Worker 注册成功：",registration.scope);
 })
 .catch(error=>{
 console.warn("Service Worker 注册失败",error);
@@ -503,6 +422,9 @@ console.warn("Service Worker 注册失败",error);
 
 <!-- DreamLite Text Encoder Attention GPU V0.2.1 -->
 <script src="./engine/dreamlite-text-encoder-attention.js?v=0.2.1"></script>
+
+<!-- DreamLite Text Encoder MLP GPU V0.1.0 -->
+<script src="./engine/dreamlite-text-encoder-mlp.js?v=0.1.0"></script>
 
 <!-- DreamLite Text Encoder Layer 0 Preflight V0.2 -->
 <script src="./engine/dreamlite-text-encoder-layer0.js?v=0.2.0"></script>
