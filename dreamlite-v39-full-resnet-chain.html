@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
 <meta name="theme-color" content="#100f18">
-<title>DreamLite V39 ResNet Chain</title>
+<title>DreamLite V39.1 ResNet Residual Fix</title>
 <style>
 body{margin:0;padding:18px;background:#100f18;color:#eee;font:14px -apple-system,sans-serif}
 h2{color:#ff83bd}
@@ -14,11 +14,11 @@ small{color:#aaa}
 </style>
 </head>
 <body>
-<h2>DreamLite V39</h2>
-<p>完整 ResNet GPU Chain 验证</p>
+<h2>DreamLite V39.1</h2>
+<p>ResNet Shortcut 残差路径修正验证</p>
 <small>使用已导入 IndexedDB 的模型，不需要重新导入。</small>
 <br><br>
-<button id="run">开始 V39 验证</button>
+<button id="run">开始 V39.1 修正验证</button>
 <pre id="log">等待运行...</pre>
 
 <script type="module">
@@ -387,7 +387,7 @@ function compare(a,b){
 async function run(){
  $("run").disabled=true;box.textContent="";cleanup();
  try{
-  log("========== DREAMLITE V39 ==========");
+  log("========== DREAMLITE V39.1 ==========");
   assert(isSecureContext,"需要 HTTPS");
   log("PASS | Secure Context");
   assert(navigator.gpu,"WebGPU 不可用");
@@ -467,8 +467,16 @@ async function run(){
   const c5=normCPU(c4,w.n2w,w.n2b,M);
   const c6=depthCPU(c5,w.dw2,M);
   const c7=pointCPU(c6,w.pw2,M,C);
+
+  /*
+   * V39.1 修正：
+   * ResNet Shortcut 必须保留 ResNet block 的原始输入。
+   * c0 是 conv_in 后进入 ResNet 的原始特征。
+   * c1 是 norm1 + SiLU 的结果，不能作为 identity shortcut。
+   */
   const expected=new Float32Array(c7.length);
-  for(let i=0;i<c7.length;i++)expected[i]=c1[i]+c7[i];
+  for(let i=0;i<c7.length;i++)expected[i]=c0[i]+c7[i];
+  log("PASS | CPU ResNet 原始输入 Shortcut");
   log("PASS | CPU 完整 ResNet 参考");
 
   log("\n========== GPU FULL RESNET CHAIN ==========");
@@ -517,7 +525,13 @@ async function run(){
   await validateShader(q7,"pointwise2");
 
   const o8=outBuffer(N*C);
-  const q8=makePipeline(RES,[o1,o7,o8,uniform([N,C,0,0])]);
+
+  /*
+   * V39.1 修正：
+   * GPU Shortcut 绑定 o0，即进入 ResNet 时的原始特征。
+   * 不再绑定 o1（norm1 + SiLU 之后的特征）。
+   */
+  const q8=makePipeline(RES,[o0,o7,o8,uniform([N,C,0,0])]);
   await validateShader(q8,"residual");
 
   const stages=[
@@ -530,7 +544,7 @@ async function run(){
    [q5,G,1,"norm2"],
    [q6,N*M,64,"depthwise2"],
    [q7,N*C,64,"pointwise2"],
-   [q8,N*C,64,"residual"]
+   [q8,N*C,64,"residual shortcut"]
   ];
 
   for(const [q,count,group,label] of stages){
@@ -543,8 +557,9 @@ async function run(){
   const actual=await readGPU(o8,N*C);
   assert(compare(actual,expected),"GPU / CPU 对照失败");
 
-  log("\n========== V39 FINAL SUMMARY ==========");
-  log("PASS | 完整 ResNet GPU Chain");
+  log("\n========== V39.1 FINAL SUMMARY ==========");
+  log("PASS | ResNet GPU Chain");
+  log("PASS | 原始输入 Shortcut");
   log("PASS | GPU / CPU 数值对照");
   log("PASS | NaN / Inf 检查");
   log("验证边界：合成 Latent，真实模型权重。");
@@ -552,7 +567,7 @@ async function run(){
   log("尚未完成 Attention、完整 UNet、Text Encoder、VAE 和最终生图。");
 
  }catch(e){
-  log("\n========== V39 VALIDATION FAILED ==========");
+  log("\n========== V39.1 VALIDATION FAILED ==========");
   log(e.stack||e.message||String(e));
  }finally{
   cleanup();
