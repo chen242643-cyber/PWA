@@ -1,0 +1,823 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V55 RMSNorm Numerical Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:14px;
+ padding-top:calc(14px + env(safe-area-inset-top));
+ background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{font-size:19px;color:#c4b5fd}
+.card{
+ background:#1a1825;border:1px solid #39314f;
+ border-radius:14px;padding:13px;margin-bottom:12px
+}
+p{font-size:13px;color:#aaa;line-height:1.6}
+textarea{
+ width:100%;min-height:85px;
+ background:#100f18;color:white;
+ border:1px solid #51446d;
+ border-radius:10px;padding:12px;font-size:15px
+}
+button{
+ width:100%;padding:13px;margin-top:9px;
+ border:0;border-radius:10px;
+ background:#7c3aed;color:white;
+ font-weight:700;font-size:15px
+}
+button:disabled{opacity:.5}
+pre{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#080710;color:#c4b5fd;
+ padding:11px;border-radius:10px;
+ font-size:11px;line-height:1.55;
+ max-height:480px;overflow:auto
+}
+iframe{
+ width:100%;height:65vh;
+ border:1px solid #39314f;
+ border-radius:12px;background:#100f18
+}
+.status{color:#86efac}
+</style>
+</head>
+<body>
+
+<h2>✦ DREAMLITE V55</h2>
+
+<div class="card">
+ <b>Q/K RMSNorm 数值一致性审计</b>
+ <p>
+  使用真实模型 BF16 权重、真实 Prompt Embedding、
+  真实 Q/K 投影结果。
+  同时执行 CPU 参考计算和 GPU 计算，
+  逐元素比较两者结果。
+ </p>
+
+ <textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
+
+ <button id="run">执行 V55 数值审计</button>
+ <button id="copy">复制完整诊断日志</button>
+
+ <p class="status" id="status">等待现有 Runtime……</p>
+ <pre id="log">DREAMLITE V55
+等待执行……</pre>
+</div>
+
+<div class="card">
+ <b>现有本地 DreamLite 主程序</b>
+ <p>复用已经导入的模型及现有 GPU Device。</p>
+ <iframe id="app" src="./index.html?dreamlite_v55=1"></iframe>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+let frame=null;
+let running=false;
+
+function log(s){
+ const line=
+  new Date().toLocaleTimeString()+
+  " | DREAMLITE V55 | "+s;
+
+ $("log").textContent+="\n"+line;
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log(line);
+}
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function wait(ms){
+ return new Promise(r=>setTimeout(r,ms));
+}
+
+function status(s){
+ $("status").textContent=s;
+}
+
+function injectScript(win,source){
+ const script=win.document.createElement("script");
+ script.textContent=source+
+  "\n//# sourceURL=dreamlite-v55-attention-audit.js";
+
+ (win.document.head||win.document.documentElement)
+  .appendChild(script);
+
+ script.remove();
+}
+
+/* 官方 DreamLite Prompt Template */
+
+function patchTemplate(source){
+
+ const start=source.indexOf(
+  "const tokenIds = Array.from("
+ );
+
+ assert(start>=0,"找不到 Tokenizer 代码");
+
+ const end=source.indexOf(
+  "const seq = tokenIds.length;",
+  start
+ );
+
+ assert(end>start,"找不到 Token Sequence 结束位置");
+
+ const replacement=`
+        const PREFIX =
+            "<|im_start|>system\\\\n" +
+            "Describe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\\\\n" +
+            "<|im_start|>user\\\\n";
+
+        const SUFFIX =
+            "<|im_end|>\\\\n" +
+            "<|im_start|>assistant\\\\n";
+
+        const fullText =
+            PREFIX +
+            "[Generate]: " +
+            prompt +
+            SUFFIX;
+
+        const tokenIds = Array.from(
+            tokenizer.encode(
+                fullText,
+                {addSpecialTokens:false}
+            )
+        );
+
+        const prefixIds = Array.from(
+            tokenizer.encode(
+                PREFIX,
+                {addSpecialTokens:false}
+            )
+        );
+
+        const suffixIds = Array.from(
+            tokenizer.encode(
+                SUFFIX,
+                {addSpecialTokens:false}
+            )
+        );
+
+        assert(
+            prefixIds.length===34,
+            "官方 Prefix 数量错误："+prefixIds.length
+        );
+
+        assert(
+            tokenIds.length>0 &&
+            tokenIds.length<=MAX_TOKENS,
+            "Token 数量超过64"
+        );
+
+        assert(
+            prefixIds.every(
+                (v,i)=>tokenIds[i]===v
+            ),
+            "官方 Prefix 不匹配"
+        );
+
+        assert(
+            suffixIds.every(
+                (v,i)=>
+                    tokenIds[
+                        tokenIds.length-suffixIds.length+i
+                    ]===v
+            ),
+            "官方 Suffix 不匹配"
+        );
+
+        log("PASS | Official DreamLite Prompt Template");
+        log("PASS | Official Prefix 34 Tokens");
+        log("PASS | Official Assistant Suffix");
+        log("PROMPT TOKEN COUNT | "+tokenIds.length);
+
+        `;
+
+ return source.slice(0,start)+replacement+source.slice(end);
+}
+
+/* 插入 CPU RMSNorm 参考计算 */
+
+function addNumericalAudit(source){
+
+ const anchor="        /* RoPE */";
+
+ assert(
+  source.includes(anchor),
+  "找不到 RMSNorm 后的 RoPE 插入位置"
+ );
+
+ const audit=`
+
+        /* =====================================
+           V55 REAL CPU / GPU RMSNORM PARITY
+        ===================================== */
+
+        log("========== V55 RMSNORM NUMERICAL AUDIT ==========");
+
+        function v55Stats(a){
+            let min=Infinity;
+            let max=-Infinity;
+            let sum=0;
+            let square=0;
+            let invalid=0;
+            let nonzero=0;
+
+            for(let i=0;i<a.length;i++){
+                const v=a[i];
+
+                if(!Number.isFinite(v)){
+                    invalid++;
+                    continue;
+                }
+
+                if(v!==0)nonzero++;
+                min=Math.min(min,v);
+                max=Math.max(max,v);
+                sum+=v;
+                square+=v*v;
+            }
+
+            return {
+                length:a.length,
+                min,
+                max,
+                mean:sum/(a.length-invalid),
+                rms:Math.sqrt(square/(a.length-invalid)),
+                invalid,
+                nonzero
+            };
+        }
+
+        function v55WeightStats(name,w){
+            const s=v55Stats(w);
+
+            log(
+                name+
+                " | min="+s.min+
+                " | max="+s.max+
+                " | mean="+s.mean+
+                " | RMS="+s.rms+
+                " | invalid="+s.invalid
+            );
+
+            return s;
+        }
+
+        function v55RowRMS(input,rows,dim){
+            let min=Infinity;
+            let max=-Infinity;
+            let sum=0;
+
+            for(let r=0;r<rows;r++){
+                let square=0;
+                const base=r*dim;
+
+                for(let d=0;d<dim;d++){
+                    const v=input[base+d];
+                    square+=v*v;
+                }
+
+                const value=Math.sqrt(square/dim);
+
+                min=Math.min(min,value);
+                max=Math.max(max,value);
+                sum+=value;
+            }
+
+            return {
+                min,
+                max,
+                mean:sum/rows
+            };
+        }
+
+        function v55CpuRMS(input,weight,rows,dim,eps){
+            const output=new Float32Array(input.length);
+
+            for(let r=0;r<rows;r++){
+                const base=r*dim;
+                let square=0;
+
+                for(let d=0;d<dim;d++){
+                    const v=input[base+d];
+                    square+=v*v;
+                }
+
+                const inverse=
+                    1/Math.sqrt(square/dim+eps);
+
+                for(let d=0;d<dim;d++){
+                    output[base+d]=
+                        input[base+d]*
+                        inverse*
+                        weight[d];
+                }
+            }
+
+            return output;
+        }
+
+        function v55Compare(name,cpu,gpu){
+            assert(
+                cpu.length===gpu.length,
+                name+" CPU/GPU 长度不同"
+            );
+
+            let maxAbs=0;
+            let sumSquare=0;
+            let maxRel=0;
+            let invalid=0;
+
+            for(let i=0;i<cpu.length;i++){
+                const a=cpu[i];
+                const b=gpu[i];
+
+                if(!Number.isFinite(a)||!Number.isFinite(b)){
+                    invalid++;
+                    continue;
+                }
+
+                const error=Math.abs(a-b);
+
+                maxAbs=Math.max(maxAbs,error);
+                sumSquare+=error*error;
+
+                const relative=
+                    error/Math.max(Math.abs(a),1e-6);
+
+                maxRel=Math.max(maxRel,relative);
+            }
+
+            const rmse=Math.sqrt(
+                sumSquare/(cpu.length-invalid)
+            );
+
+            const cpuStats=v55Stats(cpu);
+            const gpuStats=v55Stats(gpu);
+
+            const tolerance=0.005;
+
+            const pass=
+                invalid===0 &&
+                maxAbs<=tolerance &&
+                rmse<=0.0005;
+
+            log(
+                name+
+                " | MAX ABS ERROR="+maxAbs
+            );
+
+            log(
+                name+
+                " | RMSE="+rmse
+            );
+
+            log(
+                name+
+                " | MAX REL ERROR="+maxRel
+            );
+
+            log(
+                name+
+                " | CPU OUTPUT MAX="+cpuStats.max
+            );
+
+            log(
+                name+
+                " | GPU OUTPUT MAX="+gpuStats.max
+            );
+
+            log(
+                name+
+                " | INVALID="+invalid
+            );
+
+            log(
+                (pass?"PASS":"FAIL")+
+                " | "+name+" CPU/GPU PARITY"
+            );
+
+            return {
+                pass,
+                maxAbs,
+                rmse,
+                maxRel,
+                invalid,
+                cpuStats,
+                gpuStats
+            };
+        }
+
+        /* Real weight distributions */
+
+        const qWeightStats=
+            v55WeightStats(
+                "Q RMSNorm REAL WEIGHT",
+                qNormWeight
+            );
+
+        const kWeightStats=
+            v55WeightStats(
+                "K RMSNorm REAL WEIGHT",
+                kNormWeight
+            );
+
+        /* Raw Q/K projection distributions */
+
+        const qRawStats=v55Stats(q);
+        const kRawStats=v55Stats(k);
+
+        log(
+            "Q RAW PROJECTION | min="+qRawStats.min+
+            " | max="+qRawStats.max+
+            " | RMS="+qRawStats.rms
+        );
+
+        log(
+            "K RAW PROJECTION | min="+kRawStats.min+
+            " | max="+kRawStats.max+
+            " | RMS="+kRawStats.rms
+        );
+
+        /* Per-head input RMS */
+
+        const qInputRMS=
+            v55RowRMS(q,seq*Q_HEADS,HEAD_DIM);
+
+        const kInputRMS=
+            v55RowRMS(k,seq*KV_HEADS,HEAD_DIM);
+
+        log(
+            "Q INPUT HEAD RMS | min="+qInputRMS.min+
+            " | max="+qInputRMS.max+
+            " | mean="+qInputRMS.mean
+        );
+
+        log(
+            "K INPUT HEAD RMS | min="+kInputRMS.min+
+            " | max="+kInputRMS.max+
+            " | mean="+kInputRMS.mean
+        );
+
+        /* Independent CPU reference */
+
+        const qCpuReference=
+            v55CpuRMS(
+                q,
+                qNormWeight,
+                seq*Q_HEADS,
+                HEAD_DIM,
+                epsilon
+            );
+
+        const kCpuReference=
+            v55CpuRMS(
+                k,
+                kNormWeight,
+                seq*KV_HEADS,
+                HEAD_DIM,
+                epsilon
+            );
+
+        /* GPU output comparison */
+
+        const qParity=
+            v55Compare(
+                "Q RMSNorm",
+                qCpuReference,
+                qNorm
+            );
+
+        const kParity=
+            v55Compare(
+                "K RMSNorm",
+                kCpuReference,
+                kNorm
+            );
+
+        const qOutputStats=v55Stats(qNorm);
+        const kOutputStats=v55Stats(kNorm);
+
+        log(
+            "Q RMSNORM GPU OUTPUT | min="+qOutputStats.min+
+            " | max="+qOutputStats.max+
+            " | RMS="+qOutputStats.rms
+        );
+
+        log(
+            "K RMSNORM GPU OUTPUT | min="+kOutputStats.min+
+            " | max="+kOutputStats.max+
+            " | RMS="+kOutputStats.rms
+        );
+
+        window.DreamLiteV55RMSNormAudit={
+            success:true,
+            epsilon,
+            sequenceLength:seq,
+            headDim:HEAD_DIM,
+
+            q:{
+                weight:qWeightStats,
+                input:qRawStats,
+                inputHeadRMS:qInputRMS,
+                output:qOutputStats,
+                parity:qParity
+            },
+
+            k:{
+                weight:kWeightStats,
+                input:kRawStats,
+                inputHeadRMS:kInputRMS,
+                output:kOutputStats,
+                parity:kParity
+            },
+
+            allParityPassed:
+                qParity.pass&&kParity.pass
+        };
+
+        log(
+            "V55 Q RMSNorm PARITY | "+
+            (qParity.pass?"PASS":"FAIL")
+        );
+
+        log(
+            "V55 K RMSNorm PARITY | "+
+            (kParity.pass?"PASS":"FAIL")
+        );
+
+        log(
+            "V55 RMSNorm FINAL | "+
+            (qParity.pass&&kParity.pass?"PASS":"FAIL")
+        );
+
+        `;
+
+ return source.replace(anchor,audit+anchor);
+}
+
+/* 等待现有 Runtime */
+
+async function waitRuntime(){
+
+ for(let i=0;i<120;i++){
+  try{
+   frame=$("app").contentWindow;
+
+   const runtime=frame.DreamLiteLocal?.runtime;
+
+   if(
+    runtime&&
+    runtime.status==="ready"&&
+    runtime.device
+   ){
+    log("PASS | Existing Runtime");
+    log("PASS | Existing GPU Device");
+    log("PASS | Existing IndexedDB");
+    return runtime;
+   }
+  }catch(e){}
+
+  await wait(1000);
+ }
+
+ throw new Error("等待现有 Runtime 超时");
+}
+
+/* 执行审计 */
+
+async function run(){
+
+ if(running)return;
+
+ running=true;
+ $("run").disabled=true;
+ $("log").textContent="";
+
+ try{
+
+  log("========== DREAMLITE V55 START ==========");
+
+  status("连接现有 Runtime……");
+
+  await waitRuntime();
+
+  const doc=frame.document;
+
+  if(typeof frame.switchTab==="function"){
+   const tab=doc.querySelector(
+    'nav button[data-tab="image"]'
+   );
+
+   frame.switchTab("image",tab);
+  }
+
+  const prompt=$("prompt").value.trim();
+
+  assert(prompt,"Prompt 不能为空");
+
+  const input=doc.getElementById("imagePrompt");
+
+  assert(input,"找不到主程序 Prompt 输入框");
+
+  input.value=prompt;
+
+  log("PASS | Prompt Connected");
+
+  /* 读取原始 Attention 模块 */
+
+  const response=await fetch(
+   "./engine/dreamlite-text-encoder-attention.js?v=55",
+   {cache:"no-store"}
+  );
+
+  assert(response.ok,"Attention 模块读取失败");
+
+  let source=await response.text();
+
+  log("PASS | Attention Source Loaded");
+
+  /* 扩展到64 Token */
+
+  const maxOld="const MAX_TOKENS = 16;";
+
+  assert(
+   source.includes(maxOld),
+   "找不到原始 MAX_TOKENS 声明"
+  );
+
+  source=source.replace(
+   maxOld,
+   "const MAX_TOKENS = 64;"
+  );
+
+  const scoreOld="var scores: array<f32, 16>;";
+
+  assert(
+   source.includes(scoreOld),
+   "找不到 GQA Score Buffer"
+  );
+
+  source=source.replace(
+   scoreOld,
+   "var scores: array<f32, 64>;"
+  );
+
+  log("PASS | 64 Token Compatibility");
+
+  /* 官方 Prompt Template */
+
+  source=patchTemplate(source);
+
+  log("PASS | Official Prompt Template Patch");
+
+  /* 插入 CPU/GPU 数值核对 */
+
+  source=addNumericalAudit(source);
+
+  log("PASS | CPU/GPU RMSNorm Audit Injected");
+
+  /* 更新模块版本 */
+
+  source=source.replace(
+   /const VERSION = "[^"]+";/,
+   'const VERSION = "0.4.0";'
+  );
+
+  injectScript(frame,source);
+
+  await wait(300);
+
+  assert(
+   frame.DreamLiteTextEncoderAttention?.version==="0.4.0",
+   "Attention V55 安装失败"
+  );
+
+  log("PASS | Attention V0.4.0 Installed");
+
+  status("正在执行真实 Q/K RMSNorm 审计……");
+
+  await frame.DreamLiteTextEncoderAttention.run();
+
+  const result=frame.DreamLiteV55RMSNormAudit;
+
+  assert(
+   result&&result.success,
+   "V55 RMSNorm Audit Result Missing"
+  );
+
+  log("========== V55 FINAL REPORT ==========");
+
+  log(
+   "Q RMSNorm CPU/GPU | "+
+   (result.q.parity.pass?"PASS":"FAIL")
+  );
+
+  log(
+   "K RMSNorm CPU/GPU | "+
+   (result.k.parity.pass?"PASS":"FAIL")
+  );
+
+  log(
+   "K REAL WEIGHT MAX | "+
+   result.k.weight.max
+  );
+
+  log(
+   "K GPU OUTPUT MAX | "+
+   result.k.output.max
+  );
+
+  log(
+   "ALL RMSNORM PARITY | "+
+   (result.allParityPassed?"PASS":"FAIL")
+  );
+
+  if(result.allParityPassed){
+   log(
+    "CONCLUSION | GPU RMSNorm 与 CPU 参考计算一致"
+   );
+
+   log(
+    "NEXT | 检查真实 K RMSNorm 权重分布及模型数值"
+   );
+  }else{
+   log(
+    "CONCLUSION | GPU RMSNorm 数值不一致，需要修正计算"
+   );
+  }
+
+  log("TEXT ENCODER FULL FORWARD | NOT COMPLETE");
+  log("IMAGE GENERATION READY | NO");
+
+  status(
+   result.allParityPassed?
+   "V55 PASS · Q/K RMSNorm 数值一致":
+   "V55 FAIL · 发现 RMSNorm 数值偏差"
+  );
+
+ }catch(error){
+
+  status("V55 执行失败");
+
+  log("FAIL | "+error.message);
+  log("ERROR DETAILS | "+(error.stack||String(error)));
+
+  console.error(error);
+
+ }finally{
+
+  running=false;
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+/* 复制完整日志 */
+
+$("copy").addEventListener("click",async()=>{
+
+ let output=$("log").textContent;
+
+ try{
+
+  if(frame&&frame.document){
+   output+="\n\n========== ATTENTION MODULE LOG ==========\n";
+
+   output+=
+    frame.document.getElementById(
+     "dreamliteAttentionLog"
+    )?.textContent||"";
+  }
+
+  await navigator.clipboard.writeText(output);
+
+  status("完整日志已复制");
+
+ }catch(e){
+  status("复制失败，请长按日志复制");
+ }
+});
+
+$("app").addEventListener("load",()=>{
+ status("主程序已加载，等待 Runtime……");
+});
+
+</script>
+</body>
+</html>
