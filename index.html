@@ -157,6 +157,33 @@ padding:12px;border-radius:12px;margin-top:10px
 </section>
 
 <section id="tab-image" class="tab studio">
+
+<!-- Layer 1 GPU 执行控制台 -->
+<div class="card" id="dreamliteLayer1QuickCard" style="border-color:#7c3aed">
+<h3 style="margin:0 0 8px;color:#c4b5fd">DreamLite Layer 1 GPU 执行控制台 V1.3.3</h3>
+
+<p class="hint">
+先确认 Layer 0 MLP GPU 已经成功并生成输入，再运行 Layer 1。
+完成后可单独执行数值一致性审计。
+此控制台不会伪造输入或跳过前置检查。
+</p>
+
+<div class="row" style="margin:10px 0">
+<button id="dreamliteQuickLayer1Run" type="button" style="background:#166534">
+运行 Layer 1 GPU
+</button>
+<button id="dreamliteQuickLayer1Audit" type="button" class="secondary">
+运行 Parity 审计
+</button>
+</div>
+
+<div id="dreamliteQuickLayer1Status" class="hint" style="margin:6px 0">
+状态：等待操作
+</div>
+
+<pre id="dreamliteQuickLayer1Log" style="white-space:pre-wrap;overflow-wrap:anywhere;background:#080d18;color:#d1d5db;padding:10px;border-radius:10px;max-height:420px;overflow:auto;font-size:11px;line-height:1.55">控制台已加载。先执行 Layer 0 MLP GPU，再点击“运行 Layer 1 GPU”。</pre>
+</div>
+
 <div class="studio-shell">
 
 <aside class="studio-tools" aria-label="画布工具">
@@ -274,7 +301,6 @@ padding:12px;border-radius:12px;margin-top:10px
 </section>
 
 </main>
-
 <div class="composer" id="composer">
 <textarea id="chatInput" placeholder="输入内容..."></textarea>
 <button id="sendBtn" type="button" onclick="sendChat()">发送</button>
@@ -288,6 +314,7 @@ padding:12px;border-radius:12px;margin-top:10px
 </nav>
 
 <div class="toast" id="toast"></div>
+
 <script>
 "use strict";
 
@@ -394,9 +421,216 @@ saveMessages();
 renderMessages();
 }
 
+/* =====================================
+   DREAMLITE LAYER 1 QUICK CONTROLLER
+===================================== */
+
+async function dreamliteQuickRunLayer1(){
+
+const button=document.getElementById("dreamliteQuickLayer1Run");
+const auditButton=document.getElementById("dreamliteQuickLayer1Audit");
+const status=document.getElementById("dreamliteQuickLayer1Status");
+const box=document.getElementById("dreamliteQuickLayer1Log");
+
+if(button)button.disabled=true;
+if(auditButton)auditButton.disabled=true;
+
+if(box)box.textContent="正在检查前置条件……";
+
+try{
+
+const runtime=
+window.DreamLiteLocal&&window.DreamLiteLocal.runtime;
+
+if(!runtime||runtime.status!=="ready"){
+throw new Error(
+"DreamLite Runtime 尚未就绪。请先等待模型 Runtime 启动完成。"
+);
+}
+
+const input=
+window.DreamLiteTextEncoderMLPResult;
+
+if(
+!input||
+input.success!==true||
+input.layer0GPUExecutionComplete!==true||
+!(input.hiddenStates instanceof Float32Array)
+){
+throw new Error(
+"缺少 Layer 0 MLP GPU 输出。请先在本页找到并成功执行“执行 Layer 0 MLP GPU”，不要刷新页面，然后再运行 Layer 1。"
+);
+}
+
+const api=
+window.DreamLiteTextEncoderLayers||
+window.DreamLiteLayer1GPU;
+
+if(!api||typeof api.run!=="function"){
+throw new Error(
+"Layer 1 GPU 引擎未加载。请检查 dreamlite-text-encoder-layers.js 是否成功加载。"
+);
+}
+
+if(status){
+status.textContent="状态：正在执行 Layer 1 GPU……";
+}
+
+if(box){
+box.textContent="前置检查通过。开始 Layer 1 完整 GPU 前向……";
+}
+
+const result=await api.run();
+
+if(
+!result||
+result.success!==true||
+!(result.hiddenStates instanceof Float32Array)
+){
+throw new Error(
+"Layer 1 执行结束，但没有返回有效 GPU 输出。"
+);
+}
+
+if(status){
+status.textContent=
+"状态：Layer 1 GPU 执行成功；现在可以运行 Parity 审计。";
+}
+
+if(box){
+box.textContent=
+"PASS | Layer 1 GPU 输出已生成\n"+
+"版本："+(result.version||"unknown")+"\n"+
+"输出形状："+JSON.stringify(result.outputShape||[])+"\n"+
+"保存到 IndexedDB："+String(result.savedToIndexedDB===true)+"\n\n"+
+"请点击“运行 Parity 审计”进行数值一致性检查。";
+}
+
+}catch(error){
+
+if(status){
+status.textContent="状态：执行失败";
+}
+
+if(box){
+box.textContent=
+"LAYER 1 RUN FAILED\n"+
+(error.stack||error.message||String(error));
+}
+
+console.error("[DreamLite Quick Layer 1]",error);
+
+}finally{
+
+if(button)button.disabled=false;
+if(auditButton)auditButton.disabled=false;
+
+}
+}
+
+/* =====================================
+   DREAMLITE LAYER 1 PARITY CONTROLLER
+===================================== */
+
+async function dreamliteQuickRunLayer1Audit(){
+
+const button=document.getElementById("dreamliteQuickLayer1Audit");
+const status=document.getElementById("dreamliteQuickLayer1Status");
+const box=document.getElementById("dreamliteQuickLayer1Log");
+
+if(button)button.disabled=true;
+
+try{
+
+const result=
+window.DreamLiteTextEncoderLayer1Result;
+
+if(
+!result||
+result.success!==true||
+!(result.hiddenStates instanceof Float32Array)
+){
+throw new Error(
+"尚无有效 Layer 1 GPU 输出。请先点击“运行 Layer 1 GPU”。"
+);
+}
+
+const audit=
+window.DreamLiteLayer1ParityAudit;
+
+if(!audit||typeof audit.run!=="function"){
+throw new Error("Parity 审计模块未加载。");
+}
+
+if(status){
+status.textContent="状态：正在执行 Layer 1 Parity 审计……";
+}
+
+if(box){
+box.textContent="正在启动数值一致性审计……";
+}
+
+await audit.run();
+
+if(status){
+status.textContent=
+"状态：Parity 审计已执行；请查看下方审计卡片的详细结果。";
+}
+
+}catch(error){
+
+if(status){
+status.textContent="状态：Parity 审计未启动";
+}
+
+if(box){
+box.textContent=
+"PARITY AUDIT NOT STARTED\n"+
+(error.stack||error.message||String(error));
+}
+
+}finally{
+
+if(button)button.disabled=false;
+
+}
+}
+
+/* =====================================
+   INSTALL QUICK BUTTON EVENTS
+===================================== */
+
+(function installDreamLiteQuickLayer1Controls(){
+
+const runButton=
+document.getElementById("dreamliteQuickLayer1Run");
+
+const auditButton=
+document.getElementById("dreamliteQuickLayer1Audit");
+
+if(runButton){
+runButton.addEventListener(
+"click",
+dreamliteQuickRunLayer1
+);
+}
+
+if(auditButton){
+auditButton.addEventListener(
+"click",
+dreamliteQuickRunLayer1Audit
+);
+}
+
+})();
+
 async function generateImage(){
-const prompt=document.getElementById("imagePrompt").value.trim();
-const box=document.getElementById("imageResult");
+
+const prompt=
+document.getElementById("imagePrompt").value.trim();
+
+const box=
+document.getElementById("imageResult");
 
 if(!prompt){
 toast("请先填写图片提示词");
@@ -410,9 +644,11 @@ box.textContent=
 "当前不会调用在线生图 API。";
 
 toast("本地生图引擎尚未完成");
+
 }
 
 /* DreamLite Studio canvas interaction */
+
 let studioScale=1,studioOffsetX=0,studioOffsetY=0,studioImage=null;
 let studioHistory=[],studioHistoryIndex=-1,studioDragging=false,studioLastPoint=null;
 
@@ -421,6 +657,7 @@ return document.getElementById("studioCanvas");
 }
 
 function studioDraw(){
+
 const c=studioCanvas();
 if(!c)return;
 
@@ -428,18 +665,37 @@ const ctx=c.getContext("2d");
 ctx.clearRect(0,0,c.width,c.height);
 
 if(studioImage){
-const q=Math.min(c.width/studioImage.width,c.height/studioImage.height);
+
+const q=Math.min(
+c.width/studioImage.width,
+c.height/studioImage.height
+);
+
 const w=studioImage.width*q;
 const h=studioImage.height*q;
 
-ctx.drawImage(studioImage,(c.width-w)/2,(c.height-h)/2,w,h);
+ctx.drawImage(
+studioImage,
+(c.width-w)/2,
+(c.height-h)/2,
+w,
+h
+);
+
 document.getElementById("studioEmpty").style.display="none";
+
 }else{
+
 document.getElementById("studioEmpty").style.display="flex";
+
 }
 
-c.style.transform="translate("+studioOffsetX+"px,"+studioOffsetY+"px) scale("+studioScale+")";
-document.getElementById("studioZoomLabel").textContent=Math.round(studioScale*100)+"%";
+c.style.transform=
+"translate("+studioOffsetX+"px,"+studioOffsetY+"px) scale("+studioScale+")";
+
+document.getElementById("studioZoomLabel").textContent=
+Math.round(studioScale*100)+"%";
+
 }
 
 function studioZoom(delta){
@@ -455,6 +711,7 @@ studioDraw();
 }
 
 function studioSnapshot(){
+
 if(studioHistoryIndex<studioHistory.length-1){
 studioHistory=studioHistory.slice(0,studioHistoryIndex+1);
 }
@@ -466,9 +723,11 @@ studioHistory.shift();
 }
 
 studioHistoryIndex=studioHistory.length-1;
+
 }
 
 function studioRestore(src){
+
 if(!src){
 studioImage=null;
 studioDraw();
@@ -483,6 +742,7 @@ studioDraw();
 };
 
 im.src=src;
+
 }
 
 function studioUndo(){
@@ -507,7 +767,10 @@ toast("画布已清空");
 }
 
 function studioImportImage(event){
-const file=event.target.files&&event.target.files[0];
+
+const file=
+event.target.files&&event.target.files[0];
+
 if(!file)return;
 
 if(!file.type.startsWith("image/")){
@@ -518,6 +781,7 @@ return;
 const reader=new FileReader();
 
 reader.onload=()=>{
+
 const im=new Image();
 
 im.onload=()=>{
@@ -528,23 +792,30 @@ toast("参考图片已导入");
 };
 
 im.onerror=()=>toast("图片读取失败");
+
 im.src=reader.result;
+
 };
 
 reader.readAsDataURL(file);
+
 event.target.value="";
+
 }
 
 function studioSave(){
+
 const c=studioCanvas();
 const a=document.createElement("a");
 
 a.download="dreamlite-canvas.png";
 a.href=c.toDataURL("image/png");
 a.click();
+
 }
 
 (function initStudioCanvas(){
+
 const c=studioCanvas();
 if(!c)return;
 
@@ -552,20 +823,33 @@ studioSnapshot();
 studioDraw();
 
 c.addEventListener("pointerdown",event=>{
+
 studioDragging=true;
-studioLastPoint={x:event.clientX,y:event.clientY};
+
+studioLastPoint={
+x:event.clientX,
+y:event.clientY
+};
+
 c.classList.add("dragging");
 c.setPointerCapture(event.pointerId);
+
 });
 
 c.addEventListener("pointermove",event=>{
+
 if(!studioDragging||!studioLastPoint)return;
 
 studioOffsetX+=event.clientX-studioLastPoint.x;
 studioOffsetY+=event.clientY-studioLastPoint.y;
 
-studioLastPoint={x:event.clientX,y:event.clientY};
+studioLastPoint={
+x:event.clientX,
+y:event.clientY
+};
+
 studioDraw();
+
 });
 
 const stop=()=>{
@@ -578,41 +862,60 @@ c.addEventListener("pointerup",stop);
 c.addEventListener("pointercancel",stop);
 
 document.querySelectorAll("[data-studio-tool]").forEach(button=>{
+
 button.addEventListener("click",()=>{
+
 document.querySelectorAll("[data-studio-tool]").forEach(item=>{
 item.classList.remove("active");
 });
+
 button.classList.add("active");
+
 });
+
 });
 
 document.querySelectorAll("[data-style]").forEach(button=>{
+
 button.addEventListener("click",()=>{
+
 document.querySelectorAll("[data-style]").forEach(item=>{
 item.classList.remove("active");
 });
+
 button.classList.add("active");
+
 });
+
 });
+
 })();
   function saveSettings(){
+
 const prompt=
 document.getElementById("systemPrompt").value.trim()
 ||DEFAULT_PROMPT;
 
 try{
+
 localStorage.setItem(LS.systemPrompt,prompt);
 toast("设置已保存");
+
 }catch(error){
+
 toast("保存失败："+error.message);
+
 }
+
 }
 
 function clearHistory(){
+
 messages=[];
 saveMessages();
 renderMessages();
 toast("历史已清空");
+
 }
 
 const templates=[
@@ -625,32 +928,44 @@ const templates=[
 ];
 
 function renderTemplates(){
+
 const grid=document.getElementById("templateGrid");
 grid.innerHTML="";
 
 templates.forEach(template=>{
+
 const button=document.createElement("button");
+
 button.type="button";
 button.textContent=template.name;
 
 button.onclick=()=>{
+
 document.getElementById("chatInput").value=template.prompt;
-const chatButton=document.querySelector('nav button[data-tab="chat"]');
+
+const chatButton=
+document.querySelector('nav button[data-tab="chat"]');
 
 switchTab("chat",chatButton);
+
 document.getElementById("chatInput").focus();
+
 };
 
 grid.appendChild(button);
+
 });
+
 }
 
 function initSettings(){
+
 document.getElementById("systemPrompt").value=
 localStorage.getItem(LS.systemPrompt)||DEFAULT_PROMPT;
 
 document.getElementById("statusBadge").textContent=
 "DreamLite 本地模式";
+
 }
 
 renderTemplates();
@@ -659,16 +974,33 @@ renderMessages();
 updateBusy();
 
 if("serviceWorker" in navigator){
+
 window.addEventListener("load",()=>{
+
 navigator.serviceWorker.register("./sw.js?v=4")
+
 .then(registration=>{
-console.log("DreamLite Service Worker 注册成功：",registration.scope);
+
+console.log(
+"DreamLite Service Worker 注册成功：",
+registration.scope
+);
+
 })
+
 .catch(error=>{
-console.warn("Service Worker 注册失败",error);
+
+console.warn(
+"Service Worker 注册失败",
+error
+);
+
 });
+
 });
+
 }
+
 </script>
 
 <!-- DreamLite Local Bridge V1.4 -->
@@ -721,8 +1053,8 @@ console.warn("Service Worker 注册失败",error);
 <!-- V55 Debug Trace: MLP GPU V0.1.2 -->
 <script src="./engine/dreamlite-text-encoder-mlp.js?v=0.1.2"></script>
 
-<!-- DreamLite Text Encoder Layers 1-27 GPU V1.3.2 -->
-<script src="./engine/dreamlite-text-encoder-layers.js?v=1.3.2"></script>
+<!-- DreamLite Text Encoder Layers 1-27 GPU V1.3.3 -->
+<script src="./engine/dreamlite-text-encoder-layers.js?v=1.3.3"></script>
 
 <!-- DreamLite Text Encoder Layer 0 Preflight V0.2 -->
 <script src="./engine/dreamlite-text-encoder-layer0.js?v=0.2.0"></script>
