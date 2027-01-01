@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#100f18">
-<title>DreamLite V54 Layer 0 Full Forward</title>
+<title>DreamLite V54.1 Layer 0 Full Forward</title>
 <style>
 *{box-sizing:border-box}
 body{
@@ -35,7 +35,7 @@ pre{
  white-space:pre-wrap;overflow-wrap:anywhere;
  background:#080710;color:#c4b5fd;
  border-radius:10px;padding:11px;font-size:11px;
- line-height:1.55;max-height:400px;overflow:auto;
+ line-height:1.55;max-height:460px;overflow:auto;
 }
 iframe{
  width:100%;height:75vh;border:1px solid #39314f;
@@ -46,26 +46,29 @@ iframe{
 </head>
 <body>
 
-<h2>✦ DREAMLITE V54</h2>
+<h2>✦ DREAMLITE V54.1</h2>
 
 <div class="card">
  <b>Layer 0 完整 GPU 前向计算</b>
  <p>
   复用现有 DreamLite Runtime、WebGPU、
   Tokenizer 和 IndexedDB。
-  不重新下载模型，不重新导入模型。
+  兼容 MLP V0.1.1，不重新下载或导入模型。
  </p>
+
  <textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
- <button id="run">执行 V54 · Layer 0 完整前向</button>
+
+ <button id="run">执行 V54.1 · Layer 0 完整前向</button>
  <button id="copy" class="secondary">复制完整日志</button>
+
  <p class="status" id="status">等待本地 Runtime 初始化……</p>
- <pre id="log">DREAMLITE V54
+ <pre id="log">DREAMLITE V54.1
 等待执行……</pre>
 </div>
 
 <div class="card">
  <b>本地 DreamLite 主程序</b>
- <p>以下页面复用现有主程序和本地模型。</p>
+ <p>复用现有主程序和已导入模型。</p>
  <iframe id="app" src="./index.html?dreamlite_v54=1"></iframe>
 </div>
 
@@ -81,7 +84,7 @@ let prepared=false;
 function log(message){
  const line=
   new Date().toLocaleTimeString()+
-  " | DREAMLITE V54 | "+message;
+  " | DREAMLITE V54.1 | "+message;
 
  $("log").textContent+="\n"+line;
  $("log").scrollTop=$("log").scrollHeight;
@@ -98,6 +101,15 @@ function setStatus(message){
 
 function wait(ms){
  return new Promise(resolve=>setTimeout(resolve,ms));
+}
+
+function getError(error){
+ if(!error)return "Unknown error";
+ return [
+  error.name||"Error",
+  error.message||String(error),
+  error.stack||""
+ ].join("\n");
 }
 
 async function waitForRuntime(){
@@ -120,18 +132,35 @@ async function waitForRuntime(){
   await wait(1000);
  }
 
- throw new Error(
-  "等待 Runtime 超时，请检查主程序是否已连接本地模型"
- );
+ throw new Error("等待 Runtime 超时，请检查主程序");
 }
 
 function replaceExactly(source,oldText,newText,label){
  const count=source.split(oldText).length-1;
 
- assert(count===1,label+" 替换次数异常："+count);
+ assert(
+  count===1,
+  label+" 替换次数异常："+count
+ );
 
  return source.replace(oldText,newText);
 }
+
+function replaceVersion(source,oldVersion,newVersion,label){
+ const oldText='const VERSION = "'+oldVersion+'";';
+
+ assert(
+  source.includes(oldText),
+  label+" 找不到版本声明："+oldVersion
+ );
+
+ return source.replace(
+  oldText,
+  'const VERSION = "'+newVersion+'";'
+ );
+}
+
+/* 官方 Prompt Template */
 
 function replaceTokenizationBlock(source){
  const start=source.indexOf("const tokenIds = Array.from(");
@@ -218,10 +247,10 @@ function replaceTokenizationBlock(source){
 
         `;
 
- return source.slice(0,start)+
- replacement+
- source.slice(end);
+ return source.slice(0,start)+replacement+source.slice(end);
 }
+
+/* 注入脚本 */
 
 function injectScript(win,source,label){
  const script=win.document.createElement("script");
@@ -235,13 +264,17 @@ function injectScript(win,source,label){
  script.remove();
 }
 
+/* 安装 Attention 和 MLP */
+
 async function prepareModules(){
  if(prepared)return;
 
  log("========== PATCH EXISTING GPU MODULES ==========");
 
+ /* Attention */
+
  const attentionResponse=await fetch(
-  "./engine/dreamlite-text-encoder-attention.js?v=54",
+  "./engine/dreamlite-text-encoder-attention.js?v=54.1",
   {cache:"no-store"}
  );
 
@@ -265,9 +298,11 @@ async function prepareModules(){
 
  attentionSource=replaceTokenizationBlock(attentionSource);
 
- attentionSource=attentionSource.replace(
-  'const VERSION = "0.2.1";',
-  'const VERSION = "0.3.0";'
+ attentionSource=replaceVersion(
+  attentionSource,
+  "0.2.1",
+  "0.3.0",
+  "Attention"
  );
 
  log("PASS | Attention 64 Token Patch");
@@ -276,15 +311,19 @@ async function prepareModules(){
 
  injectScript(frame,attentionSource,"attention-v54");
 
- await wait(100);
+ await wait(150);
 
  assert(
   frame.DreamLiteTextEncoderAttention?.version==="0.3.0",
   "Attention V54 模块安装失败"
  );
 
+ log("PASS | Attention V0.3.0 Installed");
+
+ /* MLP */
+
  const mlpResponse=await fetch(
-  "./engine/dreamlite-text-encoder-mlp.js?v=54",
+  "./engine/dreamlite-text-encoder-mlp.js?v=54.1",
   {cache:"no-store"}
  );
 
@@ -292,33 +331,61 @@ async function prepareModules(){
 
  let mlpSource=await mlpResponse.text();
 
- mlpSource=replaceExactly(
-  mlpSource,
-  "seq <= 16",
-  "seq <= 64",
-  "MLP Token Limit"
+ /*
+  兼容 V0.1.0 和 V0.1.1。
+  不再依赖旧版固定字符串替换。
+ */
+
+ const versionMatch=mlpSource.match(
+  /const VERSION = "([^"]+)";/
  );
 
+ assert(versionMatch,"找不到 MLP VERSION 声明");
+
+ const originalMLPVersion=versionMatch[1];
+
+ log("MLP ORIGINAL VERSION | "+originalMLPVersion);
+
  mlpSource=mlpSource.replace(
-  'const VERSION = "0.1.0";',
+  /const VERSION = "[^"]+";/,
   'const VERSION = "0.2.0";'
  );
 
+ /*
+  将旧的16 Token限制扩大至64。
+  兼容空格和不同版本格式。
+ */
+
+ const guardRegex=/seq\s*<=\s*16/;
+
+ assert(
+  guardRegex.test(mlpSource),
+  "MLP Token 限制代码未找到，停止注入以避免错误修改"
+ );
+
+ mlpSource=mlpSource.replace(
+  guardRegex,
+  "seq <= 64"
+ );
+
+ log("PASS | MLP Version Upgrade");
+ log("PASS | MLP 64 Token Guard");
+
  injectScript(frame,mlpSource,"mlp-v54");
 
- await wait(100);
+ await wait(150);
 
  assert(
   frame.DreamLiteTextEncoderMLP?.version==="0.2.0",
   "MLP V54 模块安装失败"
  );
 
- log("PASS | MLP 64 Token Patch");
- log("PASS | Attention GPU Module V0.3.0");
- log("PASS | MLP GPU Module V0.2.0");
+ log("PASS | MLP V0.2.0 Installed");
 
  prepared=true;
 }
+
+/* 验证输出 */
 
 function validateHiddenStates(hiddenStates,expectedLength){
  const tag=Object.prototype.toString.call(hiddenStates);
@@ -353,6 +420,7 @@ function validateHiddenStates(hiddenStates,expectedLength){
  }
 
  assert(invalid===0,"Hidden States 包含 NaN/Infinity："+invalid);
+ assert(nonZero>0,"Hidden States 全部为零");
 
  return {
   length:hiddenStates.length,
@@ -363,6 +431,8 @@ function validateHiddenStates(hiddenStates,expectedLength){
  };
 }
 
+/* 主测试 */
+
 async function run(){
  if(running)return;
 
@@ -371,7 +441,7 @@ async function run(){
  $("log").textContent="";
 
  try{
-  log("========== DREAMLITE V54 START ==========");
+  log("========== DREAMLITE V54.1 START ==========");
 
   setStatus("连接本地 Runtime……");
 
@@ -379,13 +449,13 @@ async function run(){
 
   const doc=frame.document;
 
-  const imageTab=doc.querySelector(
-   'nav button[data-tab="image"]'
-  );
-
   assert(
    typeof frame.switchTab==="function",
    "主程序 Tab 接口不存在"
+  );
+
+  const imageTab=doc.querySelector(
+   'nav button[data-tab="image"]'
   );
 
   frame.switchTab("image",imageTab);
@@ -462,6 +532,11 @@ async function run(){
    });
   }
 
+  assert(
+   frame.DreamLiteTextEncoderMLP?.version==="0.2.0",
+   "MLP 版本不正确，停止执行"
+  );
+
   await frame.DreamLiteTextEncoderMLP.run();
 
   const mlp=frame.DreamLiteTextEncoderMLPResult;
@@ -500,7 +575,7 @@ async function run(){
   log("HIDDEN STATES MIN | "+stats.min);
   log("HIDDEN STATES MAX | "+stats.max);
 
-  log("========== V54 FINAL REPORT ==========");
+  log("========== V54.1 FINAL REPORT ==========");
 
   log("PASS | Layer 0 Full Forward");
 
@@ -531,15 +606,15 @@ async function run(){
    imageGenerationReady:false
   };
 
-  setStatus("V54 PASS · Layer 0 完整 GPU 前向");
+  setStatus("V54.1 PASS · Layer 0 完整 GPU 前向");
 
-  log("========== V54 SUCCESS ==========");
+  log("========== V54.1 SUCCESS ==========");
 
  }catch(error){
-  setStatus("V54 执行失败");
+  setStatus("V54.1 执行失败");
 
   log("FAIL | "+(error.message||String(error)));
-  log("STACK | "+(error.stack||"无"));
+  log("ERROR DETAILS | "+getError(error));
 
   console.error(error);
 
@@ -550,6 +625,8 @@ async function run(){
 }
 
 $("run").addEventListener("click",run);
+
+/* 复制完整日志 */
 
 $("copy").addEventListener("click",async()=>{
  let content=$("log").textContent;
@@ -570,6 +647,7 @@ $("copy").addEventListener("click",async()=>{
   }
 
   await navigator.clipboard.writeText(content);
+
   setStatus("完整日志已复制");
 
  }catch(error){
@@ -580,7 +658,7 @@ $("copy").addEventListener("click",async()=>{
 $("app").addEventListener("load",()=>{
  setStatus("主程序已加载，等待本地 Runtime……");
 });
-</script>
 
+</script>
 </body>
 </html>
