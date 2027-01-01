@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder Layer 1 GPU
- * V1.3.1
+ * V1.3.2
  *
  * Complete single-layer forward:
  * Input RMSNorm
@@ -26,7 +26,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.3.1";
+const VERSION = "1.3.2";
 
 const MODEL_PATH = "text_encoder/model.safetensors";
 const CONFIG_PATH = "text_encoder/config.json";
@@ -58,7 +58,7 @@ function assert(condition, message) {
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | LAYER 1 GPU V1.3.1 | " +
+        " | LAYER 1 GPU V1.3.2 | " +
         message;
 
     console.log("[DreamLite Layer 1]", line);
@@ -232,7 +232,8 @@ function tensorInfo(model, name, shape, optional = false) {
     }
 
     assert(
-        item,        "缺少模型 Tensor：" + name
+        item,
+        "缺少模型 Tensor：" + name
     );
 
     assert(
@@ -448,7 +449,8 @@ function createGPUInput(device, data, label) {
 
     return buffer;
 }
-    function createGPUOutput(device, bytes, label) {
+
+function createGPUOutput(device, bytes, label) {
     assert(
         bytes > 0 &&
         bytes <= device.limits.maxBufferSize,
@@ -636,7 +638,8 @@ async function executeKernel(
             result.length === outputLength,
             name + " Readback 长度错误"
         );
-                checkFinite(name, result);
+
+        checkFinite(name, result);
 
         log(
             "PASS | " +
@@ -700,6 +703,91 @@ async function runRMS(device, input, weight, seq, dim, epsilon, name) {
     return executeKernel(
         device, name, RMS_SHADER, [input, weight], input.length,
         makeParams([seq, dim, epsilon, 0], [2]), seq
+    );
+}
+
+/* =====================================
+   LINEAR PROJECTION GPU KERNEL
+===================================== */
+
+const LINEAR_SHADER = `
+struct Params {
+    rows: u32,
+    inputDim: u32,
+    outputDim: u32,
+    pad: u32
+};
+
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read> b: array<f32>;
+@group(0) @binding(3) var<storage, read_write> y: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let index = gid.x;
+    let total = p.rows * p.outputDim;
+    if (index >= total) { return; }
+
+    let row = index / p.outputDim;
+    let column = index % p.outputDim;
+    let inputBase = row * p.inputDim;
+    let weightBase = column * p.inputDim;
+
+    var sum = b[column];
+
+    for (var k = 0u; k < p.inputDim; k = k + 1u) {
+        sum += x[inputBase + k] * w[weightBase + k];
+    }
+
+    y[index] = sum;
+}
+`;
+
+async function runLinear(
+    device, input, weight, bias,
+    rows, inputDim, outputDim, name
+) {
+    assert(
+        input instanceof Float32Array &&
+        input.length === rows * inputDim,
+        name + " Input Shape 错误"
+    );
+
+    assert(
+        weight instanceof Float32Array &&
+        weight.length === outputDim * inputDim,
+        name + " Weight Shape 错误"
+    );
+
+    assert(
+        bias instanceof Float32Array &&
+        bias.length === outputDim,
+        name + " Bias Shape 错误"
+    );
+
+    const outputLength = rows * outputDim;
+
+    assert(
+        Number.isSafeInteger(outputLength) &&
+        outputLength > 0,
+        name + " Output Shape 无效"
+    );
+
+    return executeKernel(
+        device,
+        name,
+        LINEAR_SHADER,
+        [input, weight, bias],
+        outputLength,
+        makeParams([
+            rows,
+            inputDim,
+            outputDim,
+            0
+        ]),
+        Math.ceil(outputLength / 64)
     );
 }
 
@@ -849,7 +937,8 @@ fn main(
 
         score *= scale;
         scores[t] = score;
-        maximum = max(maximum, score);    }
+        maximum = max(maximum, score);
+    }
 
     var denominator = 0.0;
 
@@ -971,7 +1060,8 @@ async function runResidual(device, a, b, name) {
         Math.ceil(a.length / 64)
     );
 }
-    /* =====================================
+
+/* =====================================
    SILU GATE * UP
 ===================================== */
 
@@ -1191,7 +1281,8 @@ async function prepare() {
         tensors
     };
 }
-    async function runPreflight() {
+
+async function runPreflight() {
     const report = {
         version: VERSION,
         success: false,
@@ -1227,8 +1318,7 @@ async function prepare() {
 
     return report;
 }
-
-/* =====================================
+    /* =====================================
    PERSISTENCE
 ===================================== */
 
@@ -1466,7 +1556,8 @@ async function saveLayerState(result) {
                     new Error("Layer 1 保存失败")
                 );
             };
-                        transaction.onabort = () => {
+
+            transaction.onabort = () => {
                 reject(
                     transaction.error ||
                     new Error("Layer 1 保存事务中止")
@@ -1656,7 +1747,8 @@ async function run() {
         );
 
         const q = await runLinear(
-            device,            normalized,
+            device,
+            normalized,
             qWeight,
             qBias,
             seq,
@@ -1850,7 +1942,8 @@ async function run() {
 
         oWeight = null;
         oBias = null;
-                /* ---------------------------------
+
+        /* ---------------------------------
            10. Attention Residual
         --------------------------------- */
 
@@ -2033,7 +2126,7 @@ async function run() {
             mlpGate: true,
             mlpUp: true,
             siluGateMultiplyUp: true,
-                        mlpDown: true,
+            mlpDown: true,
             mlpResidual: true,
 
             outputShape: [
@@ -2193,7 +2286,8 @@ async function run() {
         }
     }
 }
-    /* =====================================
+
+/* =====================================
    UI INSTALLATION
 ===================================== */
 
@@ -2397,4 +2491,3 @@ window.DreamLiteLayerKernel = {
 };
 
 })();
-        
