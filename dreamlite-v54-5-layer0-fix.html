@@ -86,7 +86,6 @@ const $=id=>document.getElementById(id);
 let frame=null;
 let running=false;
 let prepared=false;
-let startupError=null;
 
 function log(message){
  const line=new Date().toLocaleTimeString()+
@@ -119,7 +118,7 @@ function errorText(error){
  ].join("\n");
 }
 
-/* 全局异常捕获：避免页面静默失败 */
+/* 全局异常捕获 */
 
 window.addEventListener("error",event=>{
  log("GLOBAL ERROR | "+event.message);
@@ -190,7 +189,7 @@ async function waitForRuntime(){
  }
 
  throw new Error(
-  "等待 Runtime 超时。请检查 index.html 是否成功初始化，" +
+  "等待 Runtime 超时。请检查 index.html 是否成功初始化，"+
   "以及主程序是否显示 Runtime ready。"
  );
 }
@@ -669,16 +668,27 @@ async function prepareModules(){
  prepared=true;
 }
 
-/* Hidden States 检查 */
+/* Hidden States 检查：修复跨 iframe 类型判断 */
 
 function validateHiddenStates(
  hiddenStates,
  expectedLength
 ){
- assert(
-  hiddenStates instanceof Float32Array,
-  "最终 Hidden States 类型错误"
- );
+ const hiddenTag=Object.prototype.toString.call(hiddenStates);
+
+ const hiddenIsFloat32=
+  hiddenTag==="[object Float32Array]" &&
+  ArrayBuffer.isView(hiddenStates) &&
+  hiddenStates.BYTES_PER_ELEMENT===4;
+
+ if(!hiddenIsFloat32){
+  throw new Error(
+   "最终 Hidden States 类型错误：tag="+hiddenTag+
+   "，constructor="+(hiddenStates?.constructor?.name||"unknown")+
+   "，isView="+ArrayBuffer.isView(hiddenStates)+
+   "，byteLength="+(hiddenStates?.byteLength??"n/a")
+  );
+ }
 
  assert(
   hiddenStates.length===expectedLength,
@@ -769,8 +779,6 @@ async function run(){
   promptInput.value=prompt;
 
   log("PASS | Prompt 已连接");
-
-  /* 清除旧日志，避免混淆 */
 
   const oldMLPLog=
    doc.getElementById("dreamliteMLPLog");
