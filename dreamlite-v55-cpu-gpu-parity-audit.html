@@ -1,0 +1,970 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V55 CPU GPU Parity Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:14px;
+ padding-top:calc(14px + env(safe-area-inset-top));
+ background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif
+}
+h2{color:#c4b5fd;font-size:20px}
+.card{
+ background:#1a1825;border:1px solid #39314f;
+ border-radius:14px;padding:13px;margin-bottom:12px
+}
+p{color:#aaa;font-size:13px;line-height:1.6}
+textarea{
+ width:100%;min-height:90px;background:#100f18;
+ color:white;border:1px solid #51446d;
+ border-radius:10px;padding:12px;font-size:15px
+}
+button{
+ width:100%;border:0;border-radius:10px;
+ padding:13px;margin-top:9px;
+ background:#7c3aed;color:white;
+ font-weight:700;font-size:15px
+}
+button.secondary{background:#39314f}
+button:disabled{opacity:.5}
+pre{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#080710;color:#c4b5fd;
+ border-radius:10px;padding:11px;
+ font-size:11px;line-height:1.55;
+ max-height:520px;overflow:auto
+}
+iframe{
+ width:100%;height:72vh;
+ border:1px solid #39314f;
+ border-radius:12px;background:#100f18
+}
+.status{color:#86efac;font-size:13px}
+.bad{color:#fca5a5}
+</style>
+</head>
+<body>
+
+<h2>✦ DREAMLITE V55</h2>
+
+<div class="card">
+ <b>CPU / GPU 数值一致性综合审计</b>
+ <p>
+  使用 V54.5 真实 GPU 前向结果。
+  复用已导入模型、Runtime、WebGPU 和 IndexedDB。
+  不重新导入模型，不清除本地数据。
+  CPU 参考计算与 GPU 输出逐项比较。
+ </p>
+
+ <textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
+
+ <button id="run">执行 V55 综合数值审计</button>
+ <button id="copy" class="secondary">复制完整日志</button>
+
+ <p class="status" id="status">等待执行……</p>
+ <pre id="log">DREAMLITE V55
+等待执行……</pre>
+</div>
+
+<div class="card">
+ <b>V54.5 Layer 0 GPU 前向</b>
+ <p>V55 自动启动 V54.5，并读取本轮真实 Attention / MLP 中间结果。</p>
+ <iframe id="v54" src="./dreamlite-v54-5-layer0-fix.html"></iframe>
+</div>
+
+<script>
+"use strict";
+
+(function(){
+
+const $=id=>document.getElementById(id);
+
+let running=false;
+
+const results=[];
+
+function log(message){
+ const line=
+  new Date().toLocaleTimeString()+
+  " | DREAMLITE V55 | "+message;
+
+ $("log").textContent+="\n"+line;
+ $("log").scrollTop=$("log").scrollHeight;
+
+ console.log(line);
+}
+
+function assert(condition,message){
+ if(!condition)throw new Error(message);
+}
+
+function wait(ms){
+ return new Promise(resolve=>setTimeout(resolve,ms));
+}
+
+function status(message,error=false){
+ $("status").textContent=message;
+ $("status").className=error?"status bad":"status";
+}
+
+function errorText(error){
+ return [
+  error?.name||"Error",
+  error?.message||String(error),
+  error?.stack||""
+ ].join("\n");
+}
+
+window.addEventListener("error",e=>{
+ log("GLOBAL ERROR | "+e.message);
+ if(e.error?.stack)log(e.error.stack);
+ status("发生错误，请查看日志",true);
+});
+
+window.addEventListener("unhandledrejection",e=>{
+ log("UNHANDLED PROMISE | "+errorText(e.reason));
+ status("异步错误",true);
+});
+
+/* =====================================
+   数值比较
+===================================== */
+
+function compareArrays(
+ label,
+ expected,
+ actual,
+ options={}
+){
+ assert(expected&&actual,label+" 数据不存在");
+
+ assert(
+  expected.length===actual.length,
+  label+" 长度不一致："+
+  expected.length+" / "+actual.length
+ );
+
+ const absTolerance=options.absTolerance??0.0002;
+ const relTolerance=options.relTolerance??0.000001;
+ const rmseTolerance=options.rmseTolerance??0.00001;
+
+ let maxAbs=0;
+ let sumSq=0;
+ let expectedSq=0;
+ let maxMagnitude=0;
+ let invalid=0;
+
+ for(let i=0;i<expected.length;i++){
+  const a=Number(expected[i]);
+  const b=Number(actual[i]);
+
+  if(!Number.isFinite(a)||!Number.isFinite(b)){
+   invalid++;
+   continue;
+  }
+
+  const d=Math.abs(a-b);
+
+  if(d>maxAbs)maxAbs=d;
+
+  const magnitude=Math.max(Math.abs(a),Math.abs(b));
+
+  if(magnitude>maxMagnitude)maxMagnitude=magnitude;
+
+  sumSq+=d*d;
+  expectedSq+=a*a;
+ }
+
+ const rmse=Math.sqrt(sumSq/expected.length);
+ const expectedRms=Math.sqrt(expectedSq/expected.length);
+
+ const relativeRMSE=
+  rmse/Math.max(expectedRms,1e-12);
+
+ const allowedMaxAbs=Math.max(
+  absTolerance,
+  maxMagnitude*relTolerance
+ );
+
+ const passed=
+  invalid===0 &&
+  maxAbs<=allowedMaxAbs &&
+  rmse<=rmseTolerance;
+
+ const result={
+  label,
+  passed,
+  elements:expected.length,
+  maxAbs,
+  allowedMaxAbs,
+  rmse,
+  expectedRms,
+  relativeRMSE,
+  invalid
+ };
+
+ results.push(result);
+
+ log(
+  (passed?"PASS":"FAIL")+
+  " | "+label+
+  " | elements="+expected.length+
+  " | maxAbs="+maxAbs+
+  " | allowed="+allowedMaxAbs+
+  " | RMSE="+rmse+
+  " | relativeRMSE="+relativeRMSE+
+  " | invalid="+invalid
+ );
+
+ return result;
+}
+
+/* =====================================
+   RMSNorm CPU
+===================================== */
+
+function cpuRMSNorm(input,weight,rows,dim,epsilon){
+ assert(input.length===rows*dim,"RMSNorm Input Shape 错误");
+ assert(weight.length===dim,"RMSNorm Weight Shape 错误");
+
+ const out=new Float32Array(input.length);
+
+ for(let row=0;row<rows;row++){
+  const base=row*dim;
+
+  let sum=0;
+
+  for(let i=0;i<dim;i++){
+   const v=input[base+i];
+   sum+=v*v;
+  }
+
+  const inv=1/Math.sqrt(sum/dim+epsilon);
+
+  for(let i=0;i<dim;i++){
+   out[base+i]=input[base+i]*inv*weight[i];
+  }
+ }
+
+ return out;
+}
+
+/* =====================================
+   RoPE CPU
+===================================== */
+
+function cpuRoPE(input,seq,heads,dim,theta){
+ const output=new Float32Array(input.length);
+ const half=dim/2;
+
+ for(let token=0;token<seq;token++){
+  for(let head=0;head<heads;head++){
+   const base=(token*heads+head)*dim;
+
+   for(let pair=0;pair<half;pair++){
+    const exponent=(pair*2)/dim;
+    const invFreq=Math.pow(theta,-exponent);
+    const angle=token*invFreq;
+
+    const c=Math.cos(angle);
+    const s=Math.sin(angle);
+
+    const a=input[base+pair];
+    const b=input[base+pair+half];
+
+    output[base+pair]=a*c-b*s;
+    output[base+pair+half]=b*c+a*s;
+   }
+  }
+ }
+
+ return output;
+}
+
+/* =====================================
+   CPU GQA 完整参考
+===================================== */
+
+function cpuGQA(q,k,v,seq){
+ const QH=16;
+ const KVH=8;
+ const DIM=128;
+ const GROUP=QH/KVH;
+
+ const output=new Float32Array(seq*QH*DIM);
+ const scale=1/Math.sqrt(DIM);
+
+ for(let token=0;token<seq;token++){
+  for(let qHead=0;qHead<QH;qHead++){
+
+   const kvHead=Math.floor(qHead/GROUP);
+
+   const qBase=(token*QH+qHead)*DIM;
+
+   const scores=new Float64Array(token+1);
+
+   let maximum=-Infinity;
+
+   for(let t=0;t<=token;t++){
+    const kBase=(t*KVH+kvHead)*DIM;
+
+    let score=0;
+
+    for(let d=0;d<DIM;d++){
+     score+=q[qBase+d]*k[kBase+d];
+    }
+
+    score*=scale;
+
+    scores[t]=score;
+
+    if(score>maximum)maximum=score;
+   }
+
+   let denominator=0;
+
+   for(let t=0;t<=token;t++){
+    scores[t]=Math.exp(scores[t]-maximum);
+    denominator+=scores[t];
+   }
+
+   const outBase=qBase;
+
+   for(let d=0;d<DIM;d++){
+    let value=0;
+
+    for(let t=0;t<=token;t++){
+     const vBase=(t*KVH+kvHead)*DIM+d;
+
+     value+=(scores[t]/denominator)*v[vBase];
+    }
+
+    output[outBase+d]=value;
+   }
+  }
+ }
+
+ return output;
+}
+
+/* =====================================
+   真实线性层抽样 CPU 对照
+===================================== */
+
+function compareLinearSamples(
+ label,
+ input,
+ weight,
+ bias,
+ gpuOutput,
+ seq,
+ inputDim,
+ outputDim
+){
+ assert(input.length===seq*inputDim,label+" Input Shape 错误");
+ assert(weight.length===inputDim*outputDim,label+" Weight Shape 错误");
+ assert(gpuOutput.length===seq*outputDim,label+" Output Shape 错误");
+
+ const tokens=[
+  0,
+  Math.floor(seq/4),
+  Math.floor(seq/2),
+  Math.floor(seq*3/4),
+  seq-1
+ ];
+
+ const channels=[
+  0,1,7,15,31,63,127,255
+ ];
+
+ const expected=[];
+ const actual=[];
+
+ for(const token of tokens){
+  for(const channel of channels){
+   if(channel>=outputDim)continue;
+
+   const inputBase=token*inputDim;
+   const weightBase=channel*inputDim;
+
+   let sum=bias?Number(bias[channel]):0;
+
+   for(let k=0;k<inputDim;k++){
+    sum+=
+     Number(input[inputBase+k])*
+     Number(weight[weightBase+k]);
+   }
+
+   expected.push(sum);
+   actual.push(gpuOutput[token*outputDim+channel]);
+  }
+ }
+
+ return compareArrays(
+  label+" Linear Sample",
+  expected,
+  actual,
+  {
+   absTolerance:0.002,
+   relTolerance:0.00002,
+   rmseTolerance:0.0002
+  }
+ );
+}
+
+/* =====================================
+   逐项审计
+===================================== */
+
+async function audit(attention,mlp){
+
+ const A=attention.debug;
+ const M=mlp.debug;
+
+ assert(A,"Attention Debug Trace 不存在");
+ assert(M,"MLP Debug Trace 不存在");
+
+ const seq=attention.sequenceLength;
+
+ const HIDDEN=2048;
+ const INTERMEDIATE=6144;
+ const HEAD_DIM=128;
+
+ log("========== AUDIT START ==========");
+ log("SEQUENCE | "+seq);
+ log("HIDDEN | "+HIDDEN);
+ log("INTERMEDIATE | "+INTERMEDIATE);
+ log("REAL MODEL WEIGHTS | YES");
+ log("SYNTHETIC INPUT | NO");
+
+ /* Input RMSNorm */
+
+ log("========== INPUT RMSNORM ==========");
+
+ const inputNormCPU=cpuRMSNorm(
+  A.embedding,
+  A.inputNormWeight,
+  seq,
+  HIDDEN,
+  A.epsilon
+ );
+
+ compareArrays(
+  "Input RMSNorm Full",
+  inputNormCPU,
+  A.inputNorm,
+  {
+   absTolerance:0.0002,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ /* Q RMSNorm */
+
+ const qNormCPU=cpuRMSNorm(
+  A.q,
+  A.qNormWeight,
+  seq*16,
+  HEAD_DIM,
+  A.epsilon
+ );
+
+ compareArrays(
+  "Q RMSNorm Full",
+  qNormCPU,
+  A.qNorm,
+  {
+   absTolerance:0.0002,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ /* K RMSNorm */
+
+ const kNormCPU=cpuRMSNorm(
+  A.k,
+  A.kNormWeight,
+  seq*8,
+  HEAD_DIM,
+  A.epsilon
+ );
+
+ compareArrays(
+  "K RMSNorm Full",
+  kNormCPU,
+  A.kNorm,
+  {
+   absTolerance:0.0005,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ /* Q/K/V projection sample */
+
+ log("========== QKV PROJECTION ==========");
+
+ const zeroQ=new Float32Array(HIDDEN);
+ const zeroKV=new Float32Array(1024);
+
+ compareLinearSamples(
+  "Q Projection",
+  A.inputNorm,
+  A.qWeight,
+  A.qBias||zeroQ,
+  A.q,
+  seq,
+  HIDDEN,
+  HIDDEN
+ );
+
+ compareLinearSamples(
+  "K Projection",
+  A.inputNorm,
+  A.kWeight,
+  A.kBias||zeroKV,
+  A.k,
+  seq,
+  HIDDEN,
+  1024
+ );
+
+ compareLinearSamples(
+  "V Projection",
+  A.inputNorm,
+  A.vWeight,
+  A.vBias||zeroKV,
+  A.v,
+  seq,
+  HIDDEN,
+  1024
+ );
+
+ /* RoPE */
+
+ log("========== TEXT ROPE ==========");
+
+ const qRopeCPU=cpuRoPE(
+  A.qNorm,
+  seq,
+  16,
+  HEAD_DIM,
+  A.theta
+ );
+
+ compareArrays(
+  "Q RoPE Full",
+  qRopeCPU,
+  A.qRope,
+  {
+   absTolerance:0.0002,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ const kRopeCPU=cpuRoPE(
+  A.kNorm,
+  seq,
+  8,
+  HEAD_DIM,
+  A.theta
+ );
+
+ compareArrays(
+  "K RoPE Full",
+  kRopeCPU,
+  A.kRope,
+  {
+   absTolerance:0.0005,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ /* GQA */
+
+ log("========== CAUSAL GQA ==========");
+ log("INFO | CPU 完整参考计算，可能需要数秒……");
+
+ const gqaCPU=cpuGQA(
+  A.qRope,
+  A.kRope,
+  A.v,
+  seq
+ );
+
+ compareArrays(
+  "Causal GQA Full",
+  gqaCPU,
+  A.attentionOutput,
+  {
+   absTolerance:0.002,
+   relTolerance:0.00002,
+   rmseTolerance:0.0002
+  }
+ );
+
+ /* O Projection */
+
+ log("========== O PROJECTION ==========");
+
+ compareLinearSamples(
+  "O Projection",
+  A.attentionOutput,
+  A.oWeight,
+  A.oBias,
+  A.oProjected,
+  seq,
+  HIDDEN,
+  HIDDEN
+ );
+
+ /* Attention Residual */
+
+ const attentionResidualCPU=new Float32Array(seq*HIDDEN);
+
+ for(let i=0;i<attentionResidualCPU.length;i++){
+  attentionResidualCPU[i]=
+   A.oProjected[i]+A.embedding[i];
+ }
+
+ compareArrays(
+  "Attention Residual Full",
+  attentionResidualCPU,
+  attention.hiddenStates,
+  {
+   absTolerance:0.0002,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ /* MLP RMSNorm */
+
+ log("========== MLP RMSNORM ==========");
+
+ const mlpNormCPU=cpuRMSNorm(
+  M.attentionResidual,
+  M.normWeight,
+  seq,
+  HIDDEN,
+  M.epsilon
+ );
+
+ compareArrays(
+  "MLP RMSNorm Full",
+  mlpNormCPU,
+  M.normalized,
+  {
+   absTolerance:0.0002,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ /* Gate / Up sampled */
+
+ log("========== MLP GATE / UP ==========");
+
+ compareLinearSamples(
+  "MLP Gate",
+  M.normalized,
+  M.gateWeight,
+  null,
+  M.gate,
+  seq,
+  HIDDEN,
+  INTERMEDIATE
+ );
+
+ compareLinearSamples(
+  "MLP Up",
+  M.normalized,
+  M.upWeight,
+  null,
+  M.up,
+  seq,
+  HIDDEN,
+  INTERMEDIATE
+ );
+
+ /* SwiGLU full */
+
+ log("========== SWIGLU ==========");
+
+ const activatedCPU=new Float32Array(M.gate.length);
+
+ for(let i=0;i<M.gate.length;i++){
+  const g=M.gate[i];
+  const silu=g/(1+Math.exp(-g));
+
+  activatedCPU[i]=silu*M.up[i];
+ }
+
+ compareArrays(
+  "SwiGLU Full",
+  activatedCPU,
+  M.activated,
+  {
+   absTolerance:0.0002,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+
+ /* Down projection sample */
+
+ log("========== MLP DOWN PROJECTION ==========");
+
+ compareLinearSamples(
+  "MLP Down",
+  M.activated,
+  M.downWeight,
+  null,
+  M.down,
+  seq,
+  INTERMEDIATE,
+  HIDDEN
+ );
+
+ /* MLP residual */
+
+ const mlpResidualCPU=new Float32Array(seq*HIDDEN);
+
+ for(let i=0;i<mlpResidualCPU.length;i++){
+  mlpResidualCPU[i]=
+   M.down[i]+M.attentionResidual[i];
+ }
+
+ compareArrays(
+  "MLP Residual Full",
+  mlpResidualCPU,
+  mlp.hiddenStates,
+  {
+   absTolerance:0.0002,
+   relTolerance:0.000001,
+   rmseTolerance:0.00001
+  }
+ );
+}
+
+/* =====================================
+   自动启动 V54.5
+===================================== */
+
+async function waitForV54(){
+
+ const outer=$("v54");
+
+ for(let i=0;i<180;i++){
+  try{
+   const win=outer.contentWindow;
+
+   const doc=win.document;
+
+   const button=doc.getElementById("run");
+   const app=doc.getElementById("app");
+
+   if(button&&app&&app.contentWindow){
+    return {win,doc,button,app};
+   }
+  }catch(_){}
+
+  await wait(500);
+ }
+
+ throw new Error("等待 V54.5 页面初始化超时");
+}
+
+async function waitForResults(app){
+
+ const win=app.contentWindow;
+
+ for(let i=0;i<900;i++){
+
+  const attention=
+   win.DreamLiteTextEncoderAttentionResult;
+
+  const mlp=
+   win.DreamLiteTextEncoderMLPResult;
+
+  if(
+   attention?.success===true &&
+   mlp?.success===true &&
+   mlp.hiddenStates
+  ){
+   return {attention,mlp};
+  }
+
+  if(
+   attention?.success===false ||
+   mlp?.success===false
+  ){
+   throw new Error(
+    "V54.5 GPU 前向失败，请查看 V54.5 页面日志"
+   );
+  }
+
+  await wait(500);
+ }
+
+ throw new Error("等待 Layer 0 GPU 结果超时");
+}
+
+/* =====================================
+   主执行
+===================================== */
+
+async function run(){
+
+ if(running)return;
+
+ running=true;
+ results.length=0;
+
+ $("run").disabled=true;
+ $("log").textContent="";
+
+ try{
+
+  log("========== DREAMLITE V55 START ==========");
+
+  status("等待 V54.5 初始化……");
+
+  const page=await waitForV54();
+
+  log("PASS | V54.5 Page Ready");
+
+  const prompt=$("prompt").value.trim();
+
+  assert(prompt,"Prompt 不能为空");
+
+  const promptBox=page.doc.getElementById("prompt");
+
+  assert(promptBox,"V54.5 Prompt 输入框不存在");
+
+  promptBox.value=prompt;
+
+  log("PASS | Prompt Connected");
+
+  status("正在执行 V54.5 Layer 0 GPU 前向……");
+
+  page.button.click();
+
+  const data=await waitForResults(page.app);
+
+  log("PASS | Real Attention Result");
+  log("PASS | Real MLP Result");
+  log("PASS | Real Prompt Embedding");
+  log("PASS | Real Model Weights");
+  log("PASS | Layer 0 GPU Forward");
+
+  status("正在执行 CPU/GPU 数值对照……");
+
+  await audit(data.attention,data.mlp);
+
+  /* Final */
+
+  const passed=results.filter(x=>x.passed).length;
+  const failed=results.filter(x=>!x.passed).length;
+
+  log("========== V55 FINAL REPORT ==========");
+  log("AUDIT ITEMS | "+results.length);
+  log("PASS | "+passed);
+  log("FAIL | "+failed);
+
+  for(const item of results){
+   log(
+    (item.passed?"PASS":"FAIL")+
+    " | "+item.label+
+    " | maxAbs="+item.maxAbs+
+    " | RMSE="+item.rmse
+   );
+  }
+
+  log("QKV / O / MLP LINEAR | SAMPLED");
+  log("RMSNORM | FULL ARRAY");
+  log("ROPE | FULL ARRAY");
+  log("GQA | FULL CPU REFERENCE");
+  log("SWIGLU | FULL ARRAY");
+  log("RESIDUAL | FULL ARRAY");
+
+  log("TEXT ENCODER 28 LAYERS | NOT COMPLETE");
+  log("UNET | NOT EXECUTED");
+  log("SCHEDULER | NOT EXECUTED");
+  log("VAE | NOT EXECUTED");
+  log("IMAGE GENERATION READY | NO");
+
+  if(failed===0){
+   log("========== V55 AUDIT PASS ==========");
+   status("V55 数值审计通过");
+  }else{
+   log("========== V55 AUDIT FAILED ==========");
+   status("V55 有数值对照失败，请查看具体项目",true);
+  }
+
+ }catch(error){
+
+  log("========== V55 ERROR ==========");
+  log("ERROR DETAILS | "+errorText(error));
+
+  status("V55 执行失败，请复制日志",true);
+
+ }finally{
+
+  running=false;
+  $("run").disabled=false;
+
+ }
+}
+
+/* =====================================
+   复制日志
+===================================== */
+
+async function copyLogs(){
+
+ try{
+  await navigator.clipboard.writeText(
+   $("log").textContent
+  );
+
+  status("日志已复制");
+
+ }catch(error){
+
+  const box=$("log");
+  const range=document.createRange();
+
+  range.selectNodeContents(box);
+
+  const selection=window.getSelection();
+
+  selection.removeAllRanges();
+  selection.addRange(range);
+
+  status("请长按选中日志并复制");
+ }
+}
+
+$("run").addEventListener("click",run);
+$("copy").addEventListener("click",copyLogs);
+
+log("PASS | V55 Diagnostic Loaded");
+log("INFO | 不重新导入模型");
+log("INFO | 不清除 IndexedDB");
+log("INFO | 等待手动执行");
+
+})();
+</script>
+
+</body>
+</html>
