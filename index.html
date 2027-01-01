@@ -247,7 +247,7 @@ padding:11px 15px
 .studio-bottom .spacer{flex:1}
 #studioImport{display:none}
 
-/* GPU 控制区：放在图片创作内容最下方 */
+/* GPU 控制区 */
 #dreamliteGpuSection{
 margin-top:16px;
 padding-top:12px;
@@ -258,19 +258,14 @@ font-size:15px;
 color:#c4b5fd;
 margin:0 0 10px
 }
-#dreamliteGpuSection .card{
-margin-bottom:12px
-}
+#dreamliteGpuSection .card{margin-bottom:12px}
 
 @media(max-width:900px){
 .studio-shell{
 grid-template-columns:1fr;
 min-height:0
 }
-.studio-stage{
-order:1;
-padding:7px
-}
+.studio-stage{order:1;padding:7px}
 .studio-tools{
 order:2;
 flex-direction:row;
@@ -445,14 +440,12 @@ DreamLite 本地推理引擎尚在接通阶段。
 </div>
 </div>
 
-<!-- 四个 GPU 按钮统一放在最下方 -->
 <div id="dreamliteGpuSection">
 
 <h3 id="dreamliteGpuSectionTitle">
 DreamLite GPU 顺序执行区
 </h3>
 
-<!-- Layer 1 GPU 执行控制台 -->
 <div class="card" id="dreamliteLayer1QuickCard"
 style="border-color:#7c3aed">
 
@@ -1325,12 +1318,10 @@ error
 <!-- DreamLite Text Encoder QKV GPU V0.1 -->
 <script src="./engine/dreamlite-text-encoder-qkv.js?v=0.1.0"></script>
 
-<!-- DreamLite Text Encoder Attention GPU V0.2.1 -->
-<!-- V55 Debug Trace: Attention GPU V0.2.2 -->
+<!-- DreamLite Text Encoder Attention GPU V0.2.2 -->
 <script src="./engine/dreamlite-text-encoder-attention.js?v=0.2.2"></script>
 
-<!-- DreamLite Text Encoder MLP GPU V0.1.0 -->
-<!-- V55 Debug Trace: MLP GPU V0.1.2 -->
+<!-- DreamLite Text Encoder MLP GPU V0.1.2 -->
 <script src="./engine/dreamlite-text-encoder-mlp.js?v=0.1.2"></script>
 
 <!-- DreamLite Layer 0 Attention -> MLP Sequential Controller V1.0.0 -->
@@ -1409,6 +1400,9 @@ boot();
 
 <!-- DreamLite Transformer Layers 2-27 Numerical Parity Audit V1.0.0 -->
 <script src="./engine/dreamlite-text-encoder-layers-2-27-parity.js?v=1.0.0"></script>
+
+<!-- DreamLite Text Encoder Full Audit V1.0.0 -->
+<script src="./engine/dreamlite-text-encoder-full-audit.js?v=1.0.0"></script>
 
 </body>
 </html>
