@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V51 Prompt Conditioning Audit</title>
+<style>
+:root{
+ --bg:#100f18;
+ --panel:#1c1a29;
+ --pink:#ff83bd;
+ --violet:#a78bfa;
+ --green:#54e6a5;
+ --red:#ff667e;
+ --text:#f5f1fa;
+ --muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;
+ padding:18px 16px 40px;
+ background:var(--bg);
+ color:var(--text);
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:16px}
+.panel{
+ background:var(--panel);
+ border:1px solid #393348;
+ border-radius:14px;
+ padding:15px;
+ margin:14px 0;
+}
+.hint{
+ font-size:13px;
+ color:var(--muted);
+ line-height:1.8;
+}
+.status,#log{
+ background:#090811;
+ padding:12px;
+ border-radius:9px;
+ font-size:12px;
+ line-height:1.7;
+ overflow-wrap:anywhere;
+}
+#log{
+ white-space:pre-wrap;
+ font-family:monospace;
+ max-height:65vh;
+ overflow:auto;
+}
+button{
+ width:100%;
+ padding:14px;
+ margin-top:12px;
+ border:0;
+ border-radius:10px;
+ background:var(--violet);
+ color:#171321;
+ font-weight:bold;
+ font-size:15px;
+}
+button:disabled{opacity:.45}
+input,textarea{
+ width:100%;
+ padding:12px;
+ margin-top:8px;
+ border-radius:9px;
+ border:1px solid #514765;
+ background:#292536;
+ color:white;
+ font-size:14px;
+}
+textarea{min-height:90px;resize:vertical}
+#progress{
+ height:10px;
+ background:#090811;
+ border-radius:20px;
+ overflow:hidden;
+}
+#bar{
+ height:100%;
+ width:0;
+ background:linear-gradient(90deg,#a78bfa,#ff83bd);
+}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V51</h1>
+
+<div class="hint">
+真实 Prompt Conditioning 接口审计<br>
+核实 Qwen3-VL Chat Template<br>
+核实 UNet encoder_hid_proj.1 归一化结构<br>
+检查 Text Encoder 与 UNet 条件维度<br>
+读取已导入模型，不修改模型权重和 IndexedDB
+</div>
+
+<div class="panel">
+<h2>测试 Prompt</h2>
+<textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
+</div>
+
+<div class="panel">
+<h2>运行状态</h2>
+<div id="status" class="status">等待启动</div>
+<div id="progress" style="margin-top:12px">
+<div id="bar"></div>
+</div>
+<button id="run">开始 V51 综合审计</button>
+</div>
+
+<div class="panel">
+<h2>完整诊断日志</h2>
+<div id="log">等待运行……</div>
+<button id="copy">复制完整日志</button>
+</div>
+
+<div class="panel">
+<h2>最终审计结果</h2>
+<div id="result" class="status">尚未运行</div>
+</div>
+
+<script type="module">
+
+import {
+ WebGPURuntime
+} from "./engine/webgpu-runtime.js?v=18.0.0";
+
+const $=id=>document.getElementById(id);
+
+let runtime=null;
+let busy=false;
+let lines=[];
+
+function log(s){
+ const line=new Date().toLocaleTimeString()+" | "+s;
+ lines.push(line);
+ $("log").textContent=lines.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log("[V51]",s);
+}
+
+function check(v,m){
+ if(!v)throw new Error(m);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("status").textContent=s;
+}
+
+function shapeText(s){
+ return Array.isArray(s)?s.join("×"):"?";
+}
+
+function tensorCount(shape){
+ if(!Array.isArray(shape))return 0;
+ return shape.reduce((a,b)=>a*b,1);
+}
+
+function shortValue(v,max=500){
+ if(typeof v==="string"){
+  return v.length>max?
+   v.slice(0,max)+"...(截断)":
+   v;
+ }
+ return JSON.stringify(v);
+}
+
+async function readJSON(path){
+ const file=runtime.findFile(path);
+
+ if(!file){
+  log("CONFIG MISSING | "+path);
+  return null;
+ }
+
+ const reader=runtime.getReader(file);
+ const size=reader.size;
+
+ check(
+  size>0&&size<=20*1024*1024,
+  "配置文件大小异常："+path
+ );
+
+ const bytes=await reader.read(0,size);
+ const json=JSON.parse(
+  new TextDecoder().decode(bytes)
+ );
+
+ log("PASS | CONFIG | "+path+" | bytes="+size);
+
+ return json;
+}
+
+async function readHeader(path){
+ const file=runtime.findFile(path);
+
+ check(file,"找不到模型文件："+path);
+
+ const model=await runtime.readHeader(path);
+
+ log(
+  "PASS | HEADER | "+path+
+  " | tensors="+model.tensorCount
+ );
+
+ return model.header;
+}
+
+function getTensor(header,name){
+ return header[name]||null;
+}
+
+function inspectTextConfig(config){
+ log("========== TEXT ENCODER CONFIG ==========");
+
+ if(!config){
+  log("FAIL | Text Encoder config missing");
+  return;
+ }
+
+ const c=config.text_config||config;
+
+ const fields=[
+  "model_type",
+  "hidden_size",
+  "num_hidden_layers",
+  "num_attention_heads",
+  "num_key_value_heads",
+  "head_dim",
+  "intermediate_size",
+  "hidden_act",
+  "rms_norm_eps",
+  "rope_theta",
+  "rope_scaling",
+  "vocab_size",
+  "tie_word_embeddings"
+ ];
+
+ for(const key of fields){
+  log(
+   "TEXT CONFIG | "+key+" | "+
+   shortValue(c[key],1200)
+  );
+ }
+
+ if(c.hidden_size===2048&&
+    c.num_hidden_layers===28){
+  log("PASS | Text Encoder 28-layer architecture");
+ }else{
+  log("WARN | Text Encoder architecture differs from expected");
+ }
+}
+
+function inspectUNetConfig(config){
+ log("========== UNET CONFIG ==========");
+
+ if(!config){
+  log("FAIL | UNet config missing");
+  return;
+ }
+
+ const fields=[
+  "_class_name",
+  "cross_attention_dim",
+  "encoder_hid_dim",
+  "encoder_hid_dim_type",
+  "addition_embed_type",
+  "addition_embed_type_num_heads",
+  "projection_class_embeddings_input_dim",
+  "time_cond_proj_dim",
+  "block_out_channels",
+  "attention_head_dim",
+  "num_attention_heads",
+  "num_kv_heads",
+  "qk_norm",
+  "norm_type",
+  "norm_num_groups",
+  "center_input_sample"
+ ];
+
+ for(const key of fields){
+  log(
+   "UNET CONFIG | "+key+" | "+
+   shortValue(config[key],1200)
+  );
+ }
+
+ const cross=config.cross_attention_dim;
+
+ if(cross===2304){
+  log("PASS | UNet Cross Attention dimension = 2304");
+ }else{
+  log("WARN | Cross Attention dimension="+
+   JSON.stringify(cross));
+ }
+}
+
+function inspectTokenizerConfig(config){
+ log("========== TOKENIZER CONFIG ==========");
+
+ if(!config){
+  log("FAIL | tokenizer_config.json missing");
+  return;
+ }
+
+ const fields=[
+  "tokenizer_class",
+  "model_max_length",
+  "padding_side",
+  "truncation_side",
+  "add_bos_token",
+  "add_eos_token",
+  "bos_token",
+  "eos_token",
+  "pad_token",
+  "unk_token",
+  "chat_template"
+ ];
+
+ for(const key of fields){
+  const value=config[key];
+
+  if(key==="chat_template"){
+   if(Array.isArray(value)){
+    log("CHAT TEMPLATE COUNT | "+value.length);
+
+    value.forEach((item,i)=>{
+     log(
+      "CHAT TEMPLATE "+i+
+      " | name="+(item.name||"unnamed")
+     );
+
+     log(
+      "CHAT TEMPLATE BODY "+i+
+      " | "+shortValue(item.template,4000)
+     );
+    });
+   }else if(typeof value==="string"){
+    log("CHAT TEMPLATE | PRESENT");
+    log("CHAT TEMPLATE BODY | "+
+     shortValue(value,8000));
+   }else{
+    log("CHAT TEMPLATE | MISSING");
+   }
+  }else{
+   log("TOKENIZER CONFIG | "+key+" | "+
+    shortValue(value,1000));
+  }
+ }
+
+ if(config.chat_template){
+  log("PASS | Chat Template exists");
+ }else{
+  log("WARN | Chat Template not found in tokenizer_config");
+ }
+}
+
+function inspectProjection(header){
+ log("========== CONDITIONING PROJECTION ==========");
+
+ const names=[
+  "encoder_hid_proj.0.weight",
+  "encoder_hid_proj.0.bias",
+  "encoder_hid_proj.1.weight",
+  "encoder_hid_proj.1.bias"
+ ];
+
+ const found={};
+
+ for(const name of names){
+  const t=getTensor(header,name);
+  found[name]=t;
+
+  if(t){
+   log(
+    "PASS | "+name+
+    " | shape="+shapeText(t.shape)+
+    " | dtype="+t.dtype+
+    " | elements="+tensorCount(t.shape)
+   );
+  }else{
+   log("NOT FOUND | "+name);
+  }
+ }
+
+ const weight=found["encoder_hid_proj.0.weight"];
+ const bias=found["encoder_hid_proj.0.bias"];
+ const norm=found["encoder_hid_proj.1.weight"];
+ const normBias=found["encoder_hid_proj.1.bias"];
+
+ if(weight&&
+    shapeText(weight.shape)==="2304×2048"){
+  log("PASS | Projection matrix shape [2304,2048]");
+ }else{
+  log("FAIL | Projection matrix shape mismatch");
+ }
+
+ if(bias&&shapeText(bias.shape)==="2304"){
+  log("PASS | Projection bias shape [2304]");
+ }else{
+  log("WARN | Projection bias missing or mismatched");
+ }
+
+ if(norm&&shapeText(norm.shape)==="2304"){
+  log("PASS | Second projection stage has 2304 scale parameters");
+ }else{
+  log("WARN | Second projection stage scale missing");
+ }
+
+ if(normBias){
+  log("INFO | Second stage bias exists");
+ }else{
+  log("INFO | Second stage bias tensor not found");
+ }
+
+ log("========== NORMALIZATION VERDICT ==========");
+
+ if(norm&&!normBias){
+  log(
+   "INFO | Scale-only normalization candidate"
+  );
+  log(
+   "WARN | RMSNorm vs bias-free LayerNorm cannot be distinguished by weight shape alone"
+  );
+ }else if(norm&&normBias){
+  log(
+   "INFO | Affine normalization candidate with scale and bias"
+  );
+ }else{
+  log(
+   "WARN | Second-stage normalization structure incomplete"
+  );
+ }
+
+ return {weight,bias,norm,normBias};
+}
+
+function inspectCrossAttention(header){
+ log("========== CROSS ATTENTION ==========");
+
+ const names=Object.keys(header);
+
+ const kv=names.filter(name=>
+  /attentions\.\d+\.transformer_blocks\.\d+\.attn2\.to_[kv]\.weight$/.test(name)
+ );
+
+ const dims={};
+
+ for(const name of kv){
+  const t=header[name];
+  const shape=shapeText(t.shape);
+
+  dims[shape]=(dims[shape]||0)+1;
+ }
+
+ for(const [shape,count] of Object.entries(dims)){
+  log(
+   "CROSS KV DIMENSION | "+shape+
+   " | count="+count
+  );
+ }
+
+ if(dims["64×2304"]===72){
+  log("PASS | 72 Cross Attention K/V matrices use [64,2304]");
+ }else{
+  log("WARN | Cross Attention K/V dimensions differ");
+ }
+
+ return {kv,dims};
+}
+
+function inspectTextHeader(header){
+ log("========== TEXT ENCODER HEADER ==========");
+
+ const names=Object.keys(header).filter(
+  k=>k!=="__metadata__"
+ );
+
+ log("TEXT TENSOR COUNT | "+names.length);
+
+ const selected=names.filter(name=>
+  /embed_tokens\.weight$/.test(name)||
+  /language_model\.norm\.weight$/.test(name)||
+  /layers\.(0|27)\./.test(name)
+ );
+
+ for(const name of selected){
+  const t=header[name];
+
+  log(
+   "TEXT TENSOR | "+name+
+   " | "+shapeText(t.shape)+
+   " | "+t.dtype
+  );
+ }
+
+ const embedding=names.find(name=>
+  /model\.language_model\.embed_tokens\.weight$/.test(name)
+ );
+
+ const finalNorm=names.find(name=>
+  /model\.language_model\.norm\.weight$/.test(name)
+ );
+
+ if(embedding){
+  log("PASS | Token Embedding tensor found");
+ }else{
+  log("FAIL | Token Embedding tensor missing");
+ }
+
+ if(finalNorm){
+  log("PASS | Final Text Encoder Norm tensor found");
+ }else{
+  log("FAIL | Final Text Encoder Norm tensor missing");
+ }
+
+ return {names,embedding,finalNorm};
+}
+
+async function run(){
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+ $("log").textContent="";
+ $("result").textContent="正在审计……";
+ lines=[];
+
+ try{
+  log("========== DREAMLITE V51 ==========");
+  log("START | Prompt Conditioning Interface Audit");
+
+  check(window.isSecureContext,
+   "需要 HTTPS 或 localhost");
+
+  check(navigator.gpu,
+   "当前环境没有 WebGPU");
+
+  check(window.indexedDB,
+   "IndexedDB 不可用");
+
+  log("PASS | Secure Context / WebGPU / IndexedDB");
+
+  progress(5,"初始化现有 Runtime");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  check(init.success,"Runtime 初始化失败");
+
+  log("PASS | Existing Runtime");
+  log("MODEL FILES | "+init.files);
+  log("MODEL CHUNKS | "+init.chunks);
+  log("GPU maxBufferSize | "+init.limits.maxBufferSize);
+  log("GPU maxStorageBufferBindingSize | "+
+   init.limits.maxStorageBufferBindingSize);
+
+  window.DreamLiteLocal={
+   runtime:{
+    status:"ready",
+    findFile:p=>runtime.findFile(p),
+    getReader:f=>runtime.getReader(f)
+   }
+  };
+
+  progress(20,"读取模型配置");
+
+  const [
+   textConfig,
+   unetConfig,
+   tokenizerConfig
+  ]=await Promise.all([
+   readJSON("text_encoder/config.json"),
+   readJSON("unet/config.json"),
+   readJSON("tokenizer/tokenizer_config.json")
+  ]);
+
+  inspectTextConfig(textConfig);
+  inspectUNetConfig(unetConfig);
+  inspectTokenizerConfig(tokenizerConfig);
+
+  progress(45,"读取 Text Encoder 权重结构");
+
+  const textHeader=await readHeader(
+   "text_encoder/model.safetensors"
+  );
+
+  const textAudit=inspectTextHeader(textHeader);
+
+  progress(65,"读取 UNet 权重结构");
+
+  const unetHeader=await readHeader(
+   "unet/diffusion_pytorch_model.safetensors"
+  );
+
+  const projection=inspectProjection(unetHeader);
+  const cross=inspectCrossAttention(unetHeader);
+
+  progress(85,"核对 Prompt 接口");
+
+  const prompt=$("prompt").value.trim();
+
+  check(prompt.length>0,"Prompt 不能为空");
+
+  log("========== PROMPT ==========");
+  log("PROMPT TEXT | "+prompt);
+  log("PROMPT CHARACTERS | "+prompt.length);
+
+  if(tokenizerConfig?.chat_template){
+   log("PASS | Chat Template metadata available");
+  }else{
+   log("WARN | No Chat Template metadata found");
+  }
+
+  log(
+   "INFO | This audit does not assume plain tokenizer output equals model input"
+  );
+
+  log(
+   "INFO | Chat Template application has not been executed in this audit"
+  );
+
+  progress(95,"生成审计结论");
+
+  const textDim=
+   textConfig?.text_config?.hidden_size||
+   textConfig?.hidden_size;
+
+  const crossDim=unetConfig?.cross_attention_dim;
+
+  log("========== INTERFACE VERDICT ==========");
+
+  log("TEXT HIDDEN DIM | "+textDim);
+  log("UNET CROSS DIM | "+crossDim);
+
+  if(textDim===2048&&crossDim===2304){
+   log("PASS | 2048 → 2304 interface dimensions identified");
+  }else{
+   log("WARN | Interface dimensions require review");
+  }
+
+  if(projection.weight&&projection.norm){
+   log("PASS | Real trained projection and second-stage scale exist");
+  }else{
+   log("FAIL | Conditioning projection incomplete");
+  }
+
+  if(textAudit.embedding&&textAudit.finalNorm){
+   log("PASS | Text Encoder embedding and final norm located");
+  }
+
+  if(cross.dims["64×2304"]===72){
+   log("PASS | Cross Attention K/V dimensions match projected context");
+  }
+
+  log("========== NOT EXECUTED ==========");
+  log("REAL TOKENIZATION | NOT EXECUTED");
+  log("CHAT TEMPLATE APPLICATION | NOT EXECUTED");
+  log("28-LAYER TEXT ENCODER | NOT EXECUTED");
+  log("REAL CONDITIONING PROJECTION FORWARD | NOT EXECUTED");
+  log("FULL UNET FORWARD | NOT EXECUTED");
+  log("IMAGE GENERATION | NOT EXECUTED");
+
+  log("INFO | Model weights unchanged");
+  log("INFO | IndexedDB unchanged");
+
+  $("result").textContent=
+   "V51 审计完成。请根据日志核对配置字段、Chat Template、投影层和 Cross-Attention 结构。";
+
+  progress(100,"V51 审计完成");
+
+  log("FINAL STATUS | PASS WITH REVIEW ITEMS");
+
+ }catch(e){
+  log("========== V51 ERROR ==========");
+  log("FAIL | "+e.message);
+  log("STACK | "+(e.stack||"No stack"));
+
+  $("result").textContent=
+   "V51 执行失败："+e.message;
+
+  progress(100,"执行失败");
+
+ }finally{
+  $("run").disabled=false;
+  busy=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   lines.join("\n")
+  );
+  $("status").textContent="日志已复制";
+ }catch(e){
+  $("status").textContent="复制失败："+e.message;
+ }
+});
+
+</script>
+</body>
+</html>
