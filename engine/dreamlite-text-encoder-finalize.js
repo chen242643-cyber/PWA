@@ -1,15 +1,19 @@
 /**
  * DreamLite Text Encoder Final Norm GPU
- * V1.0.0
+ * V1.0.1
  *
- * Reuse existing Runtime, GPU and IndexedDB.
- * No model re-import.
+ * Fix:
+ * 1. Reliable card installation.
+ * 2. No fragile HTML template interpolation.
+ * 3. Explicit Final Norm GPU button.
+ * 4. Reuse existing Runtime / GPU / IndexedDB.
+ * 5. Never clear existing Layer checkpoints.
  */
 
 (() => {
 "use strict";
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const DB_NAME = "dreamlite-layer-state-v1";
 const STORE = "states";
 const MODEL_PATH = "text_encoder/model.safetensors";
@@ -19,28 +23,33 @@ let running = false;
 
 const $ = id => document.getElementById(id);
 
-function assert(v, m) {
-    if (!v) throw new Error(m);
+function assert(value, message) {
+    if (!value) throw new Error(message);
 }
 
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | FINAL NORM GPU | " + message;
+        " | FINAL NORM GPU V" + VERSION +
+        " | " + message;
 
     console.log("[DreamLite Final Norm]", line);
 
     const box = $("dreamliteFinalNormLog");
 
     if (box) {
-        box.textContent += "\n" + line;
+        box.textContent +=
+            (box.textContent ? "\n" : "") + line;
+
         box.scrollTop = box.scrollHeight;
     }
 }
 
 function decodeBF16(raw) {
-    assert(raw.byteLength % 2 === 0,
-        "BF16 字节长度错误");
+    assert(
+        raw.byteLength % 2 === 0,
+        "BF16 字节长度错误"
+    );
 
     const view = new DataView(
         raw.buffer,
@@ -65,11 +74,13 @@ function openDB() {
     return new Promise((resolve, reject) => {
         const request = indexedDB.open(DB_NAME, 1);
 
-        request.onsuccess = () =>
+        request.onsuccess = () => {
             resolve(request.result);
+        };
 
-        request.onerror = () =>
+        request.onerror = () => {
             reject(request.error);
+        };
     });
 }
 
@@ -83,11 +94,13 @@ async function readRecord(key) {
             const request =
                 tx.objectStore(STORE).get(key);
 
-            request.onsuccess = () =>
+            request.onsuccess = () => {
                 resolve(request.result || null);
+            };
 
-            request.onerror = () =>
+            request.onerror = () => {
                 reject(request.error);
+            };
         });
     } finally {
         db.close();
@@ -105,11 +118,13 @@ async function saveRecord(record) {
 
             tx.oncomplete = resolve;
 
-            tx.onerror = () =>
+            tx.onerror = () => {
                 reject(tx.error);
+            };
 
-            tx.onabort = () =>
+            tx.onabort = () => {
                 reject(tx.error);
+            };
         });
     } finally {
         db.close();
@@ -167,9 +182,7 @@ function findFinalNorm(header) {
         return { name, item };
     }
 
-    throw new Error(
-        "找不到 Final Norm 权重"
-    );
+    throw new Error("找不到 Final Norm 权重");
 }
 
 async function readFinalWeight(model, name, item) {
@@ -238,7 +251,6 @@ function createBuffer(device, data, usage, label) {
 }
 
 const SHADER = `
-
 struct Params {
     seq: u32,
     hidden: u32,
@@ -297,7 +309,6 @@ fn main(
             * normWeight[i];
     }
 }
-
 `;
 
 async function runGPU(
@@ -662,8 +673,10 @@ async function run() {
         return window.DreamLiteTextEncoderFinalResult;
 
     } catch (error) {
-        log("ERROR | " +
-            (error.stack || error.message || String(error)));
+        log(
+            "ERROR | " +
+            (error.stack || error.message || String(error))
+        );
 
         window.DreamLiteTextEncoderFinalResult = {
             success: false,
@@ -680,65 +693,78 @@ async function run() {
     }
 }
 
-function install() {
-    if ($("dreamliteFinalNormCard")) return true;
+/* =====================================
+   FINAL NORM CARD
+===================================== */
 
-    const target = $("tab-image");
-
-    if (!target) return false;
-
+function createCard() {
     const card = document.createElement("section");
 
     card.id = "dreamliteFinalNormCard";
     card.className = "card";
+    card.style.borderColor = "#7c3aed";
 
-    card.innerHTML = \`
-        <h3 style="color:#93c5fd">
-            Text Encoder Final Norm GPU V\${VERSION}
-        </h3>
+    const title = document.createElement("h3");
+    title.textContent =
+        "Text Encoder Final Norm GPU V" + VERSION;
+    title.style.color = "#93c5fd";
+    title.style.margin = "0 0 10px";
 
-        <p class="hint">
-            读取 Layer 27 检查点，
-            执行真实 Final RMSNorm，
-            保存最终文本隐藏状态。
-            不重新导入模型。
-        </p>
+    const description = document.createElement("p");
+    description.className = "hint";
+    description.textContent =
+        "读取 Layer 27 已保存检查点，执行真实 Final RMSNorm GPU 前向，并将 text-final 输出保存到 IndexedDB。不重新导入模型，不清除已有检查点。";
 
-        <button
-            id="dreamliteFinalNormRun"
-            type="button"
-            style="width:100%">
-            执行 Text Encoder Final Norm
-        </button>
+    const button = document.createElement("button");
+    button.id = "dreamliteFinalNormRun";
+    button.type = "button";
+    button.textContent = "执行 Text Encoder Final Norm";
+    button.style.width = "100%";
+    button.style.background = "#166534";
 
-        <pre
-            id="dreamliteFinalNormLog"
-            style="
-                white-space:pre-wrap;
-                overflow-wrap:anywhere;
-                background:#080d18;
-                color:#d1d5db;
-                padding:10px;
-                border-radius:10px;
-                max-height:420px;
-                overflow:auto;
-                font-size:11px;
-                line-height:1.55
-            ">等待执行……</pre>
-    \`;
+    const logBox = document.createElement("pre");
+    logBox.id = "dreamliteFinalNormLog";
+    logBox.textContent = "等待执行……";
+    logBox.style.whiteSpace = "pre-wrap";
+    logBox.style.overflowWrap = "anywhere";
+    logBox.style.background = "#080d18";
+    logBox.style.color = "#d1d5db";
+    logBox.style.padding = "10px";
+    logBox.style.borderRadius = "10px";
+    logBox.style.maxHeight = "420px";
+    logBox.style.overflow = "auto";
+    logBox.style.fontSize = "11px";
+    logBox.style.lineHeight = "1.55";
+    logBox.style.marginTop = "10px";
 
-    target.appendChild(card);
-
-    $("dreamliteFinalNormRun").addEventListener(
-        "click",
-        async () => {
-            try {
-                await run();
-            } catch (_) {}
+    button.addEventListener("click", async () => {
+        try {
+            await run();
+        } catch (error) {
+            console.error("[DreamLite Final Norm]", error);
         }
-    );
+    });
 
-    log("PASS | Final Norm GPU Card Installed");
+    card.appendChild(title);
+    card.appendChild(description);
+    card.appendChild(button);
+    card.appendChild(logBox);
+
+    return card;
+}
+
+function install() {
+    const target = $("tab-image");
+
+    if (!target) return false;
+
+    let card = $("dreamliteFinalNormCard");
+
+    if (!card) {
+        card = createCard();
+        target.appendChild(card);
+        log("PASS | Final Norm GPU Card Installed");
+    }
 
     return true;
 }
@@ -747,7 +773,9 @@ function boot() {
     if (install()) return;
 
     const observer = new MutationObserver(() => {
-        if (install()) observer.disconnect();
+        if (install()) {
+            observer.disconnect();
+        }
     });
 
     observer.observe(
@@ -758,10 +786,9 @@ function boot() {
         }
     );
 
-    setTimeout(
-        () => observer.disconnect(),
-        30000
-    );
+    setTimeout(() => {
+        observer.disconnect();
+    }, 30000);
 }
 
 if (document.readyState === "loading") {
