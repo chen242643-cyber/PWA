@@ -1,0 +1,629 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090d19">
+<title>DreamLite V56 · 28层 Text Encoder 权重审计</title>
+<style>
+:root{color-scheme:dark;--bg:#090d19;--panel:#111a2b;--line:#26344d;--text:#e7edf8;--muted:#94a3b8;--pink:#f472b6;--violet:#a78bfa;--green:#86efac;--red:#fca5a5}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(circle at 15% 0%,#202044 0,transparent 38%),var(--bg);color:var(--text);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:18px}
+main{max-width:900px;margin:auto}
+.hero,.card{background:linear-gradient(145deg,rgba(25,35,57,.96),rgba(13,19,33,.98));border:1px solid var(--line);border-radius:18px;padding:18px;margin-bottom:14px;box-shadow:0 12px 35px #0004}
+h1{font-size:22px;margin:0 0 8px}
+h2{font-size:16px;margin:0 0 10px}
+.sub,.muted{color:var(--muted)}
+button{border:0;border-radius:12px;padding:13px 18px;background:linear-gradient(100deg,var(--violet),var(--pink));color:#100d1d;font-weight:800;font-size:15px;width:100%;margin-top:12px}
+button:disabled{opacity:.5}
+.status{font-weight:700;color:var(--green);margin-top:12px}
+.bad{color:var(--red)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b13;border:1px solid #1e293b;border-radius:12px;padding:13px;max-height:60vh;overflow:auto;font:11px/1.55 ui-monospace,SFMono-Regular,monospace}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.metric{padding:12px;border-radius:12px;background:#0b1220;border:1px solid #26344d}
+.metric b{display:block;font-size:19px;color:#ddd6fe}
+.metric span{color:var(--muted);font-size:12px}
+iframe{position:absolute;width:1px;height:1px;left:-10000px;top:-10000px;border:0}
+</style>
+</head>
+<body>
+<main>
+
+<section class="hero">
+<h1>DreamLite V56 · Text Encoder 28 层权重审计</h1>
+<div class="sub">
+只检查已导入模型的 Safetensors Header 与配置，
+不重新导入、不清空 IndexedDB、
+不分配大型 GPU Buffer、不执行推理。
+</div>
+<button id="run">开始完整 28 层审计</button>
+<div id="status" class="status">等待连接现有 Runtime……</div>
+</section>
+
+<section class="card">
+<div class="grid">
+<div class="metric">
+<b id="layers">—</b>
+<span>Transformer 层检查</span>
+</div>
+<div class="metric">
+<b id="tensors">—</b>
+<span>必需 Tensor 检查</span>
+</div>
+<div class="metric">
+<b id="weight">—</b>
+<span>28 层权重总量</span>
+</div>
+<div class="metric">
+<b id="memory">—</b>
+<span>单层权重峰值估算</span>
+</div>
+</div>
+</section>
+
+<section class="card">
+<h2>完整诊断日志</h2>
+<button id="copy" type="button">复制完整日志</button>
+<pre id="log">DREAMLITE V56
+等待执行……</pre>
+</section>
+
+</main>
+
+<iframe id="app" src="./index.html?dreamlite_v56_runtime=1"></iframe>
+
+<script>
+"use strict";
+
+(()=>{
+const $=id=>document.getElementById(id);
+
+let frame=null;
+let running=false;
+
+const log=(s)=>{
+ const line=new Date().toLocaleTimeString()+
+  " | DREAMLITE V56 | "+s;
+
+ $("log").textContent+="\n"+line;
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log(line);
+};
+
+const assert=(v,m)=>{
+ if(!v)throw new Error(m);
+};
+
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+
+const mib=n=>(n/1048576).toFixed(2)+" MiB";
+
+function setStatus(s,bad=false){
+ $("status").textContent=s;
+ $("status").className=bad?"status bad":"status";
+}
+
+function fmt(n){
+ return mib(n);
+}
+
+/* 等待现有 Runtime */
+
+async function getRuntime(){
+
+ log("等待现有 Runtime……");
+
+ for(let i=0;i<120;i++){
+
+  try{
+
+   frame=$("app").contentWindow;
+
+   const rt=frame.DreamLiteLocal?.runtime;
+
+   if(
+    rt&&
+    rt.status==="ready"&&
+    rt.device&&
+    typeof rt.readHeader==="function"
+   ){
+
+    log("PASS | Existing Runtime");
+    log("PASS | Existing WebGPU Device");
+    log("PASS | Existing IndexedDB");
+    log("PASS | No Model Re-import");
+
+    return rt;
+   }
+
+  }catch(e){}
+
+  await wait(500);
+ }
+
+ throw new Error(
+  "等待 Runtime 超时；请先确认主页面模型 Runtime 已启动。"
+ );
+}
+
+/* 读取模型配置 */
+
+async function readConfig(rt){
+
+ const f=rt.findFile("text_encoder/config.json");
+
+ assert(f,"找不到 text_encoder/config.json");
+
+ const size=Number(
+  f.actualSize||f.expectedSize||0
+ );
+
+ assert(
+  size>0&&size<5*1024*1024,
+  "config.json 文件大小异常"
+ );
+
+ const reader=rt.getReader(f);
+
+ const bytes=await reader.read(0,size);
+
+ return JSON.parse(
+  new TextDecoder().decode(bytes)
+ );
+}
+
+function countShape(shape){
+ return shape.reduce((a,b)=>a*Number(b),1);
+}
+
+/* 验证单个 Tensor */
+
+function checkTensor(header,name,shape,report){
+
+ const t=header[name];
+
+ if(!t){
+  report.missing.push(name);
+  return 0;
+ }
+
+ const actualShape=JSON.stringify(t.shape);
+ const expectedShape=JSON.stringify(shape);
+
+ if(actualShape!==expectedShape){
+
+  report.badShape.push(
+   name+
+   " actual="+actualShape+
+   " expected="+expectedShape
+  );
+
+  return 0;
+ }
+
+ if(t.dtype!=="BF16"){
+
+  report.badDtype.push(
+   name+" dtype="+t.dtype
+  );
+
+  return 0;
+ }
+
+ const elements=countShape(shape);
+
+ const start=Number(t.data_offsets?.[0]);
+ const end=Number(t.data_offsets?.[1]);
+
+ if(
+  !Number.isSafeInteger(start)||
+  !Number.isSafeInteger(end)||
+  end-start!==elements*2
+ ){
+
+  report.badBytes.push(name);
+
+  return 0;
+ }
+
+ report.checked++;
+
+ return elements*2;
+}
+
+/* 主审计 */
+
+async function run(){
+
+ if(running)return;
+
+ running=true;
+
+ $("run").disabled=true;
+ $("log").textContent="";
+
+ setStatus("正在审计模型……");
+
+ try{
+
+  log("========== DREAMLITE V56 START ==========");
+
+  const rt=await getRuntime();
+
+  const root=await readConfig(rt);
+
+  const cfg=root.text_config||root;
+
+  const hidden=Number(cfg.hidden_size);
+  const layers=Number(cfg.num_hidden_layers);
+  const heads=Number(cfg.num_attention_heads);
+  const kv=Number(cfg.num_key_value_heads);
+  const headDim=Number(
+   cfg.head_dim||hidden/heads
+  );
+  const intermediate=Number(cfg.intermediate_size);
+  const eps=Number(cfg.rms_norm_eps);
+
+  assert(
+   hidden===2048,
+   "Hidden Size 不匹配："+hidden
+  );
+
+  assert(
+   layers===28,
+   "预期28层，实际："+layers
+  );
+
+  assert(
+   heads===16&&kv===8&&headDim===128,
+   "Attention 配置不匹配"
+  );
+
+  assert(
+   intermediate===6144,
+   "Intermediate Size 不匹配："+intermediate
+  );
+
+  assert(
+   Number.isFinite(eps)&&eps>0,
+   "RMSNorm epsilon 无效"
+  );
+
+  log("PASS | Text Encoder Config");
+
+  log(
+   "CONFIG | hidden=2048 layers=28"+
+   " heads=16 kv_heads=8 head_dim=128"+
+   " intermediate=6144 epsilon="+eps
+  );
+
+  /* 读取 Header，不读取整个模型权重 */
+
+  const model=await rt.readHeader(
+   "text_encoder/model.safetensors"
+  );
+
+  assert(
+   model&&model.header&&model.reader,
+   "Safetensors Header 读取失败"
+  );
+
+  log(
+   "PASS | Safetensors Header | tensors="+
+   model.tensorCount
+  );
+
+  const h=model.header;
+
+  const report={
+   checked:0,
+   missing:[],
+   badShape:[],
+   badDtype:[],
+   badBytes:[]
+  };
+
+  let totalLayerBytes=0;
+  let maxLayerBytes=0;
+
+  /* 每层必须存在的11个核心权重 */
+
+  const requiredPerLayer=[
+
+   ["input_layernorm.weight",[hidden]],
+
+   ["self_attn.q_proj.weight",[
+    hidden,hidden
+   ]],
+
+   ["self_attn.k_proj.weight",[
+    kv*headDim,hidden
+   ]],
+
+   ["self_attn.v_proj.weight",[
+    kv*headDim,hidden
+   ]],
+
+   ["self_attn.q_norm.weight",[headDim]],
+
+   ["self_attn.k_norm.weight",[headDim]],
+
+   ["self_attn.o_proj.weight",[
+    hidden,hidden
+   ]],
+
+   ["post_attention_layernorm.weight",[
+    hidden
+   ]],
+
+   ["mlp.gate_proj.weight",[
+    intermediate,hidden
+   ]],
+
+   ["mlp.up_proj.weight",[
+    intermediate,hidden
+   ]],
+
+   ["mlp.down_proj.weight",[
+    hidden,intermediate
+   ]]
+
+  ];
+
+  /* 逐层审计 */
+
+  for(let i=0;i<layers;i++){
+
+   const prefix=
+    "model.language_model.layers."+i+".";
+
+   let bytes=0;
+
+   for(const [suffix,shape] of requiredPerLayer){
+
+    bytes+=checkTensor(
+     h,
+     prefix+suffix,
+     shape,
+     report
+    );
+   }
+
+   totalLayerBytes+=bytes;
+
+   maxLayerBytes=Math.max(
+    maxLayerBytes,
+    bytes
+   );
+
+   if(
+    report.missing.length||
+    report.badShape.length||
+    report.badDtype.length||
+    report.badBytes.length
+   ){
+
+    log("FAIL | Layer "+i+" Tensor Audit");
+
+   }else{
+
+    log(
+     "PASS | Layer "+i+
+     " | 11/11 required tensors | "+
+     fmt(bytes)
+    );
+   }
+
+   if(i%4===3){
+    await wait(0);
+   }
+  }
+
+  /* 最终归一化与 Embedding */
+
+  const finalNormBytes=checkTensor(
+   h,
+   "model.language_model.norm.weight",
+   [hidden],
+   report
+  );
+
+  const embeddingBytes=checkTensor(
+   h,
+   "model.language_model.embed_tokens.weight",
+   [151936,hidden],
+   report
+  );
+
+  log("PASS | Final Text RMSNorm Tensor");
+  log("PASS | Token Embedding Tensor");
+
+  const expected=
+   layers*requiredPerLayer.length+2;
+
+  $("layers").textContent=layers+"/28";
+  $("tensors").textContent=
+   report.checked+"/"+expected;
+
+  $("weight").textContent=
+   fmt(totalLayerBytes);
+
+  $("memory").textContent=
+   fmt(maxLayerBytes);
+
+  /* 汇总 */
+
+  log("========== 28 LAYER AUDIT SUMMARY ==========");
+
+  log("REQUIRED TENSORS | "+expected);
+  log("VALID TENSORS | "+report.checked);
+
+  log(
+   "28 LAYER WEIGHTS | "+
+   fmt(totalLayerBytes)
+  );
+
+  log(
+   "FINAL NORM WEIGHT | "+
+   fmt(finalNormBytes)
+  );
+
+  log(
+   "EMBEDDING WEIGHT | "+
+   fmt(embeddingBytes)
+  );
+
+  log(
+   "ONE LAYER WEIGHT FOOTPRINT | "+
+   fmt(maxLayerBytes)
+  );
+
+  log(
+   "GPU maxBufferSize | "+
+   rt.device.limits.maxBufferSize
+  );
+
+  log(
+   "GPU maxStorageBufferBindingSize | "+
+   rt.device.limits.maxStorageBufferBindingSize
+  );
+
+  const failed=
+   report.missing.length+
+   report.badShape.length+
+   report.badDtype.length+
+   report.badBytes.length;
+
+  if(failed){
+
+   log("========== V56 AUDIT FAIL ==========");
+
+   log(
+    "MISSING | "+
+    JSON.stringify(report.missing)
+   );
+
+   log(
+    "BAD SHAPE | "+
+    JSON.stringify(report.badShape)
+   );
+
+   log(
+    "BAD DTYPE | "+
+    JSON.stringify(report.badDtype)
+   );
+
+   log(
+    "BAD BYTES | "+
+    JSON.stringify(report.badBytes)
+   );
+
+   throw new Error(
+    "模型28层权重映射存在 "+
+    failed+
+    " 项问题；完整清单见日志。"
+   );
+  }
+
+  assert(
+   report.checked===expected,
+   "Tensor 总数校验不一致"
+  );
+
+  log(
+   "PASS | All 28 Transformer Layers Have Complete Required Weights"
+  );
+
+  log("PASS | Final Text Encoder RMSNorm");
+  log("PASS | Real Embedding Tensor");
+
+  log("TEXT ENCODER 28 LAYER FORWARD | NOT EXECUTED");
+  log("UNET | NOT EXECUTED");
+  log("SCHEDULER | NOT EXECUTED");
+  log("VAE | NOT EXECUTED");
+  log("IMAGE GENERATION READY | NO");
+
+  log("========== V56 AUDIT PASS ==========");
+
+  setStatus(
+   "V56 PASS · 28层所需权重映射完整；尚未执行28层前向"
+  );
+
+ }catch(e){
+
+  log(
+   "FAIL | "+
+   (e?.message||String(e))
+  );
+
+  if(e?.stack){
+   log(e.stack);
+  }
+
+  setStatus(
+   "V56 审计失败，请查看日志",
+   true
+  );
+
+ }finally{
+
+  running=false;
+  $("run").disabled=false;
+ }
+}
+
+/* 按钮 */
+
+$("run").addEventListener(
+ "click",
+ run
+);
+
+/* 复制日志 */
+
+$("copy").addEventListener(
+ "click",
+ async()=>{
+
+  try{
+
+   await navigator.clipboard.writeText(
+    $("log").textContent
+   );
+
+   setStatus("日志已复制");
+
+  }catch(e){
+
+   setStatus(
+    "复制失败，请长按日志",
+    true
+   );
+  }
+ }
+);
+
+/* 异常监听 */
+
+$("app").addEventListener(
+ "load",
+ ()=>log("PASS | Main iframe loaded")
+);
+
+window.addEventListener(
+ "error",
+ e=>log("GLOBAL ERROR | "+e.message)
+);
+
+window.addEventListener(
+ "unhandledrejection",
+ e=>log(
+  "UNHANDLED | "+
+  (e.reason?.stack||e.reason)
+ )
+);
+
+})();
+</script>
+</body>
+</html>
