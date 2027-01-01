@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder Layer 1 GPU
- * V1.3.2
+ * V1.3.3
  *
  * Complete single-layer forward:
  * Input RMSNorm
@@ -26,7 +26,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.3.2";
+const VERSION = "1.3.3";
 
 const MODEL_PATH = "text_encoder/model.safetensors";
 const CONFIG_PATH = "text_encoder/config.json";
@@ -58,7 +58,7 @@ function assert(condition, message) {
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | LAYER 1 GPU V1.3.2 | " +
+        " | LAYER 1 GPU V1.3.3 | " +
         message;
 
     console.log("[DreamLite Layer 1]", line);
@@ -480,6 +480,9 @@ async function executeKernel(
     params,
     dispatchCount
 ) {
+    const startedAt = performance.now();
+    const diag = stage => log("GPU STAGE | " + name + " | " + stage + " | ms=" + (performance.now() - startedAt).toFixed(2));
+    diag("START");
     const resources = [];
 
     try {
@@ -488,6 +491,7 @@ async function executeKernel(
             name + " GPU Device 不可用"
         );
 
+        diag("INPUT BUFFER CREATE START");
         const inputBuffers = inputs.map((data, index) => {
             assert(
                 data instanceof Float32Array,
@@ -506,6 +510,7 @@ async function executeKernel(
             return buffer;
         });
 
+        diag("INPUT BUFFERS READY");
         const outputBuffer = createGPUOutput(
             device,
             outputLength * 4,
@@ -514,6 +519,7 @@ async function executeKernel(
 
         resources.push(outputBuffer);
 
+        diag("OUTPUT BUFFER READY");
         const uniformBuffer = device.createBuffer({
             size: Math.max(
                 16,
@@ -526,6 +532,7 @@ async function executeKernel(
         });
 
         resources.push(uniformBuffer);
+        diag("UNIFORM BUFFER READY");
 
         device.queue.writeBuffer(
             uniformBuffer,
@@ -540,14 +547,15 @@ async function executeKernel(
                 GPUBufferUsage.MAP_READ,
             label: name + " Readback"
         });
-
-        resources.push(readBuffer);
+                resources.push(readBuffer);
+        diag("READBACK BUFFER READY");
 
         const module = device.createShaderModule({
             code: shader,
             label: name + " Shader"
         });
 
+        diag("SHADER MODULE CREATED");
         if (module.getCompilationInfo) {
             const info = await module.getCompilationInfo();
 
@@ -564,6 +572,7 @@ async function executeKernel(
             }
         }
 
+        diag("PIPELINE CREATE START");
         const pipeline =
             await device.createComputePipelineAsync({
                 layout: "auto",
@@ -574,6 +583,7 @@ async function executeKernel(
                 label: name + " Pipeline"
             });
 
+        diag("PIPELINE READY");
         const entries = inputBuffers.map(
             (buffer, index) => ({
                 binding: index,
@@ -597,6 +607,7 @@ async function executeKernel(
             label: name + " Bind Group"
         });
 
+        diag("BIND GROUP READY");
         const encoder = device.createCommandEncoder({
             label: name + " Encoder"
         });
@@ -622,12 +633,16 @@ async function executeKernel(
             encoder.finish()
         ]);
 
+        diag("DISPATCH SUBMIT");
         await device.queue.onSubmittedWorkDone();
+        diag("QUEUE WORK COMPLETE");
 
+        diag("READBACK MAP START");
         await readBuffer.mapAsync(
             GPUMapMode.READ
         );
 
+        diag("READBACK MAP READY");
         const result = new Float32Array(
             readBuffer.getMappedRange().slice(0)
         );
@@ -640,6 +655,7 @@ async function executeKernel(
         );
 
         checkFinite(name, result);
+        diag("READBACK VALIDATED");
 
         log(
             "PASS | " +
@@ -650,6 +666,7 @@ async function executeKernel(
         return result;
 
     } finally {
+        diag("CLEANUP START");
         for (const resource of resources) {
             try {
                 resource.destroy();
@@ -711,37 +728,25 @@ async function runRMS(device, input, weight, seq, dim, epsilon, name) {
 ===================================== */
 
 const LINEAR_SHADER = `
-struct Params {
-    rows: u32,
-    inputDim: u32,
-    outputDim: u32,
-    pad: u32
-};
-
-@group(0) @binding(0) var<storage, read> x: array<f32>;
-@group(0) @binding(1) var<storage, read> w: array<f32>;
-@group(0) @binding(2) var<storage, read> b: array<f32>;
-@group(0) @binding(3) var<storage, read_write> y: array<f32>;
-@group(0) @binding(4) var<uniform> p: Params;
-
+struct Params { rows:u32, inputDim:u32, outputDim:u32, pad:u32 };
+@group(0) @binding(0) var<storage,read> x:array<f32>;
+@group(0) @binding(1) var<storage,read> w:array<f32>;
+@group(0) @binding(2) var<storage,read> b:array<f32>;
+@group(0) @binding(3) var<storage,read_write> y:array<f32>;
+@group(0) @binding(4) var<uniform> p:Params;
 @compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let index = gid.x;
-    let total = p.rows * p.outputDim;
-    if (index >= total) { return; }
-
-    let row = index / p.outputDim;
-    let column = index % p.outputDim;
-    let inputBase = row * p.inputDim;
-    let weightBase = column * p.inputDim;
-
-    var sum = b[column];
-
-    for (var k = 0u; k < p.inputDim; k = k + 1u) {
-        sum += x[inputBase + k] * w[weightBase + k];
-    }
-
-    y[index] = sum;
+fn main(@builtin(global_invocation_id) gid:vec3<u32>) {
+ let index=gid.x; let total=p.rows*p.outputDim; if(index>=total){return;}
+ let row=index/p.outputDim; let column=index%p.outputDim;
+ let xb=row*p.inputDim; let wb=column*p.inputDim;
+ var s0=0.0; var s1=0.0; var s2=0.0; var s3=0.0; var k=0u;
+ for(;k+3u<p.inputDim;k=k+4u){
+  s0+=x[xb+k]*w[wb+k]; s1+=x[xb+k+1u]*w[wb+k+1u];
+  s2+=x[xb+k+2u]*w[wb+k+2u]; s3+=x[xb+k+3u]*w[wb+k+3u];
+ }
+ var sum=((s0+s1)+s2)+s3;
+ for(;k<p.inputDim;k=k+1u){sum+=x[xb+k]*w[wb+k];}
+ y[index]=sum+b[column];
 }
 `;
 
@@ -749,6 +754,8 @@ async function runLinear(
     device, input, weight, bias,
     rows, inputDim, outputDim, name
 ) {
+    log("LINEAR PLAN | " + name + " | rows=" + rows + " | inputDim=" + inputDim + " | outputDim=" + outputDim + " | weightBytes=" + weight.byteLength + " | outputElements=" + (rows * outputDim));
+
     assert(
         input instanceof Float32Array &&
         input.length === rows * inputDim,
@@ -1090,8 +1097,7 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>
 ) {
     let i = gid.x;
-
-    if (i >= p.length) {
+        if (i >= p.length) {
         return;
     }
 
@@ -1642,6 +1648,8 @@ async function loadSavedState() {
     } finally {
         db.close();
     }
+            db.close();
+    }
 }
 
 /* =====================================
@@ -2189,8 +2197,7 @@ async function run() {
         resultReport.outputShape = result.outputShape;
         resultReport.savedToIndexedDB =
             result.savedToIndexedDB;
-
-        resultReport.downstreamCheckpointsPreserved =
+                resultReport.downstreamCheckpointsPreserved =
             result.downstreamCheckpointsPreserved === true;
 
         resultReport.downstreamCheckpointsInvalidated =
