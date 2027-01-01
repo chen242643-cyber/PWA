@@ -266,6 +266,11 @@ padding:12px;border-radius:12px;margin-top:10px
 <a class="link-btn" href="./dreamlite-v39-full-resnet-chain.html">
 打开 WebGPU / 本地 AI 检测页
 </a>
+
+<a class="link-btn" href="./dreamlite-v55-cpu-gpu-parity-audit.html">
+打开 V55 综合诊断 · Attention / MLP CPU-GPU 数值对照
+</a>
+<div class="hint" style="margin-top:8px">V55 使用当前本地 Runtime、WebGPU 和 IndexedDB；无需重新导入模型。诊断范围为 Layer 0，尚不代表完整生图。</div>
 </div>
 </section>
 
@@ -712,10 +717,12 @@ console.warn("Service Worker 注册失败",error);
 <script src="./engine/dreamlite-text-encoder-qkv.js?v=0.1.0"></script>
 
 <!-- DreamLite Text Encoder Attention GPU V0.2.1 -->
-<script src="./engine/dreamlite-text-encoder-attention.js?v=0.2.1"></script>
+<!-- V55 Debug Trace: Attention GPU V0.2.2 -->
+<script src="./engine/dreamlite-text-encoder-attention.js?v=0.2.2"></script>
 
 <!-- DreamLite Text Encoder MLP GPU V0.1.0 -->
-<script src="./engine/dreamlite-text-encoder-mlp.js?v=0.1.0"></script>
+<!-- V55 Debug Trace: MLP GPU V0.1.2 -->
+<script src="./engine/dreamlite-text-encoder-mlp.js?v=0.1.2"></script>
 
 <!-- DreamLite Text Encoder Layers 1-27 GPU V1.2.1 -->
 <script src="./engine/dreamlite-text-encoder-layers.js?v=1.2.1"></script>
