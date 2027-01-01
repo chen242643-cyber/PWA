@@ -1,10 +1,16 @@
 /**
  * DreamLite Text Encoder MLP GPU
- * V0.1.2
+ * V0.1.2 + V55 DEBUG TRACE
  *
  * Fix:
  * GPUDevice.lost is a Promise, not a boolean.
  * Correct asynchronous GPU device loss detection.
+ *
+ * V55:
+ * - Export real MLP intermediate arrays
+ * - Export real model weights
+ * - Preserve existing GPU execution
+ * - No model re-import
  */
 
 (() => {
@@ -75,12 +81,6 @@ function countElements(shape) {
 async function checkDevice(device, stage) {
     assert(device, stage + ": GPU Device 不存在");
 
-    /*
-     * GPUDevice.lost 是 Promise。
-     * 正常情况下 Promise 不会完成。
-     * 真正丢失时才会 resolve GPUDeviceLostInfo。
-     */
-
     const lostState = await Promise.race([
         device.lost.then(info => ({
             lost: true,
@@ -112,15 +112,6 @@ async function checkDevice(device, stage) {
 ========================================= */
 
 async function captureGPUError(device, stage) {
-    /*
-     * push 顺序：
-     * internal
-     * out-of-memory
-     * validation
-     *
-     * pop 必须反向执行。
-     */
-
     const types = [
         "validation",
         "out-of-memory",
@@ -1229,6 +1220,33 @@ async function run() {
 
             outputShape: [seq, HIDDEN],
             outputStats: stats,
+
+            /*
+             * V55 DEBUG TRACE
+             *
+             * 以下是本次真实 GPU 前向计算使用的数组引用。
+             * 不复制权重，不重新读取模型。
+             *
+             * CPU/GPU parity audit 可直接使用这些数据。
+             */
+            debug: {
+                epsilon,
+
+                attentionResidual,
+
+                normWeight,
+                normalized,
+
+                gateWeight,
+                upWeight,
+                downWeight,
+
+                gate,
+                up,
+                activated,
+                down
+            },
+
             hiddenStates: layerOutput,
 
             layer0GPUExecutionComplete: true,
@@ -1239,6 +1257,14 @@ async function run() {
         };
 
         window.DreamLiteTextEncoderMLPResult = result;
+
+        log("PASS | V55 Debug Trace Export");
+        log("DEBUG | Attention Residual = available");
+        log("DEBUG | RMSNorm Input / Weight / Output = available");
+        log("DEBUG | Gate Weight / Output = available");
+        log("DEBUG | Up Weight / Output = available");
+        log("DEBUG | SwiGLU Activation = available");
+        log("DEBUG | Down Weight / Output = available");
 
         log("========== MLP FINAL REPORT ==========");
         log("PASS | Post Attention RMSNorm GPU");
@@ -1312,6 +1338,7 @@ function install() {
             复用现有 Runtime、GPU 和 IndexedDB。
             运行真实 Layer 0 MLP 权重。
             修正 GPU Device Lost Promise 检测。
+            V55 Debug Trace 已启用。
         </p>
 
         <button
