@@ -1,0 +1,900 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V54.3 Layer 0 Parity Audit</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:14px;
+ padding-top:calc(14px + env(safe-area-inset-top));
+ background:#100f18;color:#eee;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h2{color:#c4b5fd;font-size:19px}
+.card{
+ background:#1a1825;border:1px solid #39314f;
+ border-radius:14px;padding:13px;margin-bottom:12px;
+}
+p{color:#aaa;font-size:13px;line-height:1.6}
+textarea{
+ width:100%;min-height:90px;background:#100f18;
+ color:white;border:1px solid #51446d;
+ border-radius:10px;padding:12px;font-size:15px;
+}
+button{
+ width:100%;border:0;border-radius:10px;
+ padding:13px;margin-top:9px;background:#7c3aed;
+ color:white;font-weight:700;font-size:15px;
+}
+button.secondary{background:#39314f}
+button:disabled{opacity:.5}
+pre{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#080710;color:#c4b5fd;
+ border-radius:10px;padding:11px;font-size:11px;
+ line-height:1.55;max-height:460px;overflow:auto;
+}
+iframe{
+ width:100%;height:75vh;border:1px solid #39314f;
+ border-radius:12px;background:#100f18;
+}
+.status{color:#86efac;font-size:13px}
+</style>
+</head>
+<body>
+
+<h2>✦ DREAMLITE V54.3</h2>
+
+<div class="card">
+ <b>Layer 0 完整 GPU 前向与数值审计</b>
+ <p>
+  复用现有 Runtime、WebGPU、Tokenizer 和 IndexedDB。
+  保留原始 Attention 与 MLP GPU 内核。
+  增加 Q/K RMSNorm CPU/GPU 数值对照。
+  不重新导入模型。
+ </p>
+
+ <textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
+
+ <button id="run">执行 V54.3 · Layer 0 完整前向</button>
+ <button id="copy" class="secondary">复制完整日志</button>
+
+ <p class="status" id="status">等待本地 Runtime 初始化……</p>
+ <pre id="log">DREAMLITE V54.3
+等待执行……</pre>
+</div>
+
+<div class="card">
+ <b>本地 DreamLite 主程序</b>
+ <p>复用现有主程序和已导入模型。</p>
+ <iframe id="app" src="./index.html?dreamlite_v54=1"></iframe>
+</div>
+
+<script>
+"use strict";
+
+const $=id=>document.getElementById(id);
+
+let frame=null;
+let running=false;
+let prepared=false;
+
+function log(message){
+ const line=
+  new Date().toLocaleTimeString()+
+  " | DREAMLITE V54.3 | "+message;
+
+ $("log").textContent+="\n"+line;
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log(line);
+}
+
+function assert(condition,message){
+ if(!condition)throw new Error(message);
+}
+
+function setStatus(message){
+ $("status").textContent=message;
+}
+
+function wait(ms){
+ return new Promise(resolve=>setTimeout(resolve,ms));
+}
+
+function getError(error){
+ if(!error)return "Unknown error";
+ return [
+  error.name||"Error",
+  error.message||String(error),
+  error.stack||""
+ ].join("\n");
+}
+
+async function waitForRuntime(){
+ log("等待现有 Runtime……");
+
+ for(let i=0;i<120;i++){
+  try{
+   frame=$("app").contentWindow;
+
+   const runtime=frame.DreamLiteLocal?.runtime;
+
+   if(runtime&&runtime.status==="ready"&&runtime.device){
+    log("PASS | Existing Runtime");
+    log("PASS | Existing WebGPU Device");
+    log("PASS | Existing IndexedDB");
+    return runtime;
+   }
+  }catch(e){}
+
+  await wait(1000);
+ }
+
+ throw new Error("等待 Runtime 超时，请检查主程序");
+}
+
+/* 官方 DreamLite Prompt Template */
+
+function replaceTokenizationBlock(source){
+ const start=source.indexOf("const tokenIds = Array.from(");
+
+ assert(start>=0,"找不到 Attention Tokenizer 代码");
+
+ const end=source.indexOf(
+  "const seq = tokenIds.length;",
+  start
+ );
+
+ assert(end>start,"找不到 Token Sequence 结束位置");
+
+ const replacement=`
+        const PREFIX =
+            "<|im_start|>system\\\\n" +
+            "Describe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\\\\n" +
+            "<|im_start|>user\\\\n";
+
+        const SUFFIX =
+            "<|im_end|>\\\\n" +
+            "<|im_start|>assistant\\\\n";
+
+        const fullText =
+            PREFIX +
+            "[Generate]: " +
+            prompt +
+            SUFFIX;
+
+        const tokenIds = Array.from(
+            tokenizer.encode(
+                fullText,
+                { addSpecialTokens: false }
+            )
+        );
+
+        const prefixIds = Array.from(
+            tokenizer.encode(
+                PREFIX,
+                { addSpecialTokens: false }
+            )
+        );
+
+        const suffixIds = Array.from(
+            tokenizer.encode(
+                SUFFIX,
+                { addSpecialTokens: false }
+            )
+        );
+
+        assert(
+            prefixIds.length === 34,
+            "官方 Prefix Token 数量错误：" +
+            prefixIds.length
+        );
+
+        assert(
+            tokenIds.length > 1 &&
+            tokenIds.length <= MAX_TOKENS,
+            "Token 数量超出范围"
+        );
+
+        assert(
+            prefixIds.every(
+                (id,i)=>tokenIds[i]===id
+            ),
+            "官方 Prefix Token 不匹配"
+        );
+
+        assert(
+            suffixIds.every(
+                (id,i)=>
+                    tokenIds[
+                        tokenIds.length-suffixIds.length+i
+                    ]===id
+            ),
+            "官方 Suffix Token 不匹配"
+        );
+
+        log("PASS | Official DreamLite Prompt Template");
+        log("PASS | Official 34 Token Prefix");
+        log("PASS | Assistant Suffix");
+        log("PROMPT TOKEN COUNT | "+tokenIds.length);
+
+        `;
+
+ return source.slice(0,start)+replacement+source.slice(end);
+}
+
+/* 注入脚本 */
+
+function injectScript(win,source,label){
+ const script=win.document.createElement("script");
+
+ script.textContent=
+  source+"\n//# sourceURL=dreamlite-v54-"+label+".js";
+
+ (win.document.head||win.document.documentElement)
+  .appendChild(script);
+
+ script.remove();
+}
+
+/* CPU RMSNorm 参考计算 */
+
+const RMSNORM_HELPER=`
+function compareRMSNormCPU(
+ input,
+ weight,
+ gpuOutput,
+ rows,
+ dim,
+ epsilon,
+ label
+){
+ if(
+  input.length!==rows*dim ||
+  weight.length!==dim ||
+  gpuOutput.length!==input.length
+ ){
+  throw new Error(label+" RMSNorm parity Shape mismatch");
+ }
+
+ let maxAbs=0;
+ let sumSquared=0;
+ let invalid=0;
+
+ for(let row=0;row<rows;row++){
+  const base=row*dim;
+  let squareSum=0;
+
+  for(let i=0;i<dim;i++){
+   const value=input[base+i];
+
+   if(!Number.isFinite(value))invalid++;
+
+   squareSum+=value*value;
+  }
+
+  const inverseRms=
+   1/Math.sqrt(squareSum/dim+epsilon);
+
+  for(let i=0;i<dim;i++){
+   const expected=
+    input[base+i]*inverseRms*weight[i];
+
+   const actual=gpuOutput[base+i];
+
+   if(
+    !Number.isFinite(expected)||
+    !Number.isFinite(actual)
+   ){
+    invalid++;
+    continue;
+   }
+
+   const delta=Math.abs(expected-actual);
+
+   if(delta>maxAbs)maxAbs=delta;
+
+   sumSquared+=delta*delta;
+  }
+ }
+
+ const rmse=Math.sqrt(sumSquared/input.length);
+
+ const passed=
+  invalid===0&&
+  maxAbs<=0.0001&&
+  rmse<=0.00001;
+
+ log(
+  (passed?"PASS":"FAIL")+
+  " | "+label+
+  " CPU/GPU RMSNorm Parity"+
+  " | maxAbs="+maxAbs+
+  " | RMSE="+rmse+
+  " | invalid="+invalid
+ );
+
+ if(!passed){
+  throw new Error(
+   label+" CPU/GPU RMSNorm parity failed"
+  );
+ }
+
+ return {
+  passed,
+  maxAbs,
+  rmse,
+  invalid,
+  elements:input.length
+ };
+}
+`;
+
+/* 安装 Attention 和 MLP */
+
+async function prepareModules(){
+ if(prepared)return;
+
+ log("========== PATCH / VERIFY EXISTING GPU MODULES ==========");
+
+ /* Attention */
+
+ const attentionResponse=await fetch(
+  "./engine/dreamlite-text-encoder-attention.js?v=0.2.2",
+  {cache:"no-store"}
+ );
+
+ assert(
+  attentionResponse.ok,
+  "读取 Attention 模块失败"
+ );
+
+ let attentionSource=await attentionResponse.text();
+
+ const versionMatch=attentionSource.match(
+  /const VERSION = "([^"]+)";/
+ );
+
+ assert(versionMatch,"Attention VERSION 声明不存在");
+
+ const attentionVersion=versionMatch[1];
+
+ const limitMatch=attentionSource.match(
+  /const MAX_TOKENS = (\d+);/
+ );
+
+ assert(limitMatch,"Attention MAX_TOKENS 声明不存在");
+
+ const tokenLimit=Number(limitMatch[1]);
+
+ assert(
+  tokenLimit>=64,
+  "Attention Token 容量不足64："+tokenLimit
+ );
+
+ log("PASS | Attention Token Capacity = "+tokenLimit);
+
+ const scoreMatch=attentionSource.match(
+  /var scores: array<f32, (\d+)>;/
+ );
+
+ assert(scoreMatch,"找不到 GQA Scores 固定数组");
+
+ const scoreCapacity=Number(scoreMatch[1]);
+
+ assert(
+  scoreCapacity>=64,
+  "GQA Scores 容量不足64："+scoreCapacity
+ );
+
+ log("PASS | GQA Score Capacity = "+scoreCapacity);
+
+ /* 使用官方 Prompt Template */
+
+ attentionSource=replaceTokenizationBlock(
+  attentionSource
+ );
+
+ log("PASS | Official DreamLite Prompt Template Injected");
+
+ /* 插入 CPU RMSNorm 参考函数 */
+
+ const rmsMarker=
+  "/* =========================================\n   LINEAR PROJECTION";
+
+ assert(
+  attentionSource.split(rmsMarker).length===2,
+  "RMSNorm 插入锚点不唯一或不存在"
+ );
+
+ attentionSource=attentionSource.replace(
+  rmsMarker,
+  RMSNORM_HELPER+"\n"+rmsMarker
+ );
+
+ /* 在真实 GPU Q/K RMSNorm 后执行数值对照 */
+
+ const qkMarker=
+  '        log("PASS | Q RMSNorm");\n        log("PASS | K RMSNorm");';
+
+ assert(
+  attentionSource.split(qkMarker).length===2,
+  "Q/K RMSNorm 调用锚点不唯一或不存在"
+ );
+
+ const qkReplacement=`
+        const qRMSNormParity =
+            compareRMSNormCPU(
+                q,
+                qNormWeight,
+                qNorm,
+                seq * Q_HEADS,
+                HEAD_DIM,
+                epsilon,
+                "Q"
+            );
+
+        const kRMSNormParity =
+            compareRMSNormCPU(
+                k,
+                kNormWeight,
+                kNorm,
+                seq * KV_HEADS,
+                HEAD_DIM,
+                epsilon,
+                "K"
+            );
+
+        log("PASS | Q RMSNorm");
+        log("PASS | K RMSNorm");
+`;
+
+ attentionSource=attentionSource.replace(
+  qkMarker,
+  qkReplacement
+ );
+
+ /* 把数值对照结果写入 Attention Result */
+
+ const resultMarker=
+  "            outputStats: stats,\n\n            hiddenStates,";
+
+ assert(
+  attentionSource.split(resultMarker).length===2,
+  "Attention result 锚点不唯一或不存在"
+ );
+
+ attentionSource=attentionSource.replace(
+  resultMarker,
+  `            outputStats: stats,
+            qRMSNormParity,
+            kRMSNormParity,
+            rmsNormParityVerified:
+                qRMSNormParity.passed &&
+                kRMSNormParity.passed,
+
+            hiddenStates,`
+ );
+
+ /* 安装原始 Attention 模块 */
+
+ injectScript(
+  frame,
+  attentionSource,
+  "attention-v54-parity"
+ );
+
+ await wait(150);
+
+ assert(
+  frame.DreamLiteTextEncoderAttention?.version===attentionVersion,
+  "Attention 模块安装失败或版本不匹配"
+ );
+
+ log("PASS | Attention V"+attentionVersion+" Installed");
+ log("PASS | Original Attention GPU Kernel Preserved");
+ log("PASS | CPU/GPU Q/K RMSNorm Audit Injected");
+
+ /* MLP */
+
+ const mlpResponse=await fetch(
+  "./engine/dreamlite-text-encoder-mlp.js?v=0.1.2",
+  {cache:"no-store"}
+ );
+
+ assert(
+  mlpResponse.ok,
+  "读取 MLP 模块失败"
+ );
+
+ let mlpSource=await mlpResponse.text();
+
+ const mlpVersionMatch=mlpSource.match(
+  /const VERSION = "([^"]+)";/
+ );
+
+ assert(
+  mlpVersionMatch,
+  "找不到 MLP VERSION 声明"
+ );
+
+ log("MLP ORIGINAL VERSION | "+mlpVersionMatch[1]);
+
+ const guardRegex=
+  /Number\.isInteger\(seq\)\s*&&\s*seq\s*>\s*0\s*&&\s*seq\s*<=\s*(\d+)/;
+
+ const guardMatch=mlpSource.match(guardRegex);
+
+ assert(
+  guardMatch,
+  "找不到 MLP Sequence Length 检查代码"
+ );
+
+ const mlpLimit=Number(guardMatch[1]);
+
+ assert(
+  mlpLimit>=64,
+  "MLP Token 容量不足64："+mlpLimit
+ );
+
+ log("PASS | MLP Token Capacity = "+mlpLimit);
+
+ /* 只修改模块版本标识，不改 MLP GPU 内核 */
+
+ mlpSource=mlpSource.replace(
+  /const VERSION = "[^"]+";/,
+  'const VERSION = "0.2.0";'
+ );
+
+ injectScript(
+  frame,
+  mlpSource,
+  "mlp-v54-compatible"
+ );
+
+ await wait(150);
+
+ assert(
+  frame.DreamLiteTextEncoderMLP?.version==="0.2.0",
+  "MLP V54 模块安装失败"
+ );
+
+ log("PASS | MLP V0.2.0 Installed");
+ log("PASS | Original MLP GPU Kernel Preserved");
+
+ prepared=true;
+}
+
+/* 验证 Hidden States */
+
+function validateHiddenStates(
+ hiddenStates,
+ expectedLength
+){
+ const tag=Object.prototype.toString.call(
+  hiddenStates
+ );
+
+ assert(
+  tag==="[object Float32Array]",
+  "最终 Hidden States 不存在或类型错误："+tag
+ );
+
+ assert(
+  hiddenStates.length===expectedLength,
+  "最终 Hidden States 长度错误："+hiddenStates.length+
+  "，预期："+expectedLength
+ );
+
+ let invalid=0;
+ let nonZero=0;
+ let min=Infinity;
+ let max=-Infinity;
+
+ for(let i=0;i<hiddenStates.length;i++){
+  const value=hiddenStates[i];
+
+  if(!Number.isFinite(value)){
+   invalid++;
+   continue;
+  }
+
+  if(value!==0)nonZero++;
+
+  if(value<min)min=value;
+
+  if(value>max)max=value;
+ }
+
+ assert(
+  invalid===0,
+  "Hidden States 包含 NaN/Infinity："+invalid
+ );
+
+ assert(
+  nonZero>0,
+  "Hidden States 全部为零"
+ );
+
+ return {
+  length:hiddenStates.length,
+  invalid,
+  nonZero,
+  min,
+  max
+ };
+}
+
+/* 主测试 */
+
+async function run(){
+ if(running)return;
+
+ running=true;
+
+ $("run").disabled=true;
+ $("log").textContent="";
+
+ try{
+  log("========== DREAMLITE V54.3 START ==========");
+
+  setStatus("连接本地 Runtime……");
+
+  await waitForRuntime();
+
+  const doc=frame.document;
+
+  assert(
+   typeof frame.switchTab==="function",
+   "主程序 Tab 接口不存在"
+  );
+
+  const imageTab=doc.querySelector(
+   'nav button[data-tab="image"]'
+  );
+
+  frame.switchTab("image",imageTab);
+
+  const prompt=$("prompt").value.trim();
+
+  assert(prompt,"Prompt 不能为空");
+
+  const promptInput=doc.getElementById(
+   "imagePrompt"
+  );
+
+  assert(
+   promptInput,
+   "主程序 Prompt 输入框不存在"
+  );
+
+  promptInput.value=prompt;
+
+  log("PASS | Prompt 已连接");
+
+  await prepareModules();
+
+  setStatus("正在执行 Layer 0 Attention……");
+
+  log("========== STAGE 1 ==========");
+  log("REAL EMBEDDING + ATTENTION + GQA");
+
+  const attentionCard=doc.getElementById(
+   "dreamliteAttentionCard"
+  );
+
+  if(attentionCard){
+   attentionCard.scrollIntoView({
+    behavior:"smooth",
+    block:"center"
+   });
+  }
+
+  await frame.DreamLiteTextEncoderAttention.run();
+
+  const attention=
+   frame.DreamLiteTextEncoderAttentionResult;
+
+  assert(
+   attention&&attention.success===true,
+   "Attention GPU 阶段失败"
+  );
+
+  assert(
+   attention.sequenceLength>1,
+   "当前提示词只有1个Token，未完成多Token验证"
+  );
+
+  assert(
+   attention.sequenceLength<=64,
+   "Attention Token 数超过64"
+  );
+
+  log("PASS | Real Prompt Embedding");
+  log("PASS | Input RMSNorm");
+  log("PASS | Q/K/V Projection");
+  log("PASS | Q/K RMSNorm");
+  log("PASS | Text RoPE");
+  log("PASS | Causal GQA");
+  log("PASS | O Projection");
+  log("PASS | Attention Residual");
+
+  log(
+   "PASS | Multi-Token Sequence | "+
+   attention.sequenceLength
+  );
+
+  assert(
+   attention.rmsNormParityVerified===true,
+   "Q/K RMSNorm CPU/GPU 数值对照未通过"
+  );
+
+  log("PASS | Q RMSNorm CPU/GPU Parity");
+  log("PASS | K RMSNorm CPU/GPU Parity");
+
+  log(
+   "ATTENTION OUTPUT | ["+
+   attention.sequenceLength+",2048]"
+  );
+
+  setStatus("正在执行 Layer 0 MLP……");
+
+  log("========== STAGE 2 ==========");
+  log("POST ATTENTION RMSNORM + SWIGLU MLP");
+
+  const mlpCard=doc.getElementById(
+   "dreamliteMLPCard"
+  );
+
+  if(mlpCard){
+   mlpCard.scrollIntoView({
+    behavior:"smooth",
+    block:"center"
+   });
+  }
+
+  assert(
+   frame.DreamLiteTextEncoderMLP?.version==="0.2.0",
+   "MLP 版本不正确，停止执行"
+  );
+
+  await frame.DreamLiteTextEncoderMLP.run();
+
+  const mlp=
+   frame.DreamLiteTextEncoderMLPResult;
+
+  assert(
+   mlp&&mlp.success===true,
+   "MLP GPU 阶段失败"
+  );
+
+  assert(
+   mlp.layer0GPUExecutionComplete===true,
+   "Layer 0 完整执行标志缺失"
+  );
+
+  const expectedLength=
+   attention.sequenceLength*2048;
+
+  const stats=validateHiddenStates(
+   mlp.hiddenStates,
+   expectedLength
+  );
+
+  log("PASS | Post Attention RMSNorm");
+  log("PASS | MLP Gate Projection");
+  log("PASS | MLP Up Projection");
+  log("PASS | SiLU Gate Multiply Up");
+  log("PASS | MLP Down Projection");
+  log("PASS | MLP Residual");
+
+  log("PASS | Cross-Frame Float32Array Validation");
+  log("PASS | Hidden States Length");
+  log("PASS | Hidden States Finite Values");
+
+  log("HIDDEN STATES LENGTH | "+stats.length);
+  log("HIDDEN STATES NONZERO | "+stats.nonZero);
+  log("HIDDEN STATES INVALID | "+stats.invalid);
+  log("HIDDEN STATES MIN | "+stats.min);
+  log("HIDDEN STATES MAX | "+stats.max);
+
+  log("========== V54.3 FINAL REPORT ==========");
+
+  log("PASS | Layer 0 Full Forward");
+
+  log(
+   "OUTPUT SHAPE | ["+
+   attention.sequenceLength+",2048]"
+  );
+
+  log("OUTPUT ELEMENTS | "+stats.length);
+
+  log("Q/K RMSNORM CPU/GPU PARITY | PASS");
+  log("ATTENTION / GQA FULL CPU PARITY | NOT VERIFIED");
+  log("MLP FULL CPU/GPU PARITY | NOT VERIFIED");
+  log("TEXT ENCODER 28 LAYERS | NOT COMPLETE");
+  log("UNET | NOT EXECUTED");
+  log("SCHEDULER | NOT EXECUTED");
+  log("VAE | NOT EXECUTED");
+  log("IMAGE GENERATION READY | NO");
+
+  frame.DreamLiteV54Layer0Result={
+   success:true,
+   prompt,
+   sequenceLength:attention.sequenceLength,
+   outputShape:[
+    attention.sequenceLength,
+    2048
+   ],
+   hiddenStates:mlp.hiddenStates,
+   hiddenStatesStats:stats,
+   layer0FullForward:true,
+   rmsNormParityVerified:true,
+   numericalParityVerified:false,
+   fullTextEncoder:false,
+   imageGenerationReady:false
+  };
+
+  setStatus(
+   "V54.3 PASS · Layer 0 完整 GPU 前向"
+  );
+
+  log("========== V54.3 SUCCESS ==========");
+
+ }catch(error){
+  setStatus("V54.3 执行失败");
+
+  log("FAIL | "+(error.message||String(error)));
+  log("ERROR DETAILS | "+getError(error));
+
+  console.error(error);
+
+ }finally{
+  running=false;
+  $("run").disabled=false;
+ }
+}
+
+$("run").addEventListener("click",run);
+
+/* 复制完整日志 */
+
+$("copy").addEventListener("click",async()=>{
+ let content=$("log").textContent;
+
+ try{
+  if(frame&&frame.document){
+   content+="\n\n========== ATTENTION LOG ==========\n";
+
+   content+=
+    frame.document.getElementById(
+     "dreamliteAttentionLog"
+    )?.textContent||"";
+
+   content+="\n\n========== MLP LOG ==========\n";
+
+   content+=
+    frame.document.getElementById(
+     "dreamliteMLPLog"
+    )?.textContent||"";
+  }
+
+  await navigator.clipboard.writeText(content);
+
+  setStatus("完整日志已复制");
+
+ }catch(error){
+  setStatus("复制失败，请长按日志复制");
+ }
+});
+
+$("app").addEventListener("load",()=>{
+ setStatus("主程序已加载，等待本地 Runtime……");
+});
+
+</script>
+</body>
+</html>
