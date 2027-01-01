@@ -483,7 +483,7 @@ assert(tensor && tensor.elements > 0, "Tensor 信息无效：" + name);
 assert(model && model.reader && typeof model.reader.read === "function", "Safetensors Reader 不可用");
 const output = new Float32Array(tensor.elements);
 const outputBits = new Uint32Array(output.buffer);
-const tileBytes = 1024 * 1024;
+const tileBytes = 4 * 1024 * 1024;
 const tileElements = tileBytes / 2;
 const dataStart = Number(model.dataStart) + Number(tensor.item.data_offsets[0]);
 assert(Number.isSafeInteger(dataStart) && dataStart >= 0, "Tensor 数据偏移无效：" + name);
