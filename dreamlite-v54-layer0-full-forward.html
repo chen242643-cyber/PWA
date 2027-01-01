@@ -5,96 +5,60 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#100f18">
 <title>DreamLite V54 Layer 0 Full Forward</title>
-
 <style>
 *{box-sizing:border-box}
 body{
- margin:0;
- padding:14px;
+ margin:0;padding:14px;
  padding-top:calc(14px + env(safe-area-inset-top));
- background:#100f18;
- color:#eee;
+ background:#100f18;color:#eee;
  font-family:-apple-system,BlinkMacSystemFont,sans-serif;
 }
 h2{color:#c4b5fd;font-size:19px}
 .card{
- background:#1a1825;
- border:1px solid #39314f;
- border-radius:14px;
- padding:13px;
- margin-bottom:12px;
+ background:#1a1825;border:1px solid #39314f;
+ border-radius:14px;padding:13px;margin-bottom:12px;
 }
-p{
- color:#aaa;
- font-size:13px;
- line-height:1.6;
-}
+p{color:#aaa;font-size:13px;line-height:1.6}
 textarea{
- width:100%;
- min-height:90px;
- background:#100f18;
- color:white;
- border:1px solid #51446d;
- border-radius:10px;
- padding:12px;
- font-size:15px;
+ width:100%;min-height:90px;background:#100f18;
+ color:white;border:1px solid #51446d;
+ border-radius:10px;padding:12px;font-size:15px;
 }
 button{
- width:100%;
- border:0;
- border-radius:10px;
- padding:13px;
- margin-top:9px;
- background:#7c3aed;
- color:white;
- font-weight:700;
- font-size:15px;
+ width:100%;border:0;border-radius:10px;
+ padding:13px;margin-top:9px;background:#7c3aed;
+ color:white;font-weight:700;font-size:15px;
 }
 button.secondary{background:#39314f}
 button:disabled{opacity:.5}
 pre{
- white-space:pre-wrap;
- overflow-wrap:anywhere;
- background:#080710;
- color:#c4b5fd;
- border-radius:10px;
- padding:11px;
- font-size:11px;
- line-height:1.55;
- max-height:400px;
- overflow:auto;
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#080710;color:#c4b5fd;
+ border-radius:10px;padding:11px;font-size:11px;
+ line-height:1.55;max-height:400px;overflow:auto;
 }
 iframe{
- width:100%;
- height:75vh;
- border:1px solid #39314f;
- border-radius:12px;
- background:#100f18;
+ width:100%;height:75vh;border:1px solid #39314f;
+ border-radius:12px;background:#100f18;
 }
 .status{color:#86efac;font-size:13px}
 </style>
 </head>
-
 <body>
 
 <h2>✦ DREAMLITE V54</h2>
 
 <div class="card">
  <b>Layer 0 完整 GPU 前向计算</b>
-
  <p>
-  本版本复用现有 DreamLite Runtime、WebGPU、
+  复用现有 DreamLite Runtime、WebGPU、
   Tokenizer 和 IndexedDB。
   不重新下载模型，不重新导入模型。
  </p>
-
  <textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
-
  <button id="run">执行 V54 · Layer 0 完整前向</button>
  <button id="copy" class="secondary">复制完整日志</button>
-
  <p class="status" id="status">等待本地 Runtime 初始化……</p>
-
  <pre id="log">DREAMLITE V54
 等待执行……</pre>
 </div>
@@ -117,8 +81,7 @@ let prepared=false;
 function log(message){
  const line=
   new Date().toLocaleTimeString()+
-  " | DREAMLITE V54 | "+
-  message;
+  " | DREAMLITE V54 | "+message;
 
  $("log").textContent+="\n"+line;
  $("log").scrollTop=$("log").scrollHeight;
@@ -141,22 +104,15 @@ async function waitForRuntime(){
  log("等待现有 Runtime……");
 
  for(let i=0;i<120;i++){
-
   try{
    frame=$("app").contentWindow;
 
-   const runtime=
-    frame.DreamLiteLocal?.runtime;
+   const runtime=frame.DreamLiteLocal?.runtime;
 
-   if(
-    runtime&&
-    runtime.status==="ready"&&
-    runtime.device
-   ){
+   if(runtime&&runtime.status==="ready"&&runtime.device){
     log("PASS | Existing Runtime");
     log("PASS | Existing WebGPU Device");
     log("PASS | Existing IndexedDB");
-
     return runtime;
    }
   }catch(e){}
@@ -170,37 +126,24 @@ async function waitForRuntime(){
 }
 
 function replaceExactly(source,oldText,newText,label){
-
  const count=source.split(oldText).length-1;
 
- assert(
-  count===1,
-  label+" 替换次数异常："+count
- );
+ assert(count===1,label+" 替换次数异常："+count);
 
  return source.replace(oldText,newText);
 }
 
 function replaceTokenizationBlock(source){
+ const start=source.indexOf("const tokenIds = Array.from(");
 
- const start=source.indexOf(
-  "const tokenIds = Array.from("
- );
-
- assert(
-  start>=0,
-  "找不到 Attention Tokenizer 代码"
- );
+ assert(start>=0,"找不到 Attention Tokenizer 代码");
 
  const end=source.indexOf(
   "const seq = tokenIds.length;",
   start
  );
 
- assert(
-  end>start,
-  "找不到 Token Sequence 结束位置"
- );
+ assert(end>start,"找不到 Token Sequence 结束位置");
 
  const replacement=`
         const PREFIX =
@@ -281,12 +224,10 @@ function replaceTokenizationBlock(source){
 }
 
 function injectScript(win,source,label){
-
  const script=win.document.createElement("script");
 
  script.textContent=
-  source+
-  "\n//# sourceURL=dreamlite-v54-"+label+".js";
+  source+"\n//# sourceURL=dreamlite-v54-"+label+".js";
 
  (win.document.head||win.document.documentElement)
   .appendChild(script);
@@ -295,7 +236,6 @@ function injectScript(win,source,label){
 }
 
 async function prepareModules(){
-
  if(prepared)return;
 
  log("========== PATCH EXISTING GPU MODULES ==========");
@@ -305,13 +245,9 @@ async function prepareModules(){
   {cache:"no-store"}
  );
 
- assert(
-  attentionResponse.ok,
-  "读取 Attention 模块失败"
- );
+ assert(attentionResponse.ok,"读取 Attention 模块失败");
 
- let attentionSource=
-  await attentionResponse.text();
+ let attentionSource=await attentionResponse.text();
 
  attentionSource=replaceExactly(
   attentionSource,
@@ -327,9 +263,7 @@ async function prepareModules(){
   "GQA Score Buffer"
  );
 
- attentionSource=replaceTokenizationBlock(
-  attentionSource
- );
+ attentionSource=replaceTokenizationBlock(attentionSource);
 
  attentionSource=attentionSource.replace(
   'const VERSION = "0.2.1";',
@@ -340,11 +274,7 @@ async function prepareModules(){
  log("PASS | GQA 64 Score Slots");
  log("PASS | Official Prompt Template Patch");
 
- injectScript(
-  frame,
-  attentionSource,
-  "attention-v54"
- );
+ injectScript(frame,attentionSource,"attention-v54");
 
  await wait(100);
 
@@ -358,10 +288,7 @@ async function prepareModules(){
   {cache:"no-store"}
  );
 
- assert(
-  mlpResponse.ok,
-  "读取 MLP 模块失败"
- );
+ assert(mlpResponse.ok,"读取 MLP 模块失败");
 
  let mlpSource=await mlpResponse.text();
 
@@ -377,11 +304,7 @@ async function prepareModules(){
   'const VERSION = "0.2.0";'
  );
 
- injectScript(
-  frame,
-  mlpSource,
-  "mlp-v54"
- );
+ injectScript(frame,mlpSource,"mlp-v54");
 
  await wait(100);
 
@@ -397,17 +320,57 @@ async function prepareModules(){
  prepared=true;
 }
 
-async function run(){
+function validateHiddenStates(hiddenStates,expectedLength){
+ const tag=Object.prototype.toString.call(hiddenStates);
 
+ assert(
+  tag==="[object Float32Array]",
+  "最终 Hidden States 不存在或类型错误："+tag
+ );
+
+ assert(
+  hiddenStates.length===expectedLength,
+  "最终 Hidden States 长度错误："+hiddenStates.length+
+  "，预期："+expectedLength
+ );
+
+ let invalid=0;
+ let nonZero=0;
+ let min=Infinity;
+ let max=-Infinity;
+
+ for(let i=0;i<hiddenStates.length;i++){
+  const value=hiddenStates[i];
+
+  if(!Number.isFinite(value)){
+   invalid++;
+   continue;
+  }
+
+  if(value!==0)nonZero++;
+  if(value<min)min=value;
+  if(value>max)max=value;
+ }
+
+ assert(invalid===0,"Hidden States 包含 NaN/Infinity："+invalid);
+
+ return {
+  length:hiddenStates.length,
+  invalid,
+  nonZero,
+  min,
+  max
+ };
+}
+
+async function run(){
  if(running)return;
 
  running=true;
-
  $("run").disabled=true;
  $("log").textContent="";
 
  try{
-
   log("========== DREAMLITE V54 START ==========");
 
   setStatus("连接本地 Runtime……");
@@ -416,10 +379,9 @@ async function run(){
 
   const doc=frame.document;
 
-  const imageTab=
-   doc.querySelector(
-    'nav button[data-tab="image"]'
-   );
+  const imageTab=doc.querySelector(
+   'nav button[data-tab="image"]'
+  );
 
   assert(
    typeof frame.switchTab==="function",
@@ -432,8 +394,7 @@ async function run(){
 
   assert(prompt,"Prompt 不能为空");
 
-  const promptInput=
-   doc.getElementById("imagePrompt");
+  const promptInput=doc.getElementById("imagePrompt");
 
   assert(promptInput,"主程序 Prompt 输入框不存在");
 
@@ -448,11 +409,12 @@ async function run(){
   log("========== STAGE 1 ==========");
   log("REAL EMBEDDING + ATTENTION + GQA");
 
-  const attentionButton=
-   doc.getElementById("dreamliteAttentionCard");
+  const attentionCard=doc.getElementById(
+   "dreamliteAttentionCard"
+  );
 
-  if(attentionButton){
-   attentionButton.scrollIntoView({
+  if(attentionCard){
+   attentionCard.scrollIntoView({
     behavior:"smooth",
     block:"center"
    });
@@ -460,8 +422,7 @@ async function run(){
 
   await frame.DreamLiteTextEncoderAttention.run();
 
-  const attention=
-   frame.DreamLiteTextEncoderAttentionResult;
+  const attention=frame.DreamLiteTextEncoderAttentionResult;
 
   assert(
    attention&&attention.success===true,
@@ -484,8 +445,7 @@ async function run(){
 
   log(
    "ATTENTION OUTPUT | ["+
-   attention.sequenceLength+
-   ",2048]"
+   attention.sequenceLength+",2048]"
   );
 
   setStatus("正在执行 Layer 0 MLP……");
@@ -493,8 +453,7 @@ async function run(){
   log("========== STAGE 2 ==========");
   log("POST ATTENTION RMSNORM + SWIGLU MLP");
 
-  const mlpCard=
-   doc.getElementById("dreamliteMLPCard");
+  const mlpCard=doc.getElementById("dreamliteMLPCard");
 
   if(mlpCard){
    mlpCard.scrollIntoView({
@@ -505,8 +464,7 @@ async function run(){
 
   await frame.DreamLiteTextEncoderMLP.run();
 
-  const mlp=
-   frame.DreamLiteTextEncoderMLPResult;
+  const mlp=frame.DreamLiteTextEncoderMLPResult;
 
   assert(
    mlp&&mlp.success===true,
@@ -518,15 +476,11 @@ async function run(){
    "Layer 0 完整执行标志缺失"
   );
 
-  assert(
-   mlp.hiddenStates instanceof Float32Array,
-   "最终 Hidden States 不存在"
-  );
+  const expectedLength=attention.sequenceLength*2048;
 
-  assert(
-   mlp.hiddenStates.length===
-   attention.sequenceLength*2048,
-   "最终 Hidden States Shape 错误"
+  const stats=validateHiddenStates(
+   mlp.hiddenStates,
+   expectedLength
   );
 
   log("PASS | Post Attention RMSNorm");
@@ -536,46 +490,33 @@ async function run(){
   log("PASS | MLP Down Projection");
   log("PASS | MLP Residual");
 
+  log("PASS | Cross-Frame Float32Array Validation");
+  log("PASS | Hidden States Length");
+  log("PASS | Hidden States Finite Values");
+
+  log("HIDDEN STATES LENGTH | "+stats.length);
+  log("HIDDEN STATES NONZERO | "+stats.nonZero);
+  log("HIDDEN STATES INVALID | "+stats.invalid);
+  log("HIDDEN STATES MIN | "+stats.min);
+  log("HIDDEN STATES MAX | "+stats.max);
+
   log("========== V54 FINAL REPORT ==========");
 
-  log(
-   "PASS | Layer 0 Full Forward"
-  );
+  log("PASS | Layer 0 Full Forward");
 
   log(
    "OUTPUT SHAPE | ["+
-   attention.sequenceLength+
-   ",2048]"
+   attention.sequenceLength+",2048]"
   );
 
-  log(
-   "OUTPUT ELEMENTS | "+
-   mlp.hiddenStates.length
-  );
+  log("OUTPUT ELEMENTS | "+stats.length);
 
-  log(
-   "NUMERICAL CPU/GPU PARITY | NOT VERIFIED"
-  );
-
-  log(
-   "TEXT ENCODER 28 LAYERS | NOT COMPLETE"
-  );
-
-  log(
-   "UNET | NOT EXECUTED"
-  );
-
-  log(
-   "SCHEDULER | NOT EXECUTED"
-  );
-
-  log(
-   "VAE | NOT EXECUTED"
-  );
-
-  log(
-   "IMAGE GENERATION READY | NO"
-  );
+  log("NUMERICAL CPU/GPU PARITY | NOT VERIFIED");
+  log("TEXT ENCODER 28 LAYERS | NOT COMPLETE");
+  log("UNET | NOT EXECUTED");
+  log("SCHEDULER | NOT EXECUTED");
+  log("VAE | NOT EXECUTED");
+  log("IMAGE GENERATION READY | NO");
 
   frame.DreamLiteV54Layer0Result={
    success:true,
@@ -583,6 +524,7 @@ async function run(){
    sequenceLength:attention.sequenceLength,
    outputShape:[attention.sequenceLength,2048],
    hiddenStates:mlp.hiddenStates,
+   hiddenStatesStats:stats,
    layer0FullForward:true,
    numericalParityVerified:false,
    fullTextEncoder:false,
@@ -594,19 +536,15 @@ async function run(){
   log("========== V54 SUCCESS ==========");
 
  }catch(error){
-
   setStatus("V54 执行失败");
 
   log("FAIL | "+(error.message||String(error)));
-
   log("STACK | "+(error.stack||"无"));
 
   console.error(error);
 
  }finally{
-
   running=false;
-
   $("run").disabled=false;
  }
 }
@@ -614,39 +552,34 @@ async function run(){
 $("run").addEventListener("click",run);
 
 $("copy").addEventListener("click",async()=>{
-
  let content=$("log").textContent;
 
  try{
-
   if(frame&&frame.document){
-
    content+="\n\n========== ATTENTION LOG ==========\n";
+
    content+=frame.document.getElementById(
     "dreamliteAttentionLog"
    )?.textContent||"";
 
    content+="\n\n========== MLP LOG ==========\n";
+
    content+=frame.document.getElementById(
     "dreamliteMLPLog"
    )?.textContent||"";
   }
 
   await navigator.clipboard.writeText(content);
-
   setStatus("完整日志已复制");
 
  }catch(error){
-
   setStatus("复制失败，请长按日志复制");
-
  }
 });
 
 $("app").addEventListener("load",()=>{
  setStatus("主程序已加载，等待本地 Runtime……");
 });
-
 </script>
 
 </body>
