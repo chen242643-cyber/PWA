@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder Layer 1 GPU
- * V1.2.0
+ * V1.3.0
  *
  * Complete single-layer forward:
  * Input RMSNorm
@@ -26,7 +26,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 
 const MODEL_PATH = "text_encoder/model.safetensors";
 const CONFIG_PATH = "text_encoder/config.json";
@@ -38,7 +38,7 @@ const Q_HEADS = 16;
 const KV_HEADS = 8;
 const HEAD_DIM = 128;
 
-const MAX_TOKENS = 16;
+const MAX_TOKENS = 64;
 const TILE_BYTES = 8 * 1024 * 1024;
 
 const STATE_DB = "dreamlite-layer-state-v1";
@@ -58,7 +58,7 @@ function assert(condition, message) {
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | LAYER 1 GPU V1.2.0 | " +
+        " | LAYER 1 GPU V1.3.0 | " +
         message;
 
     console.log("[DreamLite Layer 1]", line);
@@ -328,291 +328,201 @@ function decodeBF16(raw) {
 }
 
 /* =====================================
-   8 MiB TILED WEIGHT READER
+   8 MiB TILED WEIGHT READER + GPU HELPERS
 ===================================== */
 
+function makeParams(values, floatIndexes = []) {
+    const buffer = new ArrayBuffer(values.length * 4);
+    const view = new DataView(buffer);
+
+    for (let i = 0; i < values.length; i++) {
+        if (floatIndexes.includes(i)) {
+            view.setFloat32(i * 4, Number(values[i]), true);
+        } else {
+            view.setUint32(i * 4, Number(values[i]), true);
+        }
+    }
+
+    return new Uint8Array(buffer);
+}
+
 async function readTensor(model, tensor) {
+    assert(tensor && tensor.elements > 0, "Tensor 信息无效");
+
     assert(
-        tensor &&
-        tensor.elements > 0,
-        "Tensor 信息无效"
+        model &&
+        model.reader &&
+        typeof model.reader.read === "function",
+        "Safetensors Reader 不可用"
     );
 
-    const output = new Float32Array(
-        tensor.elements
-    );
-
-    const rawTileElements =
-        TILE_BYTES / 2;
+    const output = new Float32Array(tensor.elements);
+    const tileElements = TILE_BYTES / 2;
 
     const dataStart =
-        model.dataStart +
+        Number(model.dataStart) +
         Number(tensor.item.data_offsets[0]);
 
-    let completed = 0;
+    assert(
+        Number.isSafeInteger(dataStart) &&
+        dataStart >= 0,
+        "Tensor 数据偏移无效：" + tensor.name
+    );
 
     for (
         let offset = 0;
         offset < tensor.elements;
-        offset += rawTileElements
+        offset += tileElements
     ) {
         const length = Math.min(
-            rawTileElements,
-                    name + " 权重 Shape 错误"
-    );
+            tileElements,
+            tensor.elements - offset
+        );
 
-    return executeKernel(
-        device,
-        name,
-        RMS_SHADER,
-        [input, weight],
-        input.length,
-        makeParams(
-            [rows, dim, epsilon, 0],
-            [2]
-        ),
-        rows
-    );
-}
+        const raw = await model.reader.read(
+            dataStart + offset * 2,
+            length * 2
+        );
 
-/* =====================================
-   LINEAR PROJECTION
-===================================== */
+        assert(
+            raw && raw.byteLength === length * 2,
+            "权重分块读取长度错误：" +
+            tensor.name +
+            " offset=" + offset
+        );
 
-const LINEAR_SHADER = `
-struct Params {
-    rows: u32,
-    inputDim: u32,
-    outputDim: u32,
-    pad: u32
-};
+        output.set(
+            decodeBF16(raw),
+            offset
+        );
 
-@group(0) @binding(0)
-var<storage, read> x: array<f32>;
-
-@group(0) @binding(1)
-var<storage, read> w: array<f32>;
-
-@group(0) @binding(2)
-var<storage, read> bias: array<f32>;
-
-@group(0) @binding(3)
-var<storage, read_write> y: array<f32>;
-
-@group(0) @binding(4)
-var<uniform> p: Params;
-
-@compute @workgroup_size(64)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
-    let index = gid.x;
-
-    let total = p.rows * p.outputDim;
-
-    if (index >= total) {
-        return;
+        log(
+            "WEIGHT READ | " +
+            tensor.name +
+            " | " +
+            Math.min(offset + length, tensor.elements) +
+            "/" +
+            tensor.elements
+        );
     }
 
-    let row = index / p.outputDim;
-    let col = index % p.outputDim;
+    return output;
+}
 
-    let inputBase = row * p.inputDim;
-    let weightBase = col * p.inputDim;
-
-    var sum = bias[col];
-
-    for (
-        var i = 0u;
-        i < p.inputDim;
-        i = i + 1u
-    ) {
-        sum +=
-            x[inputBase + i] *
-            w[weightBase + i];
+async function readOptionalBias(model, tensor, length) {
+    if (!tensor) {
+        return new Float32Array(length);
     }
 
-    y[index] = sum;
-}
-`;
+    const value = await readTensor(model, tensor);
 
-async function runLinear(
+    assert(
+        value.length === length,
+        "Optional Bias 长度错误：" + tensor.name
+    );
+
+    return value;
+}
+
+function createGPUInput(device, data, label) {
+    const size = Math.max(4, data.byteLength);
+
+    assert(
+        size <= device.limits.maxBufferSize,
+        "GPU Buffer 超限：" + label
+    );
+
+    assert(
+        size <= device.limits.maxStorageBufferBindingSize,
+        "GPU Storage 超限：" + label
+    );
+
+    const buffer = device.createBuffer({
+        size,
+        usage:
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_DST,
+        label
+    });
+
+    device.queue.writeBuffer(buffer, 0, data);
+
+    return buffer;
+}
+
+function createGPUOutput(device, bytes, label) {
+    assert(
+        bytes > 0 &&
+        bytes <= device.limits.maxBufferSize,
+        "GPU Output Buffer 超限：" + label
+    );
+
+    assert(
+        bytes <= device.limits.maxStorageBufferBindingSize,
+        "GPU Output Storage 超限：" + label
+    );
+
+    return device.createBuffer({
+        size: bytes,
+        usage:
+            GPUBufferUsage.STORAGE |
+            GPUBufferUsage.COPY_SRC,
+        label
+    });
+}
+
+async function executeKernel(
     device,
-    input,
-    weight,
-    bias,
-    rows,
-    inputDim,
-    outputDim,
-    name
+    name,
+    shader,
+    inputs,
+    outputLength,
+    params,
+    dispatchCount
 ) {
-    assert(
-        input.length === rows * inputDim,
-        name + " 输入 Shape 错误"
-    );
-
-    assert(
-        weight.length === inputDim * outputDim,
-        name + " 权重 Shape 错误"
-    );
-
-    assert(
-        bias.length === outputDim,
-        name + " Bias Shape 错误"
-    );
-
-    return executeKernel(
-        device,
-        name,
-        LINEAR_SHADER,
-        [input, weight, bias],
-        rows * outputDim,
-        makeParams([
-            rows,
-            inputDim,
-            outputDim,
-            0
-        ]),
-        Math.ceil(
-            rows * outputDim / 64
-        )
-    );
-}
-
-/* =====================================
-   SPLIT QKV
-===================================== */
-
-const SPLIT_QKV_SHADER = `
-struct Params {
-    rows: u32,
-    hidden: u32,
-    qDim: u32,
-    kvDim: u32
-};
-
-@group(0) @binding(0)
-var<storage, read> fused: array<f32>;
-
-@group(0) @binding(1)
-var<storage, read_write> q: array<f32>;
-
-@group(0) @binding(2)
-var<storage, read_write> k: array<f32>;
-
-@group(0) @binding(3)
-var<storage, read_write> v: array<f32>;
-
-@group(0) @binding(4)
-var<uniform> p: Params;
-
-@compute @workgroup_size(64)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
-    let index = gid.x;
-
-    let total = p.rows * (
-        p.qDim + p.kvDim + p.kvDim
-    );
-
-    if (index >= total) {
-        return;
-    }
-
-    let row = index / (
-        p.qDim + p.kvDim + p.kvDim
-    );
-
-    let col = index % (
-        p.qDim + p.kvDim + p.kvDim
-    );
-
-    let base = row * (
-        p.qDim + p.kvDim + p.kvDim
-    );
-
-    if (col < p.qDim) {
-        q[row * p.qDim + col] =
-            fused[base + col];
-
-    } else if (
-        col < p.qDim + p.kvDim
-    ) {
-        let kCol = col - p.qDim;
-
-        k[row * p.kvDim + kCol] =
-            fused[base + col];
-
-    } else {
-        let vCol =
-            col - p.qDim - p.kvDim;
-
-        v[row * p.kvDim + vCol] =
-            fused[base + col];
-    }
-}
-`;
-
-async function splitQKV(
-    device,
-    fused,
-    rows
-) {
-    const qDim = Q_HEADS * HEAD_DIM;
-    const kvDim = KV_HEADS * HEAD_DIM;
-
-    const q = new Float32Array(rows * qDim);
-    const k = new Float32Array(rows * kvDim);
-    const v = new Float32Array(rows * kvDim);
-
     const resources = [];
 
     try {
-        const inputBuffer = device.createBuffer({
-            size: fused.byteLength,
-            usage:
-                GPUBufferUsage.STORAGE |
-                GPUBufferUsage.COPY_DST
-        });
-
-        resources.push(inputBuffer);
-
-        device.queue.writeBuffer(
-            inputBuffer,
-            0,
-            fused
+        assert(
+            device && device.queue,
+            name + " GPU Device 不可用"
         );
 
-        const qBuffer = device.createBuffer({
-            size: q.byteLength,
-            usage: GPUBufferUsage.STORAGE
+        const inputBuffers = inputs.map((data, index) => {
+            assert(
+                data instanceof Float32Array,
+                name + " 输入 " + index +
+                " 不是 Float32Array"
+            );
+
+            const buffer = createGPUInput(
+                device,
+                data,
+                name + " Input " + index
+            );
+
+            resources.push(buffer);
+
+            return buffer;
         });
 
-        const kBuffer = device.createBuffer({
-            size: k.byteLength,
-            usage: GPUBufferUsage.STORAGE
-        });
+        const outputBuffer = createGPUOutput(
+            device,
+            outputLength * 4,
+            name + " Output"
+        );
 
-        const vBuffer = device.createBuffer({
-            size: v.byteLength,
-            usage: GPUBufferUsage.STORAGE
-        });
-
-        resources.push(qBuffer, kBuffer, vBuffer);
-
-        const params = makeParams([
-            rows,
-            HIDDEN,
-            qDim,
-            kvDim
-        ]);
+        resources.push(outputBuffer);
 
         const uniformBuffer = device.createBuffer({
-            size: 16,
+            size: Math.max(
+                16,
+                Math.ceil(params.byteLength / 16) * 16
+            ),
             usage:
                 GPUBufferUsage.UNIFORM |
-                GPUBufferUsage.COPY_DST
+                GPUBufferUsage.COPY_DST,
+            label: name + " Params"
         });
 
         resources.push(uniformBuffer);
@@ -623,91 +533,89 @@ async function splitQKV(
             params
         );
 
-        const module = device.createShaderModule({
-            code: SPLIT_QKV_SHADER
+        const readBuffer = device.createBuffer({
+            size: outputLength * 4,
+            usage:
+                GPUBufferUsage.COPY_DST |
+                GPUBufferUsage.MAP_READ,
+            label: name + " Readback"
         });
 
-        const pipeline = device.createComputePipeline({
-            layout: "auto",
-            compute: {
-                module,
-                entryPoint: "main"
+        resources.push(readBuffer);
+
+        const module = device.createShaderModule({
+            code: shader,
+            label: name + " Shader"
+        });
+
+        if (module.getCompilationInfo) {
+            const info = await module.getCompilationInfo();
+
+            const errors = info.messages.filter(
+                item => item.type === "error"
+            );
+
+            if (errors.length) {
+                throw new Error(
+                    name +
+                    " WGSL 编译失败：\n" +
+                    errors.map(item => item.message).join("\n")
+                );
             }
+        }
+
+        const pipeline =
+            await device.createComputePipelineAsync({
+                layout: "auto",
+                compute: {
+                    module,
+                    entryPoint: "main"
+                },
+                label: name + " Pipeline"
+            });
+
+        const entries = inputBuffers.map(
+            (buffer, index) => ({
+                binding: index,
+                resource: { buffer }
+            })
+        );
+
+        entries.push({
+            binding: inputBuffers.length,
+            resource: { buffer: outputBuffer }
+        });
+
+        entries.push({
+            binding: inputBuffers.length + 1,
+            resource: { buffer: uniformBuffer }
         });
 
         const bindGroup = device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
-            entries: [
-                {
-                    binding: 0,
-                    resource: { buffer: inputBuffer }
-                },
-                {
-                    binding: 1,
-                    resource: { buffer: qBuffer }
-                },
-                {
-                    binding: 2,
-                    resource: { buffer: kBuffer }
-                },
-                {
-                    binding: 3,
-                    resource: { buffer: vBuffer }
-                },
-                {
-                    binding: 4,
-                    resource: { buffer: uniformBuffer }
-                }
-            ]
+            entries,
+            label: name + " Bind Group"
         });
 
-        const encoder = device.createCommandEncoder();
-        const pass = encoder.beginComputePass();
+        const encoder = device.createCommandEncoder({
+            label: name + " Encoder"
+        });
+
+        const pass = encoder.beginComputePass({
+            label: name + " Pass"
+        });
 
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup);
-
-        pass.dispatchWorkgroups(
-            Math.ceil(
-                rows * (qDim + kvDim * 2) / 64
-            )
-        );
-
+        pass.dispatchWorkgroups(dispatchCount);
         pass.end();
 
-        const qRead = device.createBuffer({
-            size: q.byteLength,
-            usage:
-                GPUBufferUsage.COPY_DST |
-                GPUBufferUsage.MAP_READ
-        });
-
-        const kRead = device.createBuffer({
-            size: k.byteLength,
-            usage:
-                GPUBufferUsage.COPY_DST |
-                GPUBufferUsage.MAP_READ
-        });
-
-        const vRead = device.createBuffer({
-            size: v.byteLength,
-            usage:
-                GPUBufferUsage.COPY_DST |
-                GPUBufferUsage.MAP_READ
-        });
-
-        resources.push(qRead, kRead, vRead);
-
         encoder.copyBufferToBuffer(
-            qBuffer, 0, qRead, 0, q.byteLength
-        );
-
-        encoder.copyBufferToBuffer(
-            kBuffer, 0, kRead, 0, k.byteLength
-        );
-
-        encoder.copyBufferToBuffer(
-            vBuffer, 0, vRead, 0, v.byteLength
+            outputBuffer,
+            0,
+            readBuffer,
+            0,
+            outputLength * 4
         );
 
         device.queue.submit([
@@ -716,41 +624,30 @@ async function splitQKV(
 
         await device.queue.onSubmittedWorkDone();
 
-        await Promise.all([
-            qRead.mapAsync(GPUMapMode.READ),
-            kRead.mapAsync(GPUMapMode.READ),
-            vRead.mapAsync(GPUMapMode.READ)
-        ]);
-
-        q.set(
-            new Float32Array(
-                qRead.getMappedRange().slice(0)
-            )
+        await readBuffer.mapAsync(
+            GPUMapMode.READ
         );
 
-        k.set(
-            new Float32Array(
-                kRead.getMappedRange().slice(0)
-            )
+        const result = new Float32Array(
+            readBuffer.getMappedRange().slice(0)
         );
 
-        v.set(
-            new Float32Array(
-                vRead.getMappedRange().slice(0)
-            )
+        readBuffer.unmap();
+
+        assert(
+            result.length === outputLength,
+            name + " Readback 长度错误"
         );
 
-        qRead.unmap();
-        kRead.unmap();
-        vRead.unmap();
+        checkFinite(name, result);
 
-        checkFinite("Q Projection", q);
-        checkFinite("K Projection", k);
-        checkFinite("V Projection", v);
+        log(
+            "PASS | " +
+            name +
+            " GPU Dispatch / Readback"
+        );
 
-        log("PASS | GPU QKV Split");
-
-        return { q, k, v };
+        return result;
 
     } finally {
         for (const resource of resources) {
@@ -758,208 +655,15 @@ async function splitQKV(
                 resource.destroy();
             } catch (_) {}
         }
+
+        log(
+            "INFO | " +
+            name +
+            " GPU Buffers Released"
+        );
     }
 }
     /* =====================================
-   RMS NORM
-===================================== */
-
-const RMS_SHADER = `
-struct Params {
-    rows: u32,
-    dim: u32,
-    epsilon: f32,
-    pad: u32
-};
-
-@group(0) @binding(0)
-var<storage, read> x: array<f32>;
-
-@group(0) @binding(1)
-var<storage, read> w: array<f32>;
-
-@group(0) @binding(2)
-var<storage, read_write> y: array<f32>;
-
-@group(0) @binding(3)
-var<uniform> p: Params;
-
-@compute @workgroup_size(1)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
-    let row = gid.x;
-
-    if (row >= p.rows) {
-        return;
-    }
-
-    let base = row * p.dim;
-
-    var squareSum = 0.0;
-
-    for (
-        var i = 0u;
-        i < p.dim;
-        i = i + 1u
-    ) {
-        let value = x[base + i];
-        squareSum += value * value;
-    }
-
-    let inverseRms = inverseSqrt(
-        squareSum / f32(p.dim) + p.epsilon
-    );
-
-    for (
-        var i = 0u;
-        i < p.dim;
-        i = i + 1u
-    ) {
-        y[base + i] =
-            x[base + i] *
-            inverseRms *
-            w[i];
-    }
-}
-`;
-
-async function runRMS(
-    device,
-    input,
-    weight,
-    rows,
-    dim,
-    epsilon,
-    name
-) {
-    assert(
-        input.length === rows * dim,
-        name + " 输入 Shape 错误"
-    );
-
-    assert(
-        weight.length === dim,
-        name + " 权重 Shape 错误"
-    );
-
-    return executeKernel(
-        device,
-        name,
-        RMS_SHADER,
-        [input, weight],
-        input.length,
-        makeParams(
-            [rows, dim, epsilon, 0],
-            [2]
-        ),
-        rows
-    );
-}
-
-/* =====================================
-   LINEAR PROJECTION
-===================================== */
-
-const LINEAR_SHADER = `
-struct Params {
-    seq: u32,
-    inputDim: u32,
-    outputDim: u32,
-    pad: u32
-};
-
-@group(0) @binding(0)
-var<storage, read> x: array<f32>;
-
-@group(0) @binding(1)
-var<storage, read> w: array<f32>;
-
-@group(0) @binding(2)
-var<storage, read> b: array<f32>;
-
-@group(0) @binding(3)
-var<storage, read_write> y: array<f32>;
-
-@group(0) @binding(4)
-var<uniform> p: Params;
-
-@compute @workgroup_size(64)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
-    let index = gid.x;
-
-    let total = p.seq * p.outputDim;
-
-    if (index >= total) {
-        return;
-    }
-
-    let token = index / p.outputDim;
-    let column = index % p.outputDim;
-
-    let inputBase = token * p.inputDim;
-    let weightBase = column * p.inputDim;
-
-    var sum = b[column];
-
-    for (
-        var i = 0u;
-        i < p.inputDim;
-        i = i + 1u
-    ) {
-        sum +=
-            x[inputBase + i] *
-            w[weightBase + i];
-    }
-
-    y[index] = sum;
-}
-`;
-
-async function runLinear(
-    device,
-    input,
-    weight,
-    bias,
-    seq,
-    inputDim,
-    outputDim,
-    name
-) {
-    assert(
-        input.length === seq * inputDim,
-        name + " 输入 Shape 错误"
-    );
-
-    assert(
-        weight.length === inputDim * outputDim,
-        name + " 权重 Shape 错误"
-    );
-
-    assert(
-        bias.length === outputDim,
-        name + " Bias Shape 错误"
-    );
-
-    return executeKernel(
-        device,
-        name,
-        LINEAR_SHADER,
-        [input, weight, bias],
-        seq * outputDim,
-        makeParams([
-            seq,
-            inputDim,
-            outputDim,
-            0
-        ]),
-        Math.ceil(seq * outputDim / 64)
-    );
-}
-
-/* =====================================
    TEXT SPLIT-HALF ROPE
 ===================================== */
 
@@ -985,11 +689,8 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>
 ) {
     let index = gid.x;
-
     let halfDim = p.dim / 2u;
-
-    let total =
-        p.seq * p.heads * halfDim;
+    let total = p.seq * p.heads * halfDim;
 
     if (index >= total) {
         return;
@@ -998,17 +699,11 @@ fn main(
     let pair = index % halfDim;
     let row = index / halfDim;
     let token = row / p.heads;
-
     let base = row * p.dim;
 
-    let exponent =
-        f32(pair * 2u) / f32(p.dim);
-
-    let invFreq =
-        pow(p.theta, -exponent);
-
-    let angle =
-        f32(token) * invFreq;
+    let exponent = f32(pair * 2u) / f32(p.dim);
+    let invFreq = pow(p.theta, -exponent);
+    let angle = f32(token) * invFreq;
 
     let c = cos(angle);
     let s = sin(angle);
@@ -1016,11 +711,8 @@ fn main(
     let a = x[base + pair];
     let b = x[base + pair + halfDim];
 
-    y[base + pair] =
-        a * c - b * s;
-
-    y[base + pair + halfDim] =
-        b * c + a * s;
+    y[base + pair] = a * c - b * s;
+    y[base + pair + halfDim] = b * c + a * s;
 }
 `;
 
@@ -1039,12 +731,7 @@ async function runRoPE(
         [input],
         input.length,
         makeParams(
-            [
-                seq,
-                heads,
-                HEAD_DIM,
-                theta
-            ],
+            [seq, heads, HEAD_DIM, theta],
             [3]
         ),
         Math.ceil(
@@ -1085,9 +772,7 @@ fn main(
     @builtin(global_invocation_id) gid: vec3<u32>
 ) {
     let row = gid.x;
-
-    let totalRows =
-        p.seq * p.qHeads;
+    let totalRows = p.seq * p.qHeads;
 
     if (row >= totalRows) {
         return;
@@ -1096,21 +781,13 @@ fn main(
     let token = row / p.qHeads;
     let qHead = row % p.qHeads;
 
-    let groups =
-        p.qHeads / p.kvHeads;
+    let groups = p.qHeads / p.kvHeads;
+    let kvHead = qHead / groups;
+    let qBase = row * p.dim;
 
-    let kvHead =
-        qHead / groups;
-
-    let qBase =
-        row * p.dim;
-
-    var scores: array<f32, 16>;
-
+    var scores: array<f32, 64>;
     var maximum = -3.402823e+38;
-
-    let scale =
-        inverseSqrt(f32(p.dim));
+    let scale = inverseSqrt(f32(p.dim));
 
     for (
         var t = 0u;
@@ -1127,19 +804,12 @@ fn main(
             d < p.dim;
             d = d + 1u
         ) {
-            score +=
-                q[qBase + d] *
-                k[kBase + d];
+            score += q[qBase + d] * k[kBase + d];
         }
 
         score *= scale;
-
         scores[t] = score;
-
-        maximum = max(
-            maximum,
-            score
-        );
+        maximum = max(maximum, score);
     }
 
     var denominator = 0.0;
@@ -1149,17 +819,12 @@ fn main(
         t <= token;
         t = t + 1u
     ) {
-        let value = exp(
-            scores[t] - maximum
-        );
-
+        let value = exp(scores[t] - maximum);
         scores[t] = value;
-
         denominator += value;
     }
 
-    let outBase =
-        row * p.dim;
+    let outBase = row * p.dim;
 
     for (
         var d = 0u;
@@ -1189,7 +854,7 @@ fn main(
 async function runGQA(device, q, k, v, seq) {
     assert(
         seq <= MAX_TOKENS,
-        "GQA 最多支持 16 Token"
+        "GQA 最多支持 64 Token"
     );
 
     return executeKernel(
@@ -1199,7 +864,8 @@ async function runGQA(device, q, k, v, seq) {
         [q, k, v],
         seq * HIDDEN,
         makeParams([
-            seq,            Q_HEADS,
+            seq,
+            Q_HEADS,
             KV_HEADS,
             HEAD_DIM
         ]),
@@ -1302,9 +968,7 @@ fn main(
     }
 
     let g = gate[i];
-
-    let silu =
-        g / (1.0 + exp(-g));
+    let silu = g / (1.0 + exp(-g));
 
     y[i] = silu * up[i];
 }
@@ -1331,8 +995,7 @@ async function runSwiGLU(device, gate, up) {
         Math.ceil(gate.length / 64)
     );
 }
-
-/* =====================================
+    /* =====================================
    LAYER 1 PREFLIGHT
 ===================================== */
 
@@ -1375,7 +1038,7 @@ async function prepare() {
         Number.isInteger(seq) &&
         seq > 0 &&
         seq <= MAX_TOKENS,
-        "Layer 0 Token 数量必须在 1–16"
+        "Layer 0 Token 数量必须在 1–64"
     );
 
     assert(
@@ -1489,7 +1152,8 @@ async function prepare() {
         tensors
     };
 }
-    async function runPreflight() {
+
+async function runPreflight() {
     const report = {
         version: VERSION,
         success: false,
@@ -1733,6 +1397,7 @@ async function saveLayerState(result) {
 
                 } catch (error) {
                     reject(error);
+
                     try {
                         transaction.abort();
                     } catch (_) {}
@@ -1870,7 +1535,9 @@ async function run() {
 
     const box = $("dreamliteLayer1PreflightLog");
 
-    if (box) box.textContent = "";
+    if (box) {
+        box.textContent = "";
+    }
 
     const resultReport = {
         version: VERSION,
@@ -2356,8 +2023,10 @@ async function run() {
             const saveOutcome = await saveLayerState(result);
 
             result.savedToIndexedDB = true;
+
             result.downstreamCheckpointsPreserved =
                 saveOutcome.preserved;
+
             result.downstreamCheckpointsInvalidated =
                 saveOutcome.invalidatedCount;
 
@@ -2422,33 +2091,19 @@ async function run() {
             seq + ",2048]"
         );
 
-        log(
-            "PASS | Layer 1 GPU Execution Complete"
-        );
+        log("PASS | Layer 1 GPU Execution Complete");
 
-        log(
-            "NUMERICAL PARITY = NOT VERIFIED"
-        );
-
-        log(
-            "TRANSFORMER LAYERS 2-27 = NOT EXECUTED"
-        );
-
-        log(
-            "TEXT ENCODER FULL FORWARD = false"
-        );
-
-        log(
-            "IMAGE GENERATION READY = false"
-        );
+        log("NUMERICAL PARITY = NOT VERIFIED");
+        log("TRANSFORMER LAYERS 2-27 = NOT EXECUTED");
+        log("TEXT ENCODER FULL FORWARD = false");
+        log("IMAGE GENERATION READY = false");
 
         log(
             "========== LAYER 1 GPU EXECUTION COMPLETE =========="
         );
 
         if (button) {
-            button.textContent =
-                "Layer 1 执行完成";
+            button.textContent = "Layer 1 执行完成";
         }
 
         return result;
@@ -2489,8 +2144,7 @@ async function run() {
         );
 
         if (button) {
-            button.textContent =
-                "执行失败，请查看日志";
+            button.textContent = "执行失败，请查看日志";
         }
 
         return resultReport;
@@ -2504,7 +2158,7 @@ async function run() {
     }
 }
     /* =====================================
-   UI
+   UI INSTALLATION
 ===================================== */
 
 function installCard() {
@@ -2621,6 +2275,10 @@ function installCard() {
 
     return true;
 }
+
+/* =====================================
+   BOOT
+===================================== */
 
 function boot() {
     if (installCard()) return;
