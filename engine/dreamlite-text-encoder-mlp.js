@@ -1,30 +1,16 @@
 /**
  * DreamLite Text Encoder MLP GPU
- * V0.1.1
+ * V0.1.2
  *
- * Layer 0:
- * Attention Residual
- * -> Post Attention RMSNorm
- * -> Gate Projection
- * -> Up Projection
- * -> SiLU(Gate) * Up
- * -> Down Projection
- * -> MLP Residual
- *
- * Enhanced:
- * - GPU validation error scopes
- * - GPU out-of-memory error scopes
- * - Device lost detection
- * - Shader compilation diagnostics
- * - Pipeline diagnostics
- * - Dispatch / Readback diagnostics
- * - Complete exception serialization
+ * Fix:
+ * GPUDevice.lost is a Promise, not a boolean.
+ * Correct asynchronous GPU device loss detection.
  */
 
 (() => {
 "use strict";
 
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 const MODEL_PATH = "text_encoder/model.safetensors";
 
 const HIDDEN = 2048;
@@ -39,7 +25,7 @@ function assert(condition, message) {
 }
 
 function errorText(error) {
-    if (error == null) return "Unknown error (empty error object)";
+    if (error == null) return "Unknown error";
 
     const parts = [];
 
@@ -59,20 +45,13 @@ function errorText(error) {
         if (error.stack) parts.push("stack=" + error.stack);
     } catch (_) {}
 
-    try {
-        if (error.message === undefined &&
-            error.stack === undefined) {
-            parts.push("json=" + JSON.stringify(error));
-        }
-    } catch (_) {}
-
     return parts.join("\n") || String(error);
 }
 
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | MLP GPU V0.1.1 | " +
+        " | MLP GPU V" + VERSION + " | " +
         message;
 
     console.log("[DreamLite MLP]", line);
@@ -89,15 +68,59 @@ function countElements(shape) {
     return shape.reduce((a, b) => a * Number(b), 1);
 }
 
-function checkDevice(device, stage) {
+/* =========================================
+   GPU DEVICE LOSS CHECK
+========================================= */
+
+async function checkDevice(device, stage) {
     assert(device, stage + ": GPU Device 不存在");
 
-    if (device.lost) {
-        throw new Error(stage + ": GPU Device 已丢失");
+    /*
+     * GPUDevice.lost 是 Promise。
+     * 正常情况下 Promise 不会完成。
+     * 真正丢失时才会 resolve GPUDeviceLostInfo。
+     */
+
+    const lostState = await Promise.race([
+        device.lost.then(info => ({
+            lost: true,
+            info
+        })),
+
+        new Promise(resolve => {
+            setTimeout(
+                () => resolve({ lost: false }),
+                0
+            );
+        })
+    ]);
+
+    if (lostState.lost) {
+        const info = lostState.info || {};
+
+        throw new Error(
+            stage +
+            ": GPU Device 已丢失" +
+            " | reason=" + (info.reason || "unknown") +
+            " | message=" + (info.message || "no details")
+        );
     }
 }
 
+/* =========================================
+   GPU ERROR SCOPES
+========================================= */
+
 async function captureGPUError(device, stage) {
+    /*
+     * push 顺序：
+     * internal
+     * out-of-memory
+     * validation
+     *
+     * pop 必须反向执行。
+     */
+
     const types = [
         "validation",
         "out-of-memory",
@@ -131,7 +154,7 @@ async function captureGPUError(device, stage) {
 }
 
 async function runWithGPUScopes(device, stage, callback) {
-    checkDevice(device, stage);
+    await checkDevice(device, stage);
 
     device.pushErrorScope("internal");
     device.pushErrorScope("out-of-memory");
@@ -157,16 +180,20 @@ async function runWithGPUScopes(device, stage, callback) {
     if (operationError || scopeError) {
         throw new Error(
             stage + " FAILED\n" +
-            (operationError
+            (
+                operationError
                 ? "Operation:\n" + errorText(operationError)
-                : "") +
-            (scopeError
+                : ""
+            ) +
+            (
+                scopeError
                 ? "\nGPU Scope:\n" + errorText(scopeError)
-                : "")
+                : ""
+            )
         );
     }
 
-    checkDevice(device, stage + " 完成");
+    await checkDevice(device, stage + " 完成");
 
     return result;
 }
@@ -217,10 +244,7 @@ function getTensor(model, name, shape) {
 
     assert(
         JSON.stringify(item.shape) === JSON.stringify(shape),
-        "权重 Shape 错误：" +
-        name +
-        " / 实际 " + JSON.stringify(item.shape) +
-        " / 预期 " + JSON.stringify(shape)
+        "权重 Shape 错误：" + name
     );
 
     const elements = countElements(shape);
@@ -332,14 +356,12 @@ function createInputBuffer(device, data, label) {
 
     assert(
         size <= device.limits.maxBufferSize,
-        "GPU Buffer 超限：" + label +
-        " bytes=" + size
+        "GPU Buffer 超限：" + label
     );
 
     assert(
         size <= device.limits.maxStorageBufferBindingSize,
-        "GPU Storage 超限：" + label +
-        " bytes=" + size
+        "GPU Storage 超限：" + label
     );
 
     const buffer = device.createBuffer({
@@ -412,9 +434,7 @@ async function executeKernel(
     let stage = "开始";
 
     try {
-        checkDevice(device, name);
-
-        log("STAGE | " + name + " | Buffer Allocation");
+        await checkDevice(device, name);
 
         stage = "Buffer Allocation";
 
@@ -459,8 +479,6 @@ async function executeKernel(
 
         stage = "Shader Module";
 
-        log("STAGE | " + name + " | Shader Module");
-
         const module = device.createShaderModule({
             code: shader,
             label: name + " Shader"
@@ -473,14 +491,14 @@ async function executeKernel(
                 item => item.type === "error"
             );
 
-            for (const item of info.messages) {
-                if (item.type !== "error") continue;
-
+            for (const item of errors) {
                 log(
-                    "SHADER ERROR | " +
-                    "line=" + item.lineNum +
-                    " column=" + item.linePos +
-                    " | " + item.message
+                    "SHADER ERROR | line=" +
+                    item.lineNum +
+                    " column=" +
+                    item.linePos +
+                    " | " +
+                    item.message
                 );
             }
 
@@ -493,8 +511,6 @@ async function executeKernel(
         log("PASS | " + name + " Shader Module");
 
         stage = "Pipeline Creation";
-
-        log("STAGE | " + name + " | Pipeline Creation");
 
         const pipeline = await device.createComputePipelineAsync({
             layout: "auto",
@@ -600,15 +616,8 @@ async function executeKernel(
         return result;
 
     } catch (error) {
-        log(
-            "FAILED STAGE | " + name +
-            " | " + stage
-        );
-
-        log(
-            "DETAILED ERROR | " + errorText(error)
-        );
-
+        log("FAILED STAGE | " + name + " | " + stage);
+        log("DETAILED ERROR | " + errorText(error));
         throw error;
 
     } finally {
@@ -817,7 +826,7 @@ async function runLinear(
 }
 
 /* =========================================
-   SILU(GATE) * UP
+   SWIGLU
 ========================================= */
 
 const ACTIVATION_SHADER = `
@@ -955,7 +964,7 @@ async function run() {
     if (output) output.textContent = "";
 
     try {
-        log("========== DREAMLITE MLP GPU V0.1.1 ==========");
+        log("========== DREAMLITE MLP GPU V" + VERSION + " ==========");
 
         const runtime = window.DreamLiteLocal?.runtime;
 
@@ -968,7 +977,7 @@ async function run() {
 
         const device = runtime.device;
 
-        checkDevice(device, "MLP 初始化");
+        await checkDevice(device, "MLP 初始化");
 
         log("PASS | 复用现有 Runtime");
         log("PASS | 复用现有 GPU Device");
@@ -978,7 +987,7 @@ async function run() {
         log("GPU MAX BUFFER | " + device.limits.maxBufferSize);
         log("GPU MAX STORAGE | " + device.limits.maxStorageBufferBindingSize);
 
-        const lostPromise = device.lost.then(info => {
+        device.lost.then(info => {
             log(
                 "GPU DEVICE LOST | reason=" +
                 (info.reason || "unknown") +
@@ -994,7 +1003,7 @@ async function run() {
 
         assert(
             attention && attention.success === true,
-            "请先成功运行 Attention GPU V0.2.1"
+            "请先成功运行 Attention GPU"
         );
 
         assert(
@@ -1005,7 +1014,7 @@ async function run() {
         const seq = Number(attention.sequenceLength);
 
         assert(
-            Number.isInteger(seq) && seq > 0 && seq <= 16,
+            Number.isInteger(seq) && seq > 0 && seq <= 64,
             "Attention Sequence Length 错误"
         );
 
@@ -1302,8 +1311,7 @@ function install() {
         <p class="hint">
             复用现有 Runtime、GPU 和 IndexedDB。
             运行真实 Layer 0 MLP 权重。
-            新增 GPU Validation、显存错误、
-            Shader、Pipeline、Dispatch 和 Readback 诊断。
+            修正 GPU Device Lost Promise 检测。
         </p>
 
         <button
