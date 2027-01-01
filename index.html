@@ -1351,56 +1351,54 @@ error
 <!-- DreamLite Text Encoder Final RMSNorm GPU Stage V1.0.0 -->
 <script src="./engine/dreamlite-text-encoder-finalize.js?v=1.0.0"></script>
 
-<!-- Final Norm 卡片自动移动到图片页面顶部 -->
+<!-- Final Norm 卡片移动到 GPU 顺序执行区：紧接 Layer 1 控制台下方 -->
 <script>
 (function(){
 "use strict";
 
-const CARD_ID="dreamliteFinalNormCard";
-const TARGET_ID="tab-image";
+const CARD_ID = "dreamliteFinalNormCard";
+const SEQUENCE_ID = "dreamliteLayer0SequenceCard";
+const LAYER1_ID = "dreamliteLayer1QuickCard";
 
 function moveFinalNormCard(){
-const card=document.getElementById(CARD_ID);
-const target=document.getElementById(TARGET_ID);
+    const card = document.getElementById(CARD_ID);
+    const sequence = document.getElementById(SEQUENCE_ID);
+    const layer1 = document.getElementById(LAYER1_ID);
 
-if(!card||!target)return false;
+    if(!card || !sequence || !layer1) return false;
+    if(layer1.parentElement !== sequence) return false;
 
-if(target.firstElementChild!==card){
-target.insertBefore(card,target.firstElementChild);
-}
+    const expectedNext = layer1.nextElementSibling;
+    if(card.parentElement !== sequence || expectedNext !== card){
+        sequence.insertBefore(card, expectedNext);
+    }
 
-console.log(
-"[DreamLite Final Norm Position] PASS | Card moved to top"
-);
-
-return true;
+    console.log("[DreamLite Final Norm Position] PASS | Moved below Layer 1");
+    return true;
 }
 
 function boot(){
-if(moveFinalNormCard())return;
+    if(moveFinalNormCard()) return;
 
-const observer=new MutationObserver(()=>{
-if(moveFinalNormCard()){
-observer.disconnect();
-}
-});
+    const observer = new MutationObserver(()=>{
+        if(moveFinalNormCard()){
+            observer.disconnect();
+        }
+    });
 
-observer.observe(document.documentElement,{
-childList:true,
-subtree:true
-});
+    observer.observe(document.documentElement,{
+        childList:true,
+        subtree:true
+    });
 
-setTimeout(()=>{
-observer.disconnect();
-},30000);
+    setTimeout(()=>observer.disconnect(),30000);
 }
 
-if(document.readyState==="loading"){
-document.addEventListener("DOMContentLoaded",boot,{once:true});
+if(document.readyState === "loading"){
+    document.addEventListener("DOMContentLoaded",boot,{once:true});
 }else{
-boot();
+    boot();
 }
-
 })();
 </script>
 
