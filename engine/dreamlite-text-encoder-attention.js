@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder Attention GPU
- * V0.2.2
+ * V0.2.2 + V55 DEBUG TRACE
  *
  * Qwen3-VL Layer 0 Attention:
  * - Real Embedding
@@ -11,6 +11,11 @@
  * - Causal GQA Attention
  * - O Projection
  * - Attention Residual
+ *
+ * V55:
+ * - Expose exact GPU forward intermediates
+ * - Expose real model weights
+ * - No copies of large arrays
  *
  * Reuse existing Runtime / GPU / IndexedDB.
  * No API / No server / No model re-import.
@@ -1639,6 +1644,49 @@ async function run() {
 
             outputStats: stats,
 
+            /*
+             * V55 DEBUG TRACE
+             *
+             * 这里保存的是本次真实 GPU 前向使用的数组引用。
+             * 不复制大型权重，不重新读取模型。
+             *
+             * 后续 CPU/GPU parity audit 可以直接读取这些数据。
+             */
+            debug: {
+                epsilon,
+                theta,
+
+                embedding,
+                inputNorm,
+                inputNormWeight,
+
+                q,
+                k,
+                v,
+
+                qBias,
+                kBias,
+                vBias,
+
+                qWeight,
+                kWeight,
+                vWeight,
+
+                qNorm,
+                kNorm,
+                qNormWeight,
+                kNormWeight,
+
+                qRope,
+                kRope,
+
+                attentionOutput,
+
+                oProjected,
+                oWeight,
+                oBias
+            },
+
             hiddenStates,
 
             fullLayer0: false,
@@ -1647,6 +1695,16 @@ async function run() {
 
         window.DreamLiteTextEncoderAttentionResult =
             result;
+
+        log("PASS | V55 Debug Trace Export");
+        log("DEBUG | Real Embedding = available");
+        log("DEBUG | Input RMSNorm = available");
+        log("DEBUG | Q/K/V = available");
+        log("DEBUG | Q/K RMSNorm = available");
+        log("DEBUG | Q/K RoPE = available");
+        log("DEBUG | GQA Output = available");
+        log("DEBUG | O Projection = available");
+        log("DEBUG | Real Weights = available");
 
         log("========== ATTENTION FINAL REPORT ==========");
 
@@ -1750,6 +1808,7 @@ function install() {
             Q/K/V、Q/K RMSNorm、Text RoPE、
             Causal GQA、O Projection 和 Residual。
             支持最多 64 Token，复用本地模型，不重新导入。
+            V55 Debug Trace 已启用。
         </p>
 
         <button
