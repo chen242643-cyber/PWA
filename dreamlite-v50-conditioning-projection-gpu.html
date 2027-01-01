@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#100f18">
-<title>DreamLite V50 Conditioning Projection GPU Fix</title>
+<title>DreamLite V50 Conditioning Projection GPU Validation</title>
 <style>
 :root{
  --bg:#100f18;--panel:#1c1a29;--pink:#ff83bd;
@@ -43,13 +43,14 @@ button:disabled{opacity:.45}
 </head>
 <body>
 
-<h1>DreamLite V50 GPU Fix</h1>
+<h1>DreamLite V50 GPU Validation</h1>
 
 <div class="hint">
-V50 修正版：真实 Conditioning Projection GPU 验证<br>
-修复 Uniform Buffer 16 字节对齐<br>
-增加 Shader 编译及 GPU Validation 检查<br>
-增加严格 CPU / GPU 数值一致性判定<br>
+V50 修正版<br>
+修复 GPUBuffer COPY_DST 权限遗漏<br>
+修复 GPU Validation 检查范围<br>
+验证真实 Conditioning Projection 权重<br>
+CPU / WebGPU Linear、RMSNorm、LayerNorm 对照<br>
 不重新导入模型，不修改 IndexedDB
 </div>
 
@@ -68,7 +69,7 @@ encoder_hid_proj.1.weight [2304]
 <div id="progress" style="margin-top:12px">
 <div id="bar"></div>
 </div>
-<button id="run">开始 V50 GPU 修复验证</button>
+<button id="run">开始 V50 GPU 验证</button>
 </div>
 
 <div class="panel">
@@ -104,7 +105,7 @@ function log(s){
  lines.push(line);
  $("log").textContent=lines.join("\n");
  $("log").scrollTop=$("log").scrollHeight;
- console.log("[V50 FIX]",s);
+ console.log("[V50]",s);
 }
 
 function check(v,m){
@@ -116,7 +117,7 @@ function progress(p,s){
  $("status").textContent=s;
 }
 
-function stats(x){
+function report(name,x){
  let min=Infinity,max=-Infinity,sum=0,sq=0;
  let finite=0,nan=0,inf=0;
 
@@ -133,29 +134,25 @@ function stats(x){
   sq+=v*v;
  }
 
- return {
+ const result={
   min,max,
   mean:sum/Math.max(1,finite),
   rms:Math.sqrt(sq/Math.max(1,finite)),
   finite,nan,inf
  };
-}
-
-function report(name,x){
- const s=stats(x);
 
  log(
   name+
-  " | min="+s.min+
-  " | max="+s.max+
-  " | mean="+s.mean+
-  " | RMS="+s.rms+
-  " | finite="+s.finite+
-  " | NaN="+s.nan+
-  " | Inf="+s.inf
+  " | min="+result.min+
+  " | max="+result.max+
+  " | mean="+result.mean+
+  " | RMS="+result.rms+
+  " | finite="+result.finite+
+  " | NaN="+result.nan+
+  " | Inf="+result.inf
  );
 
- return s;
+ return result;
 }
 
 function compare(name,a,b){
@@ -281,6 +278,12 @@ function makeInput(){
  return x;
 }
 
+/*
+ * 关键修复：
+ * queue.writeBuffer 要求目标 Buffer 具有 COPY_DST。
+ * 所有通过本函数创建并写入数据的 Buffer
+ * 都自动增加 COPY_DST。
+ */
 function gpuBuffer(device,data,usage){
  const size=Math.max(
   16,
@@ -289,12 +292,63 @@ function gpuBuffer(device,data,usage){
 
  const b=device.createBuffer({
   size,
-  usage
+  usage:usage|GPUBufferUsage.COPY_DST
  });
 
  device.queue.writeBuffer(b,0,data);
 
  return b;
+}
+
+/*
+ * Validation Scope 必须覆盖：
+ * Buffer 创建、writeBuffer、BindGroup、
+ * Command Encoder、提交及 GPU 执行。
+ */
+async function withValidationScope(device,label,fn){
+ device.pushErrorScope("validation");
+
+ let popped=false;
+
+ try{
+  const result=await fn();
+
+  await device.queue.onSubmittedWorkDone();
+
+  const pending=device.popErrorScope();
+  popped=true;
+
+  const error=await pending;
+
+  if(error){
+   throw new Error(
+    label+" GPU Validation Error: "+error.message
+   );
+  }
+
+  return result;
+
+ }finally{
+  if(!popped){
+   try{
+    const pending=device.popErrorScope();
+    popped=true;
+    const error=await pending;
+
+    if(error){
+     log(
+      "VALIDATION ERROR | "+label+
+      " | "+error.message
+     );
+    }
+   }catch(e){
+    log(
+     "VALIDATION SCOPE CLEANUP | "+
+     label+" | "+e.message
+    );
+   }
+  }
+ }
 }
 
 async function compileShader(device,code,label){
@@ -317,7 +371,8 @@ async function compileShader(device,code,label){
    for(const e of errors){
     log(
      "SHADER COMPILE ERROR | "+
-     label+" | line="+e.lineNum+
+     label+
+     " | line="+e.lineNum+
      " | "+e.message
     );
    }
@@ -365,96 +420,113 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
  Y[idx]=sum;
 }`;
 
- const module=await compileShader(
-  device,shader,"Linear"
- );
-
- const pipeline=device.createComputePipeline({
-  layout:"auto",
-  compute:{module,entryPoint:"main"}
- });
-
- const xb=gpuBuffer(device,x,GPUBufferUsage.STORAGE);
- const wb=gpuBuffer(device,w,GPUBufferUsage.STORAGE);
- const bb=gpuBuffer(device,b,GPUBufferUsage.STORAGE);
-
- const outputSize=TOKENS*OUT*4;
-
- const yb=device.createBuffer({
-  size:outputSize,
-  usage:GPUBufferUsage.STORAGE|
-   GPUBufferUsage.COPY_SRC
- });
-
- const rb=device.createBuffer({
-  size:outputSize,
-  usage:GPUBufferUsage.COPY_DST|
-   GPUBufferUsage.MAP_READ
- });
-
- // 关键修复：16 字节 Uniform Buffer
- const params=new Uint32Array([
-  IN,OUT,TOKENS,0
- ]);
-
- const pb=gpuBuffer(
-  device,params,GPUBufferUsage.UNIFORM
- );
-
- check(pb.size===16,"Linear Uniform Buffer 必须为16字节");
-
- const group=device.createBindGroup({
-  layout:pipeline.getBindGroupLayout(0),
-  entries:[
-   {binding:0,resource:{buffer:xb}},
-   {binding:1,resource:{buffer:wb}},
-   {binding:2,resource:{buffer:bb}},
-   {binding:3,resource:{buffer:yb}},
-   {binding:4,resource:{buffer:pb}}
-  ]
- });
-
- device.pushErrorScope("validation");
+ let buffers=[];
 
  try{
-  const encoder=device.createCommandEncoder();
-  const pass=encoder.beginComputePass();
+  return await withValidationScope(
+   device,
+   "Linear",
+   async()=>{
+    const module=await compileShader(
+     device,shader,"Linear"
+    );
 
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0,group);
+    const pipeline=device.createComputePipeline({
+     layout:"auto",
+     compute:{module,entryPoint:"main"}
+    });
 
-  pass.dispatchWorkgroups(
-   Math.ceil(TOKENS*OUT/64)
+    const xb=gpuBuffer(
+     device,x,GPUBufferUsage.STORAGE
+    );
+    buffers.push(xb);
+
+    const wb=gpuBuffer(
+     device,w,GPUBufferUsage.STORAGE
+    );
+    buffers.push(wb);
+
+    const bb=gpuBuffer(
+     device,b,GPUBufferUsage.STORAGE
+    );
+    buffers.push(bb);
+
+    const outputSize=TOKENS*OUT*4;
+
+    const yb=device.createBuffer({
+     size:outputSize,
+     usage:GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_SRC
+    });
+    buffers.push(yb);
+
+    const rb=device.createBuffer({
+     size:outputSize,
+     usage:GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.MAP_READ
+    });
+    buffers.push(rb);
+
+    const params=new Uint32Array([
+     IN,OUT,TOKENS,0
+    ]);
+
+    const pb=gpuBuffer(
+     device,params,GPUBufferUsage.UNIFORM
+    );
+    buffers.push(pb);
+
+    check(pb.size===16,"Linear Uniform Buffer 必须为16字节");
+
+    log(
+     "BUFFER CHECK | Linear | COPY_DST enabled"
+    );
+
+    const group=device.createBindGroup({
+     layout:pipeline.getBindGroupLayout(0),
+     entries:[
+      {binding:0,resource:{buffer:xb}},
+      {binding:1,resource:{buffer:wb}},
+      {binding:2,resource:{buffer:bb}},
+      {binding:3,resource:{buffer:yb}},
+      {binding:4,resource:{buffer:pb}}
+     ]
+    });
+
+    const encoder=device.createCommandEncoder();
+    const pass=encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0,group);
+
+    pass.dispatchWorkgroups(
+     Math.ceil(TOKENS*OUT/64)
+    );
+
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+     yb,0,rb,0,outputSize
+    );
+
+    device.queue.submit([encoder.finish()]);
+
+    await device.queue.onSubmittedWorkDone();
+
+    await rb.mapAsync(GPUMapMode.READ);
+
+    const result=new Float32Array(
+     rb.getMappedRange().slice(0)
+    );
+
+    rb.unmap();
+
+    return result;
+   }
   );
-
-  pass.end();
-
-  encoder.copyBufferToBuffer(
-   yb,0,rb,0,outputSize
-  );
-
-  device.queue.submit([encoder.finish()]);
-
-  await device.queue.onSubmittedWorkDone();
-
-  const gpuError=await device.popErrorScope();
-
-  if(gpuError){
-   throw new Error("Linear GPU Validation: "+gpuError.message);
-  }
-
-  await rb.mapAsync(GPUMapMode.READ);
-
-  const result=new Float32Array(
-   rb.getMappedRange().slice(0)
-  );
-
-  rb.unmap();
-
-  return result;
 
  }finally{
-  for(const b of [xb,wb,bb,yb,rb,pb]){
+  for(const b of buffers){
    try{b.destroy()}catch(e){}
   }
  }
@@ -531,88 +603,106 @@ fn main(@builtin(global_invocation_id) gid:vec3<u32>){
 }
 
 async function gpuNorm(device,x,w,kind){
- const module=await compileShader(
-  device,normShader(kind),kind+"Norm"
- );
-
- const pipeline=device.createComputePipeline({
-  layout:"auto",
-  compute:{module,entryPoint:"main"}
- });
-
- const xb=gpuBuffer(device,x,GPUBufferUsage.STORAGE);
- const wb=gpuBuffer(device,w,GPUBufferUsage.STORAGE);
-
- const size=x.length*4;
-
- const yb=device.createBuffer({
-  size,
-  usage:GPUBufferUsage.STORAGE|
-   GPUBufferUsage.COPY_SRC
- });
-
- const rb=device.createBuffer({
-  size,
-  usage:GPUBufferUsage.COPY_DST|
-   GPUBufferUsage.MAP_READ
- });
-
- // 关键修复：两个参数 + 两个 padding = 16 字节
- const pb=gpuBuffer(
-  device,
-  new Uint32Array([OUT,TOKENS,0,0]),
-  GPUBufferUsage.UNIFORM
- );
-
- check(pb.size===16,kind+" Uniform Buffer 必须为16字节");
-
- const group=device.createBindGroup({
-  layout:pipeline.getBindGroupLayout(0),
-  entries:[
-   {binding:0,resource:{buffer:xb}},
-   {binding:1,resource:{buffer:wb}},
-   {binding:2,resource:{buffer:yb}},
-   {binding:3,resource:{buffer:pb}}
-  ]
- });
-
- device.pushErrorScope("validation");
+ const shader=normShader(kind);
+ let buffers=[];
 
  try{
-  const encoder=device.createCommandEncoder();
-  const pass=encoder.beginComputePass();
+  return await withValidationScope(
+   device,
+   kind+"Norm",
+   async()=>{
+    const module=await compileShader(
+     device,shader,kind+"Norm"
+    );
 
-  pass.setPipeline(pipeline);
-  pass.setBindGroup(0,group);
-  pass.dispatchWorkgroups(TOKENS);
-  pass.end();
+    const pipeline=device.createComputePipeline({
+     layout:"auto",
+     compute:{module,entryPoint:"main"}
+    });
 
-  encoder.copyBufferToBuffer(
-   yb,0,rb,0,size
+    const xb=gpuBuffer(
+     device,x,GPUBufferUsage.STORAGE
+    );
+    buffers.push(xb);
+
+    const wb=gpuBuffer(
+     device,w,GPUBufferUsage.STORAGE
+    );
+    buffers.push(wb);
+
+    const size=x.length*4;
+
+    const yb=device.createBuffer({
+     size,
+     usage:GPUBufferUsage.STORAGE|
+      GPUBufferUsage.COPY_SRC
+    });
+    buffers.push(yb);
+
+    const rb=device.createBuffer({
+     size,
+     usage:GPUBufferUsage.COPY_DST|
+      GPUBufferUsage.MAP_READ
+    });
+    buffers.push(rb);
+
+    const pb=gpuBuffer(
+     device,
+     new Uint32Array([OUT,TOKENS,0,0]),
+     GPUBufferUsage.UNIFORM
+    );
+    buffers.push(pb);
+
+    check(
+     pb.size===16,
+     kind+" Uniform Buffer 必须为16字节"
+    );
+
+    log(
+     "BUFFER CHECK | "+kind+
+     "Norm | COPY_DST enabled"
+    );
+
+    const group=device.createBindGroup({
+     layout:pipeline.getBindGroupLayout(0),
+     entries:[
+      {binding:0,resource:{buffer:xb}},
+      {binding:1,resource:{buffer:wb}},
+      {binding:2,resource:{buffer:yb}},
+      {binding:3,resource:{buffer:pb}}
+     ]
+    });
+
+    const encoder=device.createCommandEncoder();
+    const pass=encoder.beginComputePass();
+
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0,group);
+    pass.dispatchWorkgroups(TOKENS);
+    pass.end();
+
+    encoder.copyBufferToBuffer(
+     yb,0,rb,0,size
+    );
+
+    device.queue.submit([encoder.finish()]);
+
+    await device.queue.onSubmittedWorkDone();
+
+    await rb.mapAsync(GPUMapMode.READ);
+
+    const result=new Float32Array(
+     rb.getMappedRange().slice(0)
+    );
+
+    rb.unmap();
+
+    return result;
+   }
   );
-
-  device.queue.submit([encoder.finish()]);
-
-  await device.queue.onSubmittedWorkDone();
-
-  const gpuError=await device.popErrorScope();
-
-  if(gpuError){
-   throw new Error(kind+" GPU Validation: "+gpuError.message);
-  }
-
-  await rb.mapAsync(GPUMapMode.READ);
-
-  const result=new Float32Array(
-   rb.getMappedRange().slice(0)
-  );
-
-  rb.unmap();
-
-  return result;
 
  }finally{
-  for(const b of [xb,wb,yb,rb,pb]){
+  for(const b of buffers){
    try{b.destroy()}catch(e){}
   }
  }
@@ -625,7 +715,6 @@ async function run(){
  $("run").disabled=true;
  $("log").textContent="";
  $("result").textContent="正在运行";
-
  lines=[];
 
  let resultStatus="FAIL";
@@ -652,8 +741,10 @@ async function run(){
   log("MODEL FILES | "+init.files);
   log("MODEL CHUNKS | "+init.chunks);
   log("GPU maxBufferSize | "+init.limits.maxBufferSize);
-  log("GPU maxStorageBufferBindingSize | "+
-   init.limits.maxStorageBufferBindingSize);
+  log(
+   "GPU maxStorageBufferBindingSize | "+
+   init.limits.maxStorageBufferBindingSize
+  );
 
   const device=runtime.device;
 
@@ -763,12 +854,21 @@ async function run(){
   progress(75,"执行 RMSNorm 候选验证");
 
   const cpuRms=cpuRMSNorm(cpu,N);
-  const gpuRms=await gpuNorm(
-   device,cpu,N,"RMS"
+  const gpuRms=await gpuNorm(device,cpu,N,"RMS");
+
+  const cpuRmsStats=report(
+   "CPU RMSNorm Candidate",cpuRms
   );
 
-  report("CPU RMSNorm Candidate",cpuRms);
-  report("GPU RMSNorm Candidate",gpuRms);
+  const gpuRmsStats=report(
+   "GPU RMSNorm Candidate",gpuRms
+  );
+
+  check(
+   cpuRmsStats.nan===0&&cpuRmsStats.inf===0&&
+   gpuRmsStats.nan===0&&gpuRmsStats.inf===0,
+   "RMSNorm 出现 NaN / Inf"
+  );
 
   const rms=compare(
    "RMSNORM CPU / GPU PARITY",
@@ -790,12 +890,21 @@ async function run(){
   progress(85,"执行 LayerNorm 候选验证");
 
   const cpuLn=cpuLayerNorm(cpu,N);
-  const gpuLn=await gpuNorm(
-   device,cpu,N,"LAYER"
+  const gpuLn=await gpuNorm(device,cpu,N,"LAYER");
+
+  const cpuLnStats=report(
+   "CPU LayerNorm Candidate",cpuLn
   );
 
-  report("CPU LayerNorm Candidate",cpuLn);
-  report("GPU LayerNorm Candidate",gpuLn);
+  const gpuLnStats=report(
+   "GPU LayerNorm Candidate",gpuLn
+  );
+
+  check(
+   cpuLnStats.nan===0&&cpuLnStats.inf===0&&
+   gpuLnStats.nan===0&&gpuLnStats.inf===0,
+   "LayerNorm 出现 NaN / Inf"
+  );
 
   const ln=compare(
    "LAYERNORM CPU / GPU PARITY",
@@ -814,7 +923,7 @@ async function run(){
    "LayerNorm CPU/GPU 数值不一致"
   );
 
-  log("========== V50 FIX FINAL RESULT ==========");
+  log("========== V50 FINAL RESULT ==========");
 
   log("REAL PROJECTION WEIGHTS | PASS");
   log("LINEAR CPU/GPU | PASS");
@@ -837,9 +946,9 @@ async function run(){
   progress(100,"V50 GPU 验证全部通过");
 
   $("result").textContent=
-   "V50 GPU 验证通过。"+
-   "真实投影权重 CPU/GPU Linear、RMSNorm、LayerNorm 对照均通过。"+
-   "尚未执行真实 Prompt 和完整生图。";
+   "V50 GPU 数值验证通过。"+
+   "真实投影权重 Linear、RMSNorm、LayerNorm CPU/GPU 对照通过。"+
+   "注意：尚未执行真实 Prompt 和完整生图。";
 
  }catch(e){
   log("========== V50 FIX FAILED ==========");
