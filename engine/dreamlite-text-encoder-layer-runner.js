@@ -1,11 +1,11 @@
 /**
  * DreamLite Transformer Layer Runner 2-27
- * Version 1.0.1 + SAFE K RMS DIAGNOSTICS
+ * Version 1.0.1 + MLP RESIDUAL DIAGNOSTIC / GPU RETRY
  *
- * Read-only diagnostics:
- * K Projection Input / K RMSNorm Weight / GPU Output
- *
- * Existing GPU execution and checkpoint mechanism preserved.
+ * K RMSNorm diagnostics retained.
+ * MLP residual inputs / CPU reference / GPU output diagnostics added.
+ * One GPU retry on all-zero residual readback.
+ * CPU is diagnostic only; never accepted as GPU output.
  */
 
 (() => {
@@ -857,18 +857,152 @@ async function executeLayer(
 
     weight = null;
 
-    /* 16. MLP Residual */
+    /* 16. MLP Residual - DIAGNOSTIC + GPU RETRY */
 
-    const output = await kernel.runResidual(
-        device,
-        down,
-        attentionResidual,
-        label + "MLP Residual"
+    logArrayStats(
+        label + "MLP Gate",
+        gate
     );
+
+    logArrayStats(
+        label + "MLP Up",
+        up
+    );
+
+    logArrayStats(
+        label + "MLP SiLU Gate*Up",
+        activated
+    );
+
+    logArrayStats(
+        label + "MLP Down Projection",
+        down
+    );
+
+    logArrayStats(
+        label + "MLP Residual Input (Attention Residual)",
+        attentionResidual
+    );
+
+    assert(
+        down.length === seq * HIDDEN &&
+        attentionResidual.length === seq * HIDDEN,
+        label + "MLP Residual 输入 Shape 错误"
+    );
+
+    // CPU 仅作独立诊断；最终输出必须来自 GPU。
+    const cpuResidual = new Float32Array(down.length);
+
+    for (let i = 0; i < down.length; i++) {
+        cpuResidual[i] =
+            down[i] + attentionResidual[i];
+    }
+
+    logArrayStats(
+        label + "MLP Residual CPU Reference",
+        cpuResidual
+    );
+
+    let output;
+
+    try {
+        output = await kernel.runResidual(
+            device,
+            down,
+            attentionResidual,
+            label + "MLP Residual"
+        );
+
+    } catch (firstError) {
+        const message = String(
+            firstError && firstError.message
+                ? firstError.message
+                : firstError
+        );
+
+        if (!message.includes("输出全部为零")) {
+            throw firstError;
+        }
+
+        log(
+            "WARN | " + label +
+            "MLP Residual 首次 GPU 输出全零；保留输入并重试一次 GPU Dispatch"
+        );
+
+        await waitFrame();
+
+        try {
+            output = await kernel.runResidual(
+                device,
+                down,
+                attentionResidual,
+                label + "MLP Residual Retry"
+            );
+
+            log(
+                "PASS | " + label +
+                "MLP Residual GPU Retry 成功"
+            );
+
+        } catch (retryError) {
+            const retryMessage = String(
+                retryError && retryError.message
+                    ? retryError.message
+                    : retryError
+            );
+
+            log(
+                "DIAG | " + label +
+                "MLP Residual GPU Retry 失败 | " +
+                retryMessage
+            );
+
+            throw new Error(
+                label +
+                "MLP Residual GPU 首次与重试均失败；CPU Reference 仅用于诊断，未替代 GPU。原始错误：" +
+                message +
+                "；重试错误：" +
+                retryMessage
+            );
+        }
+    }
 
     assert(
         output.length === seq * HIDDEN,
         label + "最终输出 Shape 错误"
+    );
+
+    logArrayStats(
+        label + "MLP Residual GPU Output",
+        output
+    );
+
+    let residualMaxAbsDiff = 0;
+    let residualSquaredError = 0;
+
+    for (let i = 0; i < output.length; i++) {
+        const diff = Math.abs(
+            output[i] - cpuResidual[i]
+        );
+
+        if (diff > residualMaxAbsDiff) {
+            residualMaxAbsDiff = diff;
+        }
+
+        residualSquaredError += diff * diff;
+    }
+
+    const residualRMSE = Math.sqrt(
+        residualSquaredError /
+        Math.max(1, output.length)
+    );
+
+    log(
+        "DIAG | " + label +
+        "MLP Residual GPU/CPU | maxAbsDiff=" +
+        residualMaxAbsDiff +
+        " | RMSE=" +
+        residualRMSE
     );
 
     const stats = kernel.checkFinite(
@@ -1298,7 +1432,7 @@ function installCard() {
         <p class="hint">
             当前 RoPE 路径为 Text-only Split-Half。
             Numerical Parity 尚未验证。
-            已增加 K RMSNorm 输入与权重诊断。
+            已增加 K RMSNorm 与 MLP Residual 诊断。
         </p>
 
         <div class="row">
