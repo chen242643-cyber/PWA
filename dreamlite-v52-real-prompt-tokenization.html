@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V52 Real Prompt Tokenization</title>
+<style>
+:root{
+ --bg:#100f18;
+ --panel:#1c1a29;
+ --pink:#ff83bd;
+ --violet:#a78bfa;
+ --green:#54e6a5;
+ --red:#ff667e;
+ --text:#f5f1fa;
+ --muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;
+ padding:18px 16px 40px;
+ background:var(--bg);
+ color:var(--text);
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:16px}
+.panel{
+ background:var(--panel);
+ border:1px solid #393348;
+ border-radius:14px;
+ padding:15px;
+ margin:14px 0;
+}
+.hint{
+ color:var(--muted);
+ font-size:13px;
+ line-height:1.8;
+}
+textarea{
+ width:100%;
+ min-height:90px;
+ padding:12px;
+ margin-top:8px;
+ border-radius:9px;
+ border:1px solid #514765;
+ background:#292536;
+ color:white;
+ font-size:14px;
+}
+button{
+ width:100%;
+ padding:14px;
+ margin-top:12px;
+ border:0;
+ border-radius:10px;
+ background:var(--violet);
+ color:#171321;
+ font-weight:bold;
+ font-size:15px;
+}
+button:disabled{opacity:.45}
+#progress{
+ height:10px;
+ background:#090811;
+ border-radius:20px;
+ overflow:hidden;
+}
+#bar{
+ height:100%;
+ width:0;
+ background:linear-gradient(90deg,#a78bfa,#ff83bd);
+}
+.status,#log{
+ background:#090811;
+ padding:12px;
+ border-radius:9px;
+ font-size:12px;
+ line-height:1.7;
+ overflow-wrap:anywhere;
+}
+#log{
+ white-space:pre-wrap;
+ font-family:monospace;
+ max-height:65vh;
+ overflow:auto;
+}
+</style>
+</head>
+<body>
+
+<h1>DreamLite V52</h1>
+
+<div class="hint">
+真实 Prompt Tokenization<br>
+使用已导入的 Tokenizer 权重文件<br>
+官方 DreamLite 文生图模板<br>
+核对模板前缀 34 Token<br>
+不重新导入模型，不修改 IndexedDB
+</div>
+
+<div class="panel">
+<h2>Prompt</h2>
+<textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
+</div>
+
+<div class="panel">
+<h2>运行状态</h2>
+<div id="status" class="status">等待启动</div>
+<div id="progress" style="margin-top:12px">
+<div id="bar"></div>
+</div>
+<button id="run">开始 V52 真实 Tokenization</button>
+</div>
+
+<div class="panel">
+<h2>完整诊断日志</h2>
+<div id="log">等待运行……</div>
+<button id="copy">复制完整日志</button>
+</div>
+
+<div class="panel">
+<h2>最终结果</h2>
+<div id="result" class="status">尚未运行</div>
+</div>
+
+<script type="module">
+
+import {
+ WebGPURuntime
+} from "./engine/webgpu-runtime.js?v=18.0.0";
+
+const $=id=>document.getElementById(id);
+
+const PREFIX =
+"<|im_start|>system\n"+
+"Describe the image by detailing the color, shape, size, texture, "+
+"quantity, text, spatial relationships of the objects and background:"+
+"<|im_end|>\n"+
+"<|im_start|>user\n";
+
+const SUFFIX =
+"<|im_end|>\n"+
+"<|im_start|>assistant\n";
+
+const EXPECTED_PREFIX_TOKENS=34;
+
+let runtime=null;
+let busy=false;
+let lines=[];
+
+function log(s){
+ const line=new Date().toLocaleTimeString()+" | "+s;
+ lines.push(line);
+ $("log").textContent=lines.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+ console.log("[V52]",s);
+}
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("status").textContent=s;
+}
+
+function installTokenizerScript(){
+ return new Promise((resolve,reject)=>{
+  if(window.DreamLiteTokenizerLoader){
+   resolve();
+   return;
+  }
+
+  const script=document.createElement("script");
+
+  script.src="./engine/dreamlite-tokenizer.js?v=1.3.0";
+
+  script.onload=()=>resolve();
+
+  script.onerror=()=>reject(
+   new Error("Tokenizer JavaScript 加载失败")
+  );
+
+  document.head.appendChild(script);
+ });
+}
+
+function formatIds(ids,max=160){
+ const shown=ids.slice(0,max);
+
+ return shown.map((id,i)=>
+  i+":"+id
+ ).join(" ");
+
+}
+
+function inspectSpecialTokens(tokenizer){
+ const info=tokenizer.getInfo();
+
+ log("========== TOKENIZER INFO ==========");
+ log("VERSION | "+info.version);
+ log("VOCAB SIZE | "+info.vocabSize);
+ log("MERGE COUNT | "+info.mergeCount);
+ log("ADDED TOKEN COUNT | "+info.addedTokenCount);
+ log("SPECIAL TOKEN COUNT | "+info.specialCount);
+
+ const report=info.addedTokens||[];
+
+ const targets=[
+  "<|im_start|>",
+  "<|im_end|>",
+  "<|endoftext|>"
+ ];
+
+ for(const target of targets){
+  const found=report.find(x=>x.content===target);
+
+  if(found){
+   log(
+    "SPECIAL TOKEN PASS | "+target+
+    " | id="+found.id+
+    " | special="+found.special
+   );
+  }else{
+   log("SPECIAL TOKEN MISSING | "+target);
+  }
+ }
+
+ return report;
+}
+
+async function run(){
+
+ if(busy)return;
+
+ busy=true;
+ $("run").disabled=true;
+ $("log").textContent="";
+ $("result").textContent="正在执行……";
+ lines=[];
+
+ try{
+
+  log("========== DREAMLITE V52 ==========");
+  log("START | REAL PROMPT TOKENIZATION");
+
+  assert(window.isSecureContext,
+   "需要 HTTPS 或 localhost");
+
+  assert(navigator.gpu,
+   "WebGPU 不可用");
+
+  assert(window.indexedDB,
+   "IndexedDB 不可用");
+
+  log("PASS | Secure Context / WebGPU / IndexedDB");
+
+  progress(5,"初始化现有 Runtime");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  assert(init.success,"Runtime 初始化失败");
+
+  log("PASS | Existing Runtime");
+  log("MODEL FILES | "+init.files);
+  log("MODEL CHUNKS | "+init.chunks);
+
+  window.DreamLiteLocal={
+   runtime:{
+    status:"ready",
+    findFile:p=>runtime.findFile(p),
+    getReader:f=>runtime.getReader(f)
+   }
+  };
+
+  progress(20,"加载本地 Tokenizer");
+
+  await installTokenizerScript();
+
+  assert(
+   window.DreamLiteTokenizerLoader,
+   "Tokenizer Loader 未安装"
+  );
+
+  const info=await
+   window.DreamLiteTokenizerLoader.initialize();
+
+  assert(
+   window.DreamLiteTokenizer,
+   "Tokenizer 初始化失败"
+  );
+
+  assert(
+   typeof window.DreamLiteTokenizer.encode==="function",
+   "Tokenizer encode 不可用"
+  );
+
+  log("PASS | Local Tokenizer Initialized");
+
+  const tokenizer=window.DreamLiteTokenizer;
+
+  inspectSpecialTokens(tokenizer);
+
+  progress(45,"核对官方 Prompt 模板");
+
+  const prompt=$("prompt").value.trim();
+
+  assert(prompt.length>0,"Prompt 不能为空");
+
+  const emptyTemplate=PREFIX+SUFFIX;
+
+  const emptyIds=tokenizer.encode(
+   emptyTemplate,
+   {addSpecialTokens:false}
+  );
+
+  log("========== TEMPLATE PREFIX TEST ==========");
+  log("EXPECTED PREFIX TOKENS | "+
+   EXPECTED_PREFIX_TOKENS);
+
+  log("EMPTY TEMPLATE TOTAL TOKENS | "+
+   emptyIds.length);
+
+  log("EMPTY TEMPLATE PREFIX TOKEN IDS | "+
+   formatIds(emptyIds,100));
+
+  const prefixOnlyIds=tokenizer.encode(
+   PREFIX,
+   {addSpecialTokens:false}
+  );
+
+  log("PREFIX ONLY TOKEN COUNT | "+
+   prefixOnlyIds.length);
+
+  const prefixPass=
+   prefixOnlyIds.length===EXPECTED_PREFIX_TOKENS;
+
+  if(prefixPass){
+   log("PASS | Official prefix token count = 34");
+  }else{
+   log(
+    "REVIEW | Prefix count differs from 34 | actual="+
+    prefixOnlyIds.length
+   );
+  }
+
+  progress(65,"执行真实 Prompt BPE");
+
+  const fullText=
+   PREFIX+
+   "[Generate]: "+prompt+
+   SUFFIX;
+
+  log("========== FORMATTED PROMPT ==========");
+  log("PROMPT | "+prompt);
+  log("PROMPT CHARACTERS | "+prompt.length);
+  log("FORMAT PREFIX | "+PREFIX);
+  log("FORMAT USER PREFIX | [Generate]: ");
+  log("FORMAT SUFFIX | "+SUFFIX);
+
+  const ids=tokenizer.encode(
+   fullText,
+   {addSpecialTokens:false}
+  );
+
+  assert(ids.length>0,"Tokenization 输出为空");
+
+  const prefixCount=prefixOnlyIds.length;
+
+  assert(
+   ids.length>prefixCount,
+   "Tokenization 输出长度异常"
+  );
+
+  const userStart=prefixCount;
+
+  const userEnd=ids.length-
+   tokenizer.encode(SUFFIX,{addSpecialTokens:false}).length;
+
+  const userIds=ids.slice(
+   userStart,
+   Math.max(userStart,userEnd)
+  );
+
+  const suffixIds=ids.slice(
+   Math.max(userStart,userEnd)
+  );
+
+  log("========== REAL TOKEN IDS ==========");
+  log("TOTAL TOKEN COUNT | "+ids.length);
+  log("PREFIX TOKEN COUNT | "+prefixCount);
+  log("USER CONTENT TOKEN COUNT | "+userIds.length);
+  log("SUFFIX TOKEN COUNT | "+suffixIds.length);
+
+  log("ALL TOKEN IDS | "+formatIds(ids,500));
+  log("USER TOKEN IDS | "+formatIds(userIds,300));
+  log("SUFFIX TOKEN IDS | "+formatIds(suffixIds,100));
+
+  progress(85,"验证特殊 Token");
+
+  const special=tokenizer.getInfo().addedTokens||[];
+
+  const imStart=special.find(
+   x=>x.content==="<|im_start|>"
+  );
+
+  const imEnd=special.find(
+   x=>x.content==="<|im_end|>"
+  );
+
+  const startOccurrences=ids.filter(
+   x=>imStart&&x===imStart.id
+  ).length;
+
+  const endOccurrences=ids.filter(
+   x=>imEnd&&x===imEnd.id
+  ).length;
+
+  log("IM_START TOKEN COUNT | "+startOccurrences);
+  log("IM_END TOKEN COUNT | "+endOccurrences);
+
+  const specialPass=!!(
+   imStart&&imEnd&&
+   startOccurrences===3&&
+   endOccurrences===2
+  );
+
+  if(specialPass){
+   log("PASS | Chat special token sequence");
+  }else{
+   log("REVIEW | Chat special token sequence");
+  }
+
+  progress(95,"生成最终结果");
+
+  log("========== PIPELINE INTERFACE ==========");
+  log("PROMPT TEMPLATE | DreamLite generate");
+  log("TEXT ENCODER INPUT | REAL TOKEN IDS");
+  log("PREFIX DROP TARGET | 34");
+  log("TEXT ENCODER HIDDEN SIZE | 2048");
+  log("TEXT ENCODER LAYERS | 28");
+  log("UNET CONDITION DIM | 2304");
+  log("UNET CONDITION TYPE | text_proj_rms");
+
+  log("========== NOT EXECUTED ==========");
+  log("TOKEN EMBEDDING GPU | NOT EXECUTED");
+  log("28-LAYER TEXT ENCODER | NOT EXECUTED");
+  log("REAL TEXT HIDDEN STATES | NOT EXECUTED");
+  log("CONDITIONING PROJECTION | NOT EXECUTED");
+  log("FULL UNET | NOT EXECUTED");
+  log("IMAGE GENERATION | NOT EXECUTED");
+
+  log("INFO | Model weights unchanged");
+  log("INFO | IndexedDB unchanged");
+
+  const finalPass=
+   ids.length>0&&
+   prefixCount>0&&
+   userIds.length>0&&
+   specialPass;
+
+  if(finalPass){
+   log("FINAL STATUS | PASS");
+   $("result").textContent=
+    "PASS：真实 Prompt Tokenization 完成。"+
+    "总 Token="+ids.length+
+    "，前缀="+prefixCount+
+    "，用户内容="+userIds.length+
+    "。";
+  }else{
+   log("FINAL STATUS | REVIEW");
+   $("result").textContent=
+    "REVIEW：Tokenization 已执行，但模板前缀或特殊 Token 需要核对。";
+  }
+
+  progress(100,"V52 完成");
+
+ }catch(e){
+
+  log("========== V52 ERROR ==========");
+  log("FAIL | "+e.message);
+  log("STACK | "+(e.stack||"No stack"));
+
+  $("result").textContent=
+   "V52 执行失败："+e.message;
+
+  progress(100,"执行失败");
+
+ }finally{
+
+  $("run").disabled=false;
+  busy=false;
+
+ }
+
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+ try{
+  await navigator.clipboard.writeText(
+   lines.join("\n")
+  );
+
+  $("status").textContent="日志已复制";
+
+ }catch(e){
+  $("status").textContent=
+   "复制失败："+e.message;
+ }
+});
+
+</script>
+</body>
+</html>
