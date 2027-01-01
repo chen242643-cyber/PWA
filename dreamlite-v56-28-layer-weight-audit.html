@@ -23,7 +23,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#070b13;border:1px so
 .metric{padding:12px;border-radius:12px;background:#0b1220;border:1px solid #26344d}
 .metric b{display:block;font-size:19px;color:#ddd6fe}
 .metric span{color:var(--muted);font-size:12px}
-iframe{position:absolute;width:1px;height:1px;left:-10000px;top:-10000px;border:0}
+iframe{display:block;width:100%;height:520px;border:1px solid var(--line);border-radius:12px;background:#090d19}
 </style>
 </head>
 <body>
@@ -68,9 +68,13 @@ iframe{position:absolute;width:1px;height:1px;left:-10000px;top:-10000px;border:
 等待执行……</pre>
 </section>
 
-</main>
-
+<section class="card">
+<h2>主程序 Runtime 连接窗口</h2>
+<div class="sub">V56 会在这里启动原有主程序的本地模型检查，复用同一份 IndexedDB 模型数据；不会重新导入模型。</div>
 <iframe id="app" src="./index.html?dreamlite_v56_runtime=1"></iframe>
+</section>
+
+</main>
 
 <script>
 "use strict";
@@ -107,13 +111,20 @@ function fmt(n){
  return mib(n);
 }
 
-/* 等待现有 Runtime */
+/* 启动主程序原有 Runtime，并等待连接完成 */
 
 async function getRuntime(){
 
- log("等待现有 Runtime……");
+ log("连接主程序 iframe……");
 
- for(let i=0;i<120;i++){
+ frame=$("app").contentWindow;
+
+ let connectClicked=false;
+ let lastStatus="";
+
+ // 原主程序只有点击检查按钮才会创建 Runtime。
+ // 自动触发原来的连接流程，不另建 Runtime。
+ for(let i=0;i<600;i++){
 
   try{
 
@@ -136,13 +147,39 @@ async function getRuntime(){
     return rt;
    }
 
-  }catch(e){}
+   const doc=frame.document;
+   const connectButton=doc.getElementById("dreamliteConnect");
+   const statusNode=doc.getElementById("dreamliteStatus");
+
+   if(statusNode){
+    const current=(statusNode.textContent||"").trim();
+    if(current&&current!==lastStatus){
+     lastStatus=current;
+     log("MAIN RUNTIME | "+current);
+    }
+   }
+
+   if(connectButton&&!connectClicked){
+    connectClicked=true;
+    log("ACTION | 自动启动主程序「检查本地模型与 VAE」");
+    connectButton.click();
+   }
+
+   if(!connectButton&&!rt&&i===20){
+    log("WAIT | 等待主程序本地引擎面板安装……");
+   }
+
+  }catch(e){
+   if(i===0)log("WAIT | 主程序页面初始化……");
+  }
 
   await wait(500);
  }
 
  throw new Error(
-  "等待 Runtime 超时；请先确认主页面模型 Runtime 已启动。"
+  "主程序 Runtime 连接超时（等待 5 分钟）。"+
+  "请查看下方主程序窗口中的 DreamLite 本地引擎日志；"+
+  "若模型检查失败，V56 不会继续读取权重。"
  );
 }
 
@@ -242,11 +279,12 @@ async function run(){
  $("run").disabled=true;
  $("log").textContent="";
 
- setStatus("正在审计模型……");
+ setStatus("正在连接并审计模型……");
 
  try{
 
   log("========== DREAMLITE V56 START ==========");
+  log("V56 RUNTIME CONNECTOR | AUTO START MAIN APP");
 
   const rt=await getRuntime();
 
@@ -264,30 +302,11 @@ async function run(){
   const intermediate=Number(cfg.intermediate_size);
   const eps=Number(cfg.rms_norm_eps);
 
-  assert(
-   hidden===2048,
-   "Hidden Size 不匹配："+hidden
-  );
-
-  assert(
-   layers===28,
-   "预期28层，实际："+layers
-  );
-
-  assert(
-   heads===16&&kv===8&&headDim===128,
-   "Attention 配置不匹配"
-  );
-
-  assert(
-   intermediate===6144,
-   "Intermediate Size 不匹配："+intermediate
-  );
-
-  assert(
-   Number.isFinite(eps)&&eps>0,
-   "RMSNorm epsilon 无效"
-  );
+  assert(hidden===2048,"Hidden Size 不匹配："+hidden);
+  assert(layers===28,"预期28层，实际："+layers);
+  assert(heads===16&&kv===8&&headDim===128,"Attention 配置不匹配");
+  assert(intermediate===6144,"Intermediate Size 不匹配："+intermediate);
+  assert(Number.isFinite(eps)&&eps>0,"RMSNorm epsilon 无效");
 
   log("PASS | Text Encoder Config");
 
@@ -332,41 +351,25 @@ async function run(){
 
    ["input_layernorm.weight",[hidden]],
 
-   ["self_attn.q_proj.weight",[
-    hidden,hidden
-   ]],
+   ["self_attn.q_proj.weight",[hidden,hidden]],
 
-   ["self_attn.k_proj.weight",[
-    kv*headDim,hidden
-   ]],
+   ["self_attn.k_proj.weight",[kv*headDim,hidden]],
 
-   ["self_attn.v_proj.weight",[
-    kv*headDim,hidden
-   ]],
+   ["self_attn.v_proj.weight",[kv*headDim,hidden]],
 
    ["self_attn.q_norm.weight",[headDim]],
 
    ["self_attn.k_norm.weight",[headDim]],
 
-   ["self_attn.o_proj.weight",[
-    hidden,hidden
-   ]],
+   ["self_attn.o_proj.weight",[hidden,hidden]],
 
-   ["post_attention_layernorm.weight",[
-    hidden
-   ]],
+   ["post_attention_layernorm.weight",[hidden]],
 
-   ["mlp.gate_proj.weight",[
-    intermediate,hidden
-   ]],
+   ["mlp.gate_proj.weight",[intermediate,hidden]],
 
-   ["mlp.up_proj.weight",[
-    intermediate,hidden
-   ]],
+   ["mlp.up_proj.weight",[intermediate,hidden]],
 
-   ["mlp.down_proj.weight",[
-    hidden,intermediate
-   ]]
+   ["mlp.down_proj.weight",[hidden,intermediate]]
 
   ];
 
@@ -390,11 +393,7 @@ async function run(){
    }
 
    totalLayerBytes+=bytes;
-
-   maxLayerBytes=Math.max(
-    maxLayerBytes,
-    bytes
-   );
+   maxLayerBytes=Math.max(maxLayerBytes,bytes);
 
    if(
     report.missing.length||
@@ -414,9 +413,7 @@ async function run(){
     );
    }
 
-   if(i%4===3){
-    await wait(0);
-   }
+   if(i%4===3)await wait(0);
   }
 
   /* 最终归一化与 Embedding */
@@ -438,55 +435,23 @@ async function run(){
   log("PASS | Final Text RMSNorm Tensor");
   log("PASS | Token Embedding Tensor");
 
-  const expected=
-   layers*requiredPerLayer.length+2;
+  const expected=layers*requiredPerLayer.length+2;
 
   $("layers").textContent=layers+"/28";
-  $("tensors").textContent=
-   report.checked+"/"+expected;
-
-  $("weight").textContent=
-   fmt(totalLayerBytes);
-
-  $("memory").textContent=
-   fmt(maxLayerBytes);
-
-  /* 汇总 */
+  $("tensors").textContent=report.checked+"/"+expected;
+  $("weight").textContent=fmt(totalLayerBytes);
+  $("memory").textContent=fmt(maxLayerBytes);
 
   log("========== 28 LAYER AUDIT SUMMARY ==========");
-
   log("REQUIRED TENSORS | "+expected);
   log("VALID TENSORS | "+report.checked);
+  log("28 LAYER WEIGHTS | "+fmt(totalLayerBytes));
+  log("FINAL NORM WEIGHT | "+fmt(finalNormBytes));
+  log("EMBEDDING WEIGHT | "+fmt(embeddingBytes));
 
-  log(
-   "28 LAYER WEIGHTS | "+
-   fmt(totalLayerBytes)
-  );
-
-  log(
-   "FINAL NORM WEIGHT | "+
-   fmt(finalNormBytes)
-  );
-
-  log(
-   "EMBEDDING WEIGHT | "+
-   fmt(embeddingBytes)
-  );
-
-  log(
-   "ONE LAYER WEIGHT FOOTPRINT | "+
-   fmt(maxLayerBytes)
-  );
-
-  log(
-   "GPU maxBufferSize | "+
-   rt.device.limits.maxBufferSize
-  );
-
-  log(
-   "GPU maxStorageBufferBindingSize | "+
-   rt.device.limits.maxStorageBufferBindingSize
-  );
+  log("ONE LAYER WEIGHT FOOTPRINT | "+fmt(maxLayerBytes));
+  log("GPU maxBufferSize | "+rt.device.limits.maxBufferSize);
+  log("GPU maxStorageBufferBindingSize | "+rt.device.limits.maxStorageBufferBindingSize);
 
   const failed=
    report.missing.length+
@@ -497,26 +462,10 @@ async function run(){
   if(failed){
 
    log("========== V56 AUDIT FAIL ==========");
-
-   log(
-    "MISSING | "+
-    JSON.stringify(report.missing)
-   );
-
-   log(
-    "BAD SHAPE | "+
-    JSON.stringify(report.badShape)
-   );
-
-   log(
-    "BAD DTYPE | "+
-    JSON.stringify(report.badDtype)
-   );
-
-   log(
-    "BAD BYTES | "+
-    JSON.stringify(report.badBytes)
-   );
+   log("MISSING | "+JSON.stringify(report.missing));
+   log("BAD SHAPE | "+JSON.stringify(report.badShape));
+   log("BAD DTYPE | "+JSON.stringify(report.badDtype));
+   log("BAD BYTES | "+JSON.stringify(report.badBytes));
 
    throw new Error(
     "模型28层权重映射存在 "+
@@ -525,15 +474,9 @@ async function run(){
    );
   }
 
-  assert(
-   report.checked===expected,
-   "Tensor 总数校验不一致"
-  );
+  assert(report.checked===expected,"Tensor 总数校验不一致");
 
-  log(
-   "PASS | All 28 Transformer Layers Have Complete Required Weights"
-  );
-
+  log("PASS | All 28 Transformer Layers Have Complete Required Weights");
   log("PASS | Final Text Encoder RMSNorm");
   log("PASS | Real Embedding Tensor");
 
@@ -545,25 +488,15 @@ async function run(){
 
   log("========== V56 AUDIT PASS ==========");
 
-  setStatus(
-   "V56 PASS · 28层所需权重映射完整；尚未执行28层前向"
-  );
+  setStatus("V56 PASS · 28层所需权重映射完整；尚未执行28层前向");
 
  }catch(e){
 
-  log(
-   "FAIL | "+
-   (e?.message||String(e))
-  );
+  log("FAIL | "+(e?.message||String(e)));
 
-  if(e?.stack){
-   log(e.stack);
-  }
+  if(e?.stack)log(e.stack);
 
-  setStatus(
-   "V56 审计失败，请查看日志",
-   true
-  );
+  setStatus("V56 审计失败，请查看日志",true);
 
  }finally{
 
@@ -574,54 +507,39 @@ async function run(){
 
 /* 按钮 */
 
-$("run").addEventListener(
- "click",
- run
-);
+$("run").addEventListener("click",run);
 
 /* 复制日志 */
 
-$("copy").addEventListener(
- "click",
- async()=>{
+$("copy").addEventListener("click",async()=>{
 
-  try{
+ try{
 
-   await navigator.clipboard.writeText(
-    $("log").textContent
-   );
+  await navigator.clipboard.writeText(
+   $("log").textContent
+  );
 
-   setStatus("日志已复制");
+  setStatus("日志已复制");
 
-  }catch(e){
+ }catch(e){
 
-   setStatus(
-    "复制失败，请长按日志",
-    true
-   );
-  }
+  setStatus("复制失败，请长按日志",true);
  }
-);
+});
 
-/* 异常监听 */
+/* iframe 状态 */
 
-$("app").addEventListener(
- "load",
- ()=>log("PASS | Main iframe loaded")
-);
+$("app").addEventListener("load",()=>{
+ log("PASS | Main iframe loaded");
+});
 
-window.addEventListener(
- "error",
- e=>log("GLOBAL ERROR | "+e.message)
-);
+window.addEventListener("error",e=>{
+ log("GLOBAL ERROR | "+e.message);
+});
 
-window.addEventListener(
- "unhandledrejection",
- e=>log(
-  "UNHANDLED | "+
-  (e.reason?.stack||e.reason)
- )
-);
+window.addEventListener("unhandledrejection",e=>{
+ log("UNHANDLED | "+(e.reason?.stack||e.reason));
+});
 
 })();
 </script>
