@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder QKV GPU
- * V0.1.0 Diagnostic Build
+ * V0.1.1 Diagnostic Build
  *
  * Real multi-token Embedding
  * Real Layer 0 RMSNorm
@@ -15,13 +15,13 @@
 (() => {
 "use strict";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const MODEL_PATH = "text_encoder/model.safetensors";
 
 const HIDDEN = 2048;
 const Q_DIM = 2048;
 const KV_DIM = 1024;
-const MAX_TOKENS = 16;
+const MAX_TOKENS = 64;
 
 let running = false;
 
@@ -757,7 +757,7 @@ async function run() {
     if (output) output.textContent = "";
 
     try {
-        log("========== DREAMLITE QKV GPU V0.1 ==========");
+        log("========== DREAMLITE QKV GPU V0.1.1 ==========");
 
         const runtime = window.DreamLiteLocal?.runtime;
 
@@ -810,6 +810,9 @@ async function run() {
             tokenIds.length > 0,
             "Prompt Tokenization 结果为空"
         );
+
+        log("TOKEN LIMIT | " + MAX_TOKENS);
+        log("TOKEN COUNT | " + tokenIds.length);
 
         assert(
             tokenIds.length <= MAX_TOKENS,
@@ -1152,7 +1155,7 @@ function install() {
         <p class="hint">
             使用真实提示词、真实 Embedding 和真实 BF16 权重，
             在本机 WebGPU 执行第 0 层 RMSNorm 与 Q/K/V 投影。
-            最多测试 16 个 Token。
+            最多测试 ${MAX_TOKENS} 个 Token。
         </p>
 
         <button
