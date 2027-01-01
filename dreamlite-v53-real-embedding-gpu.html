@@ -1,0 +1,1168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#100f18">
+<title>DreamLite V53 Real Embedding GPU</title>
+
+<style>
+:root{
+ --bg:#100f18;
+ --panel:#1c1a29;
+ --pink:#ff83bd;
+ --violet:#a78bfa;
+ --green:#54e6a5;
+ --red:#ff667e;
+ --text:#f5f1fa;
+ --muted:#aaa3ba;
+}
+*{box-sizing:border-box}
+body{
+ margin:0;
+ padding:18px 16px 40px;
+ background:var(--bg);
+ color:var(--text);
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+h1{color:var(--pink);font-size:23px}
+h2{color:var(--violet);font-size:16px}
+.panel{
+ background:var(--panel);
+ border:1px solid #393348;
+ border-radius:14px;
+ padding:15px;
+ margin:14px 0;
+}
+.hint{
+ color:var(--muted);
+ font-size:13px;
+ line-height:1.8;
+}
+textarea{
+ width:100%;
+ min-height:90px;
+ padding:12px;
+ margin-top:8px;
+ border-radius:9px;
+ border:1px solid #514765;
+ background:#292536;
+ color:white;
+ font-size:14px;
+}
+button{
+ width:100%;
+ padding:14px;
+ margin-top:12px;
+ border:0;
+ border-radius:10px;
+ background:var(--violet);
+ color:#171321;
+ font-weight:bold;
+ font-size:15px;
+}
+button:disabled{opacity:.45}
+#progress{
+ height:10px;
+ background:#090811;
+ border-radius:20px;
+ overflow:hidden;
+}
+#bar{
+ height:100%;
+ width:0;
+ background:linear-gradient(90deg,#a78bfa,#ff83bd);
+ transition:width .2s;
+}
+.status,#log{
+ background:#090811;
+ padding:12px;
+ border-radius:9px;
+ font-size:12px;
+ line-height:1.7;
+ overflow-wrap:anywhere;
+}
+#log{
+ white-space:pre-wrap;
+ font-family:monospace;
+ max-height:65vh;
+ overflow:auto;
+}
+.good{color:var(--green)}
+.bad{color:var(--red)}
+</style>
+</head>
+
+<body>
+
+<h1>DreamLite V53</h1>
+
+<div class="hint">
+REAL PROMPT EMBEDDING GPU<br>
+真实 Token IDs + 真实 BF16 Embedding 权重<br>
+IndexedDB 分块读取 + WebGPU Gather<br>
+CPU / GPU 全元素数值对照<br>
+不重新导入模型，不修改模型文件
+</div>
+
+<div class="panel">
+<h2>Prompt</h2>
+<textarea id="prompt">一只穿宇航服的柴犬，站在月球表面，电影级写实摄影。</textarea>
+</div>
+
+<div class="panel">
+<h2>运行状态</h2>
+<div id="status" class="status">等待执行</div>
+<div id="progress" style="margin-top:12px">
+<div id="bar"></div>
+</div>
+<button id="run">开始 V53 真实 Embedding GPU 验证</button>
+</div>
+
+<div class="panel">
+<h2>完整诊断日志</h2>
+<div id="log">等待运行……</div>
+<button id="copy">复制完整日志</button>
+</div>
+
+<div class="panel">
+<h2>最终结果</h2>
+<div id="result" class="status">尚未运行</div>
+</div>
+
+<script type="module">
+
+import {
+ WebGPURuntime
+} from "./engine/webgpu-runtime.js?v=18.0.0";
+
+const $=id=>document.getElementById(id);
+
+const MODEL_PATH="text_encoder/model.safetensors";
+
+const EMBEDDING_NAME=
+ "model.language_model.embed_tokens.weight";
+
+const HIDDEN=2048;
+const VOCAB_SIZE=151936;
+const EXPECTED_PREFIX=34;
+
+const PREFIX=
+ "<|im_start|>system\n"+
+ "Describe the image by detailing the color, shape, size, texture, "+
+ "quantity, text, spatial relationships of the objects and background:"+
+ "<|im_end|>\n"+
+ "<|im_start|>user\n";
+
+const SUFFIX=
+ "<|im_end|>\n"+
+ "<|im_start|>assistant\n";
+
+let runtime=null;
+let busy=false;
+let lines=[];
+
+function assert(v,m){
+ if(!v)throw new Error(m);
+}
+
+function log(s){
+ const line=
+  new Date().toLocaleTimeString()+" | "+s;
+
+ lines.push(line);
+
+ $("log").textContent=lines.join("\n");
+ $("log").scrollTop=$("log").scrollHeight;
+
+ console.log("[DREAMLITE V53]",s);
+}
+
+function progress(p,s){
+ $("bar").style.width=p+"%";
+ $("status").textContent=s;
+}
+
+function finiteStats(data){
+ let min=Infinity;
+ let max=-Infinity;
+ let sum=0;
+ let sumSquare=0;
+ let invalid=0;
+ let nonZero=0;
+ let zero=0;
+
+ for(let i=0;i<data.length;i++){
+  const v=data[i];
+
+  if(!Number.isFinite(v)){
+   invalid++;
+   continue;
+  }
+
+  if(v===0)zero++;
+  else nonZero++;
+
+  min=Math.min(min,v);
+  max=Math.max(max,v);
+  sum+=v;
+  sumSquare+=v*v;
+ }
+
+ const valid=data.length-invalid;
+
+ return{
+  count:data.length,
+  invalid,
+  nonZero,
+  zero,
+  min,
+  max,
+  mean:valid?sum/valid:NaN,
+  rms:valid?Math.sqrt(sumSquare/valid):NaN
+ };
+}
+
+function decodeBF16(bytes){
+ assert(
+  bytes.byteLength%2===0,
+  "BF16 字节长度不是偶数"
+ );
+
+ const view=new DataView(
+  bytes.buffer,
+  bytes.byteOffset,
+  bytes.byteLength
+ );
+
+ const output=new Float32Array(
+  bytes.byteLength/2
+ );
+
+ const bits=new Uint32Array(output.buffer);
+
+ for(let i=0;i<output.length;i++){
+  bits[i]=view.getUint16(i*2,true)<<16;
+ }
+
+ return output;
+}
+
+function createBuffer(device,data,usage,label){
+ const size=Math.max(
+  4,
+  Math.ceil(data.byteLength/4)*4
+ );
+
+ assert(
+  size<=device.limits.maxBufferSize,
+  "GPU Buffer 超过 maxBufferSize: "+label
+ );
+
+ assert(
+  size<=device.limits.maxStorageBufferBindingSize,
+  "GPU Storage Binding 超限: "+label
+ );
+
+ const buffer=device.createBuffer({
+  label,
+  size,
+  usage:usage|GPUBufferUsage.COPY_DST
+ });
+
+ if(data.byteLength){
+  device.queue.writeBuffer(buffer,0,data);
+ }
+
+ return buffer;
+}
+
+function createEmptyBuffer(device,size,usage,label){
+ assert(size>0,"GPU Buffer 大小错误: "+label);
+
+ assert(
+  size<=device.limits.maxBufferSize,
+  "GPU Buffer 超限: "+label
+ );
+
+ assert(
+  size<=device.limits.maxStorageBufferBindingSize,
+  "GPU Storage Binding 超限: "+label
+ );
+
+ return device.createBuffer({
+  label,
+  size,
+  usage
+ });
+}
+
+async function installTokenizer(){
+ if(window.DreamLiteTokenizerLoader){
+  return;
+ }
+
+ await new Promise((resolve,reject)=>{
+  const script=document.createElement("script");
+
+  script.src="./engine/dreamlite-tokenizer.js?v=1.3.0";
+
+  script.onload=resolve;
+  script.onerror=()=>reject(
+   new Error("Tokenizer 脚本加载失败")
+  );
+
+  document.head.appendChild(script);
+ });
+}
+
+function sameArray(a,b){
+ if(a.length!==b.length)return false;
+
+ for(let i=0;i<a.length;i++){
+  if(a[i]!==b[i])return false;
+ }
+
+ return true;
+}
+
+function formatIds(ids){
+ return ids.map((v,i)=>i+":"+v).join(" ");
+}
+
+async function readEmbeddingRows(model,tokenIds){
+
+ const item=model.header[EMBEDDING_NAME];
+
+ assert(item,"找不到 Embedding 权重");
+
+ assert(
+  item.dtype==="BF16",
+  "Embedding dtype 不是 BF16: "+item.dtype
+ );
+
+ assert(
+  JSON.stringify(item.shape)==
+  JSON.stringify([VOCAB_SIZE,HIDDEN]),
+  "Embedding Shape 错误: "+
+  JSON.stringify(item.shape)
+ );
+
+ const expectedBytes=
+  VOCAB_SIZE*HIDDEN*2;
+
+ const actualBytes=
+  Number(item.data_offsets[1])-
+  Number(item.data_offsets[0]);
+
+ assert(
+  actualBytes===expectedBytes,
+  "Embedding 权重字节长度不正确"
+ );
+
+ log("PASS | Embedding Header");
+ log("EMBEDDING SHAPE | [151936,2048]");
+ log("EMBEDDING DTYPE | BF16");
+ log("EMBEDDING TOTAL BYTES | "+actualBytes);
+
+ const uniqueIds=[...new Set(tokenIds)];
+
+ assert(uniqueIds.length>0,"没有需要读取的 Token");
+
+ log("PROMPT TOKEN COUNT | "+tokenIds.length);
+ log("UNIQUE TOKEN ROWS | "+uniqueIds.length);
+ log("DUPLICATE TOKEN ROWS | "+
+  (tokenIds.length-uniqueIds.length));
+
+ const rowBytes=HIDDEN*2;
+
+ const rowMap=new Map();
+
+ let completed=0;
+ let next=0;
+
+ const workers=4;
+
+ async function worker(){
+
+  while(true){
+
+   const index=next++;
+
+   if(index>=uniqueIds.length)return;
+
+   const tokenId=uniqueIds[index];
+
+   assert(
+    Number.isInteger(tokenId)&&
+    tokenId>=0&&
+    tokenId<VOCAB_SIZE,
+    "Token ID 超出 Embedding 范围: "+tokenId
+   );
+
+   const offset=
+    model.dataStart+
+    Number(item.data_offsets[0])+
+    tokenId*rowBytes;
+
+   const bytes=await model.reader.read(
+    offset,
+    rowBytes
+   );
+
+   assert(
+    bytes.byteLength===rowBytes,
+    "Embedding 行读取长度错误: "+tokenId
+   );
+
+   const row=decodeBF16(bytes);
+
+   assert(
+    row.length===HIDDEN,
+    "Embedding 行维度错误"
+   );
+
+   rowMap.set(tokenId,row);
+
+   completed++;
+
+   if(
+    completed===uniqueIds.length||
+    completed%8===0
+   ){
+    const p=25+
+     Math.round(completed/uniqueIds.length*25);
+
+    progress(
+     p,
+     "读取真实 Embedding 权重 "+
+     completed+"/"+uniqueIds.length
+    );
+
+    log(
+     "EMBEDDING ROW READ | "+
+     completed+"/"+uniqueIds.length
+    );
+   }
+  }
+ }
+
+ await Promise.all(
+  Array.from({length:workers},()=>worker())
+ );
+
+ assert(
+  rowMap.size===uniqueIds.length,
+  "Embedding 权重行读取数量不匹配"
+ );
+
+ const compact=new Float32Array(
+  uniqueIds.length*HIDDEN
+ );
+
+ const rowIndex=new Map();
+
+ for(let i=0;i<uniqueIds.length;i++){
+  const id=uniqueIds[i];
+  const row=rowMap.get(id);
+
+  compact.set(row,i*HIDDEN);
+  rowIndex.set(id,i);
+ }
+
+ const indices=new Uint32Array(tokenIds.length);
+
+ for(let i=0;i<tokenIds.length;i++){
+  const index=rowIndex.get(tokenIds[i]);
+
+  assert(
+   index!==undefined,
+   "找不到 Token 对应的 Embedding 行"
+  );
+
+  indices[i]=index;
+ }
+
+ return{
+  uniqueIds,
+  compact,
+  indices,
+  rowMap
+ };
+}
+
+function cpuGather(compact,indices){
+ const output=new Float32Array(
+  indices.length*HIDDEN
+ );
+
+ for(let token=0;token<indices.length;token++){
+
+  const sourceBase=indices[token]*HIDDEN;
+  const targetBase=token*HIDDEN;
+
+  for(let j=0;j<HIDDEN;j++){
+   output[targetBase+j]=
+    compact[sourceBase+j];
+  }
+ }
+
+ return output;
+}
+
+async function gpuGather(device,compact,indices){
+
+ const seq=indices.length;
+ const total=seq*HIDDEN;
+
+ const shader=`
+
+struct Params {
+ seq:u32,
+ hidden:u32,
+ pad0:u32,
+ pad1:u32
+};
+
+@group(0) @binding(0)
+var<storage,read> embeddingRows:array<f32>;
+
+@group(0) @binding(1)
+var<storage,read> tokenIndices:array<u32>;
+
+@group(0) @binding(2)
+var<storage,read_write> outputData:array<f32>;
+
+@group(0) @binding(3)
+var<uniform> params:Params;
+
+@compute @workgroup_size(64)
+fn main(
+ @builtin(global_invocation_id) gid:vec3<u32>
+){
+ let index=gid.x;
+
+ let total=params.seq*params.hidden;
+
+ if(index>=total){
+  return;
+ }
+
+ let token=index/params.hidden;
+ let channel=index%params.hidden;
+
+ let row=tokenIndices[token];
+
+ outputData[index]=
+  embeddingRows[row*params.hidden+channel];
+}
+
+`;
+
+ device.pushErrorScope("validation");
+
+ const module=device.createShaderModule({
+  label:"DreamLite V53 Embedding Gather",
+  code:shader
+ });
+
+ const compilation=await module.getCompilationInfo();
+
+ for(const message of compilation.messages){
+  if(message.type==="error"){
+   throw new Error(
+    "WGSL 编译错误: "+message.message
+   );
+  }
+ }
+
+ const pipeline=await device.createComputePipelineAsync({
+  label:"DreamLite V53 Embedding Gather Pipeline",
+  layout:"auto",
+  compute:{
+   module,
+   entryPoint:"main"
+  }
+ });
+
+ const embeddingBuffer=createBuffer(
+  device,
+  compact,
+  GPUBufferUsage.STORAGE,
+  "V53 Real Embedding Rows"
+ );
+
+ const indexBuffer=createBuffer(
+  device,
+  indices,
+  GPUBufferUsage.STORAGE,
+  "V53 Real Token Indices"
+ );
+
+ const outputBytes=total*4;
+
+ const outputBuffer=createEmptyBuffer(
+  device,
+  outputBytes,
+  GPUBufferUsage.STORAGE|
+  GPUBufferUsage.COPY_SRC,
+  "V53 GPU Embedding Output"
+ );
+
+ const readBuffer=createEmptyBuffer(
+  device,
+  outputBytes,
+  GPUBufferUsage.COPY_DST|
+  GPUBufferUsage.MAP_READ,
+  "V53 Embedding Readback"
+ );
+
+ const paramsData=new ArrayBuffer(16);
+ const paramsView=new DataView(paramsData);
+
+ paramsView.setUint32(0,seq,true);
+ paramsView.setUint32(4,HIDDEN,true);
+ paramsView.setUint32(8,0,true);
+ paramsView.setUint32(12,0,true);
+
+ const paramsBuffer=createBuffer(
+  device,
+  new Uint8Array(paramsData),
+  GPUBufferUsage.UNIFORM,
+  "V53 Embedding Params"
+ );
+
+ const bindGroup=device.createBindGroup({
+  label:"V53 Embedding Bind Group",
+  layout:pipeline.getBindGroupLayout(0),
+  entries:[
+   {binding:0,resource:{buffer:embeddingBuffer}},
+   {binding:1,resource:{buffer:indexBuffer}},
+   {binding:2,resource:{buffer:outputBuffer}},
+   {binding:3,resource:{buffer:paramsBuffer}}
+  ]
+ });
+
+ const encoder=device.createCommandEncoder({
+  label:"V53 Embedding Command Encoder"
+ });
+
+ const pass=encoder.beginComputePass({
+  label:"V53 Embedding Gather Pass"
+ });
+
+ pass.setPipeline(pipeline);
+ pass.setBindGroup(0,bindGroup);
+
+ pass.dispatchWorkgroups(
+  Math.ceil(total/64)
+ );
+
+ pass.end();
+
+ encoder.copyBufferToBuffer(
+  outputBuffer,
+  0,
+  readBuffer,
+  0,
+  outputBytes
+ );
+
+ device.queue.submit([encoder.finish()]);
+
+ await device.queue.onSubmittedWorkDone();
+
+ await readBuffer.mapAsync(GPUMapMode.READ);
+
+ const mapped=readBuffer.getMappedRange();
+
+ const output=new Float32Array(
+  mapped.slice(0)
+ );
+
+ readBuffer.unmap();
+
+ const validationError=await device.popErrorScope();
+
+ if(validationError){
+  throw new Error(
+   "WebGPU Validation Error: "+
+   validationError.message
+  );
+ }
+
+ embeddingBuffer.destroy();
+ indexBuffer.destroy();
+ outputBuffer.destroy();
+ readBuffer.destroy();
+ paramsBuffer.destroy();
+
+ return output;
+}
+
+function compareCPUAndGPU(cpu,gpu){
+
+ assert(
+  cpu.length===gpu.length,
+  "CPU/GPU 输出长度不一致"
+ );
+
+ let maxAbs=0;
+ let sumSquare=0;
+ let failed=0;
+ let invalid=0;
+ let nonZero=0;
+
+ const tolerance=1e-7;
+
+ for(let i=0;i<cpu.length;i++){
+
+  const a=cpu[i];
+  const b=gpu[i];
+
+  if(!Number.isFinite(a)||!Number.isFinite(b)){
+   invalid++;
+   continue;
+  }
+
+  if(b!==0)nonZero++;
+
+  const diff=Math.abs(a-b);
+
+  maxAbs=Math.max(maxAbs,diff);
+  sumSquare+=diff*diff;
+
+  if(diff>tolerance){
+   failed++;
+  }
+ }
+
+ const rmse=Math.sqrt(
+  sumSquare/cpu.length
+ );
+
+ return{
+  count:cpu.length,
+  maxAbs,
+  rmse,
+  failed,
+  invalid,
+  nonZero,
+  tolerance
+ };
+}
+
+async function run(){
+
+ if(busy)return;
+
+ busy=true;
+
+ $("run").disabled=true;
+ $("log").textContent="";
+ $("result").textContent="正在运行……";
+
+ lines=[];
+
+ const buffers=[];
+
+ try{
+
+  log("========== DREAMLITE V53 ==========");
+  log("START | REAL PROMPT EMBEDDING GPU");
+
+  assert(window.isSecureContext,
+   "需要 HTTPS 或 localhost");
+
+  assert(navigator.gpu,
+   "当前浏览器不支持 WebGPU");
+
+  assert(indexedDB,
+   "IndexedDB 不可用");
+
+  log("PASS | Secure Context / WebGPU / IndexedDB");
+
+  progress(3,"初始化现有 Runtime");
+
+  runtime=new WebGPURuntime();
+
+  const init=await runtime.init();
+
+  assert(init.success,"Runtime 初始化失败");
+
+  log("PASS | Existing Runtime");
+  log("MODEL FILES | "+init.files);
+  log("MODEL CHUNKS | "+init.chunks);
+
+  const device=runtime.device;
+
+  assert(device,"Runtime GPU Device 不存在");
+
+  log("GPU maxBufferSize | "+
+   device.limits.maxBufferSize);
+
+  log("GPU maxStorageBufferBindingSize | "+
+   device.limits.maxStorageBufferBindingSize);
+
+  window.DreamLiteLocal={
+   runtime:{
+    status:"ready",
+    device,
+    findFile:p=>runtime.findFile(p),
+    getReader:f=>runtime.getReader(f),
+    readHeader:p=>runtime.readHeader(p),
+    readTensor:(p,n)=>runtime.readTensor(p,n)
+   }
+  };
+
+  progress(8,"初始化本地 Tokenizer");
+
+  await installTokenizer();
+
+  const tokenizerInfo=
+   await window.DreamLiteTokenizerLoader.initialize();
+
+  const tokenizer=window.DreamLiteTokenizer;
+
+  assert(tokenizer,"Tokenizer 未初始化");
+
+  assert(
+   typeof tokenizer.encode==="function",
+   "Tokenizer encode 不可用"
+  );
+
+  log("PASS | Local Tokenizer");
+  log("TOKENIZER VERSION | "+tokenizerInfo.version);
+  log("VOCAB SIZE | "+tokenizerInfo.vocabSize);
+  log("MERGE COUNT | "+tokenizerInfo.mergeCount);
+
+  progress(12,"构建官方 DreamLite Prompt");
+
+  const prompt=$("prompt").value.trim();
+
+  assert(prompt.length>0,"Prompt 不能为空");
+
+  const fullText=
+   PREFIX+
+   "[Generate]: "+prompt+
+   SUFFIX;
+
+  const prefixIds=tokenizer.encode(
+   PREFIX,
+   {addSpecialTokens:false}
+  );
+
+  const suffixIds=tokenizer.encode(
+   SUFFIX,
+   {addSpecialTokens:false}
+  );
+
+  const tokenIds=tokenizer.encode(
+   fullText,
+   {addSpecialTokens:false}
+  );
+
+  assert(
+   prefixIds.length===EXPECTED_PREFIX,
+   "官方 Prefix 应为34 Token，实际 "+
+   prefixIds.length
+  );
+
+  assert(
+   tokenIds.length>EXPECTED_PREFIX,
+   "完整 Token 序列长度异常"
+  );
+
+  assert(
+   sameArray(
+    tokenIds.slice(0,EXPECTED_PREFIX),
+    prefixIds
+   ),
+   "完整 Token 序列与官方 Prefix 不一致"
+  );
+
+  assert(
+   tokenIds.every(id=>
+    Number.isInteger(id)&&
+    id>=0&&id<VOCAB_SIZE
+   ),
+   "Token ID 超出 Embedding 词表范围"
+  );
+
+  const suffixStart=tokenIds.length-suffixIds.length;
+
+  assert(
+   sameArray(
+    tokenIds.slice(suffixStart),
+    suffixIds
+   ),
+   "完整 Token 序列与官方 Suffix 不一致"
+  );
+
+  assert(
+   suffixStart>=EXPECTED_PREFIX,
+   "Prompt 内容区间异常"
+  );
+
+  log("PASS | Official DreamLite Prompt Template");
+  log("PASS | Prefix Token Count = 34");
+  log("PASS | Prefix Exact Match");
+  log("PASS | Suffix Exact Match");
+
+  log("PROMPT | "+prompt);
+  log("TOKEN COUNT | "+tokenIds.length);
+  log("USER CONTENT TOKEN COUNT | "+
+   (suffixStart-EXPECTED_PREFIX));
+  log("SUFFIX TOKEN COUNT | "+suffixIds.length);
+  log("TOKEN IDS | "+formatIds(tokenIds));
+
+  progress(20,"读取真实 Embedding Header");
+
+  const model=await runtime.readHeader(MODEL_PATH);
+
+  assert(
+   model.tensorCount===625,
+   "Text Encoder Tensor 数量异常: "+model.tensorCount
+  );
+
+  log("PASS | Text Encoder Safetensors Header");
+  log("TENSOR COUNT | "+model.tensorCount);
+
+  progress(25,"读取 Prompt 对应的真实 BF16 权重");
+
+  const gathered=await readEmbeddingRows(
+   model,
+   tokenIds
+  );
+
+  log("PASS | All Required Embedding Rows Read");
+  log("UNIQUE ROW COUNT | "+gathered.uniqueIds.length);
+  log("COMPACT TABLE SHAPE | ["+
+   gathered.uniqueIds.length+","+HIDDEN+"]");
+
+  const compactStats=finiteStats(gathered.compact);
+
+  assert(
+   compactStats.invalid===0,
+   "真实 Embedding 权重包含 NaN/Infinity"
+  );
+
+  assert(
+   compactStats.nonZero>0,
+   "真实 Embedding 权重全部为零"
+  );
+
+  log("EMBEDDING ROWS MIN | "+compactStats.min);
+  log("EMBEDDING ROWS MAX | "+compactStats.max);
+  log("EMBEDDING ROWS RMS | "+compactStats.rms);
+  log("EMBEDDING ROWS NONZERO | "+compactStats.nonZero);
+
+  progress(55,"生成 CPU 参考 Embedding");
+
+  const cpu=cpuGather(
+   gathered.compact,
+   gathered.indices
+  );
+
+  const cpuStats=finiteStats(cpu);
+
+  assert(
+   cpuStats.invalid===0,
+   "CPU Embedding 输出包含 NaN/Infinity"
+  );
+
+  assert(
+   cpuStats.nonZero>0,
+   "CPU Embedding 输出全部为零"
+  );
+
+  log("PASS | CPU Reference Embedding");
+  log("CPU OUTPUT SHAPE | ["+
+   tokenIds.length+","+HIDDEN+"]");
+  log("CPU OUTPUT RMS | "+cpuStats.rms);
+  log("CPU OUTPUT MIN | "+cpuStats.min);
+  log("CPU OUTPUT MAX | "+cpuStats.max);
+
+  progress(65,"执行 WebGPU Embedding Gather");
+
+  const gpu=await gpuGather(
+   device,
+   gathered.compact,
+   gathered.indices
+  );
+
+  const gpuStats=finiteStats(gpu);
+
+  assert(
+   gpu.length===tokenIds.length*HIDDEN,
+   "GPU 输出 Shape 错误"
+  );
+
+  assert(
+   gpuStats.invalid===0,
+   "GPU Embedding 输出包含 NaN/Infinity"
+  );
+
+  assert(
+   gpuStats.nonZero>0,
+   "GPU Embedding 输出全部为零"
+  );
+
+  log("PASS | WebGPU Embedding Gather");
+  log("GPU OUTPUT SHAPE | ["+
+   tokenIds.length+","+HIDDEN+"]");
+  log("GPU OUTPUT RMS | "+gpuStats.rms);
+  log("GPU OUTPUT MIN | "+gpuStats.min);
+  log("GPU OUTPUT MAX | "+gpuStats.max);
+  log("GPU NONZERO | "+gpuStats.nonZero);
+
+  progress(88,"逐元素比较 CPU / GPU");
+
+  const comparison=compareCPUAndGPU(cpu,gpu);
+
+  log("========== CPU GPU NUMERIC PARITY ==========");
+  log("ELEMENT COUNT | "+comparison.count);
+  log("MAX ABS ERROR | "+comparison.maxAbs);
+  log("RMSE | "+comparison.rmse);
+  log("TOLERANCE | "+comparison.tolerance);
+  log("FAILED ELEMENTS | "+comparison.failed);
+  log("INVALID ELEMENTS | "+comparison.invalid);
+  log("GPU NONZERO ELEMENTS | "+comparison.nonZero);
+
+  assert(
+   comparison.invalid===0,
+   "CPU/GPU 对照出现非法数值"
+  );
+
+  assert(
+   comparison.failed===0,
+   "CPU/GPU 数值对照失败，超出容差"
+  );
+
+  assert(
+   comparison.nonZero>0,
+   "GPU 输出没有有效数值"
+  );
+
+  assert(
+   comparison.maxAbs<=comparison.tolerance,
+   "CPU/GPU 最大误差超出容差"
+  );
+
+  progress(96,"整理最终诊断结果");
+
+  log("========== V53 FINAL REPORT ==========");
+  log("PASS | Existing Runtime");
+  log("PASS | Real DreamLite Tokenizer");
+  log("PASS | Official 34 Token Prefix");
+  log("PASS | Real Prompt Token IDs");
+  log("PASS | Real BF16 Embedding Weights");
+  log("PASS | IndexedDB Row Reads");
+  log("PASS | CPU Embedding Gather");
+  log("PASS | WebGPU Embedding Gather");
+  log("PASS | CPU/GPU Element-wise Parity");
+  log("PASS | NaN / Infinity Check");
+  log("PASS | Non-zero Output Check");
+
+  log("REAL EMBEDDING OUTPUT = ["+
+   tokenIds.length+",2048]");
+
+  log("TEXT ENCODER 28 LAYERS = NOT EXECUTED");
+  log("IMAGE GENERATION = NOT EXECUTED");
+
+  log("MODEL WEIGHTS CHANGED = NO");
+  log("INDEXEDDB CHANGED = NO");
+
+  const report={
+   version:"V53",
+   success:true,
+   tokenCount:tokenIds.length,
+   hiddenSize:HIDDEN,
+   uniqueEmbeddingRows:gathered.uniqueIds.length,
+   outputShape:[tokenIds.length,HIDDEN],
+   cpuStats,
+   gpuStats,
+   comparison,
+   fullTextEncoder:false,
+   imageGeneration:false
+  };
+
+  window.DreamLiteV53Result=report;
+
+  $("result").innerHTML=
+   '<span class="good"><b>V53 PASS</b></span><br>'+
+   '真实 Embedding GPU Gather 成功<br>'+
+   '输出维度：['+tokenIds.length+',2048]<br>'+
+   '最大误差：'+comparison.maxAbs+'<br>'+
+   'RMSE：'+comparison.rmse+'<br>'+
+   '失败元素：'+comparison.failed+'<br>'+
+   '完整 Text Encoder：尚未完成<br>'+
+   '完整生图：尚未完成';
+
+  progress(100,"V53 PASS");
+
+ }catch(error){
+
+  log("========== V53 ERROR ==========");
+  log("ERROR NAME | "+(error.name||"Unknown"));
+  log("ERROR MESSAGE | "+(error.message||String(error)));
+  log("ERROR STACK | "+(error.stack||"无"));
+
+  console.error("[DreamLite V53]",error);
+
+  $("result").innerHTML=
+   '<span class="bad"><b>V53 FAIL</b></span><br>'+
+   (error.message||String(error));
+
+  progress(100,"V53 执行失败，请复制日志");
+
+  window.DreamLiteV53Result={
+   success:false,
+   error:error.message||String(error)
+  };
+
+ }finally{
+
+  busy=false;
+  $("run").disabled=false;
+
+  if(runtime){
+   try{
+    runtime.destroy();
+   }catch(_){}
+  }
+ }
+}
+
+$("run").addEventListener("click",run);
+
+$("copy").addEventListener("click",async()=>{
+
+ const content=lines.join("\n");
+
+ try{
+  await navigator.clipboard.writeText(content);
+
+  $("status").textContent="完整日志已复制";
+
+ }catch(error){
+
+  const area=document.createElement("textarea");
+
+  area.value=content;
+
+  document.body.appendChild(area);
+
+  area.select();
+
+  document.execCommand("copy");
+
+  area.remove();
+
+  $("status").textContent="完整日志已复制";
+ }
+});
+
+</script>
+</body>
+</html>
