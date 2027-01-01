@@ -1,18 +1,11 @@
 /**
  * DreamLite Transformer Layer Runner 2-27
- * Version 1.0.1
+ * Version 1.0.1 + SAFE K RMS DIAGNOSTICS
  *
- * 功能：
- * 1. 复用现有 DreamLite Runtime、GPU 和模型 IndexedDB
- * 2. 从 Layer 1 检查点开始执行 Layer 2-27
- * 3. 每层使用真实 Safetensors 权重
- * 4. 每层完成后保存并回读 IndexedDB
- * 5. 支持中断、恢复和检查点连续性验证
+ * Read-only diagnostics:
+ * K Projection Input / K RMSNorm Weight / GPU Output
  *
- * 注意：
- * Text-only Split-Half RoPE
- * Numerical parity 尚未验证
- * 不代表完整图片生成已经就绪
+ * Existing GPU execution and checkpoint mechanism preserved.
  */
 
 (() => {
@@ -35,9 +28,7 @@ let stopRequested = false;
 const $ = id => document.getElementById(id);
 
 function assert(condition, message) {
-    if (!condition) {
-        throw new Error(message);
-    }
+    if (!condition) throw new Error(message);
 }
 
 function waitFrame() {
@@ -61,12 +52,69 @@ function log(message) {
 }
 
 /* =====================================
+   SAFE READ-ONLY ARRAY DIAGNOSTICS
+===================================== */
+
+function logArrayStats(name, data) {
+    assert(
+        data instanceof Float32Array,
+        name + " 诊断输入不是 Float32Array"
+    );
+
+    let invalid = 0;
+    let nonZero = 0;
+    let min = Infinity;
+    let max = -Infinity;
+    let sum = 0;
+
+    for (let i = 0; i < data.length; i++) {
+        const value = data[i];
+
+        if (!Number.isFinite(value)) {
+            invalid++;
+            continue;
+        }
+
+        if (value !== 0) nonZero++;
+        if (value < min) min = value;
+        if (value > max) max = value;
+
+        sum += value;
+    }
+
+    const valid = data.length - invalid;
+
+    log(
+        "DIAG | " + name +
+        " | length=" + data.length +
+        " | invalid=" + invalid +
+        " | nonZero=" + nonZero +
+        " | min=" + min +
+        " | max=" + max +
+        " | mean=" + (valid ? sum / valid : NaN)
+    );
+
+    assert(
+        invalid === 0,
+        name + " 含 NaN / Infinity"
+    );
+
+    return {
+        length: data.length,
+        invalid,
+        nonZero,
+        min,
+        max,
+        mean: valid ? sum / valid : NaN
+    };
+}
+
+/* =====================================
    INDEXEDDB
 ===================================== */
 
 function openDB() {
     return new Promise((resolve, reject) => {
-
         const request = indexedDB.open(
             DB_NAME,
             1
@@ -84,30 +132,23 @@ function openDB() {
         };
 
         request.onupgradeneeded = () => {
-
             const db = request.result;
 
             if (!db.objectStoreNames.contains(STORE_NAME)) {
-
                 db.createObjectStore(
                     STORE_NAME,
                     { keyPath: "key" }
                 );
-
             }
         };
-
     });
 }
 
 async function getRecord(key) {
-
     const db = await openDB();
 
     try {
-
         return await new Promise((resolve, reject) => {
-
             const tx = db.transaction(
                 [STORE_NAME],
                 "readonly"
@@ -124,22 +165,17 @@ async function getRecord(key) {
             request.onerror = () => {
                 reject(request.error);
             };
-
         });
-
     } finally {
         db.close();
     }
 }
 
 async function putRecord(record) {
-
     const db = await openDB();
 
     try {
-
         await new Promise((resolve, reject) => {
-
             const tx = db.transaction(
                 [STORE_NAME],
                 "readwrite"
@@ -162,22 +198,17 @@ async function putRecord(record) {
                     new Error("检查点保存事务中止")
                 );
             };
-
         });
-
     } finally {
         db.close();
     }
 }
 
 async function deleteFromLayer(layerIndex) {
-
     const db = await openDB();
 
     try {
-
         await new Promise((resolve, reject) => {
-
             const tx = db.transaction(
                 [STORE_NAME],
                 "readwrite"
@@ -202,9 +233,7 @@ async function deleteFromLayer(layerIndex) {
             tx.onabort = () => {
                 reject(tx.error);
             };
-
         });
-
     } finally {
         db.close();
     }
@@ -215,7 +244,6 @@ async function deleteFromLayer(layerIndex) {
 ===================================== */
 
 function validateCheckpoint(record, expectedLayer) {
-
     assert(
         record,
         "缺少 Layer " + expectedLayer + " 检查点"
@@ -258,13 +286,11 @@ function validateCheckpoint(record, expectedLayer) {
     );
 
     if (Array.isArray(record.outputShape)) {
-
         assert(
             record.outputShape[0] === seq &&
             record.outputShape[1] === HIDDEN,
             "Output Shape 错误"
         );
-
     }
 
     const values = new Float32Array(
@@ -274,16 +300,12 @@ function validateCheckpoint(record, expectedLayer) {
     let nonZero = 0;
 
     for (let i = 0; i < values.length; i++) {
-
         assert(
             Number.isFinite(values[i]),
             "检查点包含 NaN 或 Infinity"
         );
 
-        if (values[i] !== 0) {
-            nonZero++;
-        }
-
+        if (values[i] !== 0) nonZero++;
     }
 
     assert(
@@ -296,7 +318,8 @@ function validateCheckpoint(record, expectedLayer) {
         hiddenStates: values,
         tokenIds: record.tokenIds.slice(),
         prompt: record.prompt || "",
-        ropeType: record.ropeType || "Text-only Split-Half"
+        ropeType: record.ropeType ||
+            "Text-only Split-Half"
     };
 }
 
@@ -305,7 +328,6 @@ function validateCheckpoint(record, expectedLayer) {
 ===================================== */
 
 async function inspectCheckpointChain() {
-
     const firstRecord = await getRecord("layer-1");
 
     const first = validateCheckpoint(
@@ -321,13 +343,11 @@ async function inspectCheckpointChain() {
         layer <= LAST_LAYER;
         layer++
     ) {
-
         const record = await getRecord(
             "layer-" + layer
         );
 
         if (!record) {
-
             log(
                 "INFO | Layer " +
                 layer +
@@ -338,7 +358,6 @@ async function inspectCheckpointChain() {
         }
 
         try {
-
             const current = validateCheckpoint(
                 record,
                 layer
@@ -360,7 +379,6 @@ async function inspectCheckpointChain() {
             previous = current;
 
         } catch (error) {
-
             log(
                 "WARN | Layer " +
                 layer +
@@ -376,18 +394,14 @@ async function inspectCheckpointChain() {
 
             break;
         }
-
     }
 
-    // 如果检查点中间断开，删除断点之后的旧数据。
     if (highest < LAST_LAYER) {
-
         const nextRecord = await getRecord(
             "layer-" + (highest + 1)
         );
 
         if (!nextRecord) {
-
             let staleFound = false;
 
             for (
@@ -395,28 +409,20 @@ async function inspectCheckpointChain() {
                 i <= LAST_LAYER;
                 i++
             ) {
-
                 if (await getRecord("layer-" + i)) {
                     staleFound = true;
                     break;
                 }
-
             }
 
             if (staleFound) {
-
-                await deleteFromLayer(
-                    highest + 1
-                );
+                await deleteFromLayer(highest + 1);
 
                 log(
                     "PASS | 已清理不连续的旧检查点"
                 );
-
             }
-
         }
-
     }
 
     return {
@@ -431,7 +437,6 @@ async function inspectCheckpointChain() {
 ===================================== */
 
 function buildTensorMap(model, layer, kernel) {
-
     const prefix =
         "model.language_model.layers." +
         layer +
@@ -441,109 +446,53 @@ function buildTensorMap(model, layer, kernel) {
         prefix + "self_attn.";
 
     const required = [
+        [prefix + "input_layernorm.weight", [HIDDEN]],
 
-        [
-            prefix + "input_layernorm.weight",
-            [HIDDEN]
-        ],
+        [attention + "q_proj.weight", [HIDDEN, HIDDEN]],
 
-        [
-            attention + "q_proj.weight",
-            [HIDDEN, HIDDEN]
-        ],
+        [attention + "k_proj.weight", [1024, HIDDEN]],
 
-        [
-            attention + "k_proj.weight",
-            [1024, HIDDEN]
-        ],
+        [attention + "v_proj.weight", [1024, HIDDEN]],
 
-        [
-            attention + "v_proj.weight",
-            [1024, HIDDEN]
-        ],
+        [attention + "q_norm.weight", [128]],
 
-        [
-            attention + "q_norm.weight",
-            [128]
-        ],
+        [attention + "k_norm.weight", [128]],
 
-        [
-            attention + "k_norm.weight",
-            [128]
-        ],
+        [attention + "o_proj.weight", [HIDDEN, HIDDEN]],
 
-        [
-            attention + "o_proj.weight",
-            [HIDDEN, HIDDEN]
-        ],
+        [prefix + "post_attention_layernorm.weight", [HIDDEN]],
 
-        [
-            prefix + "post_attention_layernorm.weight",
-            [HIDDEN]
-        ],
+        [prefix + "mlp.gate_proj.weight", [INTERMEDIATE, HIDDEN]],
 
-        [
-            prefix + "mlp.gate_proj.weight",
-            [INTERMEDIATE, HIDDEN]
-        ],
+        [prefix + "mlp.up_proj.weight", [INTERMEDIATE, HIDDEN]],
 
-        [
-            prefix + "mlp.up_proj.weight",
-            [INTERMEDIATE, HIDDEN]
-        ],
-
-        [
-            prefix + "mlp.down_proj.weight",
-            [HIDDEN, INTERMEDIATE]
-        ]
-
+        [prefix + "mlp.down_proj.weight", [HIDDEN, INTERMEDIATE]]
     ];
 
     const tensors = {};
 
     for (const [name, shape] of required) {
-
         tensors[name] = kernel.tensorInfo(
             model,
             name,
             shape
         );
-
     }
 
     const optional = [
-
-        [
-            attention + "q_proj.bias",
-            [HIDDEN]
-        ],
-
-        [
-            attention + "k_proj.bias",
-            [1024]
-        ],
-
-        [
-            attention + "v_proj.bias",
-            [1024]
-        ],
-
-        [
-            attention + "o_proj.bias",
-            [HIDDEN]
-        ]
-
+        [attention + "q_proj.bias", [HIDDEN]],
+        [attention + "k_proj.bias", [1024]],
+        [attention + "v_proj.bias", [1024]],
+        [attention + "o_proj.bias", [HIDDEN]]
     ];
 
     for (const [name, shape] of optional) {
-
         tensors[name] = kernel.tensorInfo(
             model,
             name,
             shape,
             true
         );
-
     }
 
     return {
@@ -564,7 +513,6 @@ async function executeLayer(
     model,
     kernel
 ) {
-
     const seq = input.sequenceLength;
 
     const residualInput = input.hiddenStates;
@@ -585,22 +533,18 @@ async function executeLayer(
     const label = "Layer " + layer + " ";
 
     const read = async name => {
-
         return kernel.readTensor(
             model,
             tensors[name]
         );
-
     };
 
     const readBias = async (name, size) => {
-
         return kernel.readOptionalBias(
             model,
             tensors[name],
             size
         );
-
     };
 
     log("========== " + label + "START ==========");
@@ -722,10 +666,30 @@ async function executeLayer(
 
     weight = null;
 
-    /* 6. K RMSNorm */
+    /* 6. K RMSNorm - DIAGNOSTIC */
 
     weight = await read(
         attention + "k_norm.weight"
+    );
+
+    logArrayStats(
+        label + "K RMSNorm Input (K Projection)",
+        k
+    );
+
+    logArrayStats(
+        label + "K RMSNorm Weight",
+        weight
+    );
+
+    assert(
+        k.length === seq * 8 * 128,
+        label + "K RMSNorm Input Shape 错误"
+    );
+
+    assert(
+        weight.length === 128,
+        label + "K RMSNorm Weight Shape 错误"
     );
 
     const kNorm = await kernel.runRMS(
@@ -736,6 +700,11 @@ async function executeLayer(
         128,
         settings.epsilon,
         label + "K RMSNorm"
+    );
+
+    logArrayStats(
+        label + "K RMSNorm GPU Output",
+        kNorm
     );
 
     weight = null;
@@ -914,38 +883,23 @@ async function executeLayer(
     );
 
     return {
-
         version: VERSION,
-
         success: true,
-
         layerIndex: layer,
-
         prompt: input.prompt || "",
-
         tokenIds: input.tokenIds.slice(),
-
         sequenceLength: seq,
-
         hiddenSize: HIDDEN,
-
         outputShape: [
             seq,
             HIDDEN
         ],
-
         outputStats: stats,
-
         hiddenStates: output,
-
         ropeType: "Text-only Split-Half",
-
         numericalParityVerified: false,
-
         fullTextEncoder: false,
-
         imageGenerationReady: false
-
     };
 }
 
@@ -954,7 +908,6 @@ async function executeLayer(
 ===================================== */
 
 async function saveCheckpoint(result) {
-
     const buffer = result.hiddenStates.buffer.slice(
         result.hiddenStates.byteOffset,
         result.hiddenStates.byteOffset +
@@ -962,31 +915,18 @@ async function saveCheckpoint(result) {
     );
 
     const record = {
-
         key: "layer-" + result.layerIndex,
-
         version: VERSION,
-
         layerIndex: result.layerIndex,
-
         sequenceLength: result.sequenceLength,
-
         hiddenSize: HIDDEN,
-
         outputShape: result.outputShape,
-
         tokenIds: result.tokenIds.slice(),
-
         prompt: result.prompt || "",
-
         ropeType: result.ropeType,
-
         numericalParityVerified: false,
-
         savedAt: new Date().toISOString(),
-
         hiddenStates: buffer
-
     };
 
     await putRecord(record);
@@ -1024,7 +964,6 @@ async function saveCheckpoint(result) {
 ===================================== */
 
 async function run() {
-
     if (running) {
         throw new Error("Layer Runner 正在运行");
     }
@@ -1057,36 +996,22 @@ async function run() {
     }
 
     const report = {
-
         version: VERSION,
-
         success: false,
-
         executedLayers: [],
-
         resumedAfterLayer: 1,
-
         lastCompletedLayer: 1,
-
         failedLayer: null,
-
         allTransformerLayersExecuted: false,
-
         fullTextEncoder: false,
-
         numericalParityVerified: false,
-
         imageGenerationReady: false
-
     };
 
     try {
-
         log(
             "========== LAYER 2-27 GPU RUN START =========="
         );
-
-        /* Runtime */
 
         const runtime =
             window.DreamLiteLocal?.runtime;
@@ -1098,19 +1023,9 @@ async function run() {
             "DreamLite Runtime / GPU 尚未就绪"
         );
 
-        log(
-            "PASS | 复用现有 Runtime"
-        );
-
-        log(
-            "PASS | 复用现有 GPU Device"
-        );
-
-        log(
-            "PASS | 不重新导入模型"
-        );
-
-        /* Kernel API */
+        log("PASS | 复用现有 Runtime");
+        log("PASS | 复用现有 GPU Device");
+        log("PASS | 不重新导入模型");
 
         const kernel =
             window.DreamLiteLayerKernel;
@@ -1123,8 +1038,6 @@ async function run() {
             "Layer 1 GPU Kernel API 尚未安装"
         );
 
-        /* GPU Limits */
-
         assert(
             runtime.device.limits.maxBufferSize >=
             8 * 1024 * 1024,
@@ -1136,8 +1049,6 @@ async function run() {
             8 * 1024 * 1024,
             "GPU Storage Binding 限额不足"
         );
-
-        /* Config */
 
         const settings = await kernel.readConfig(
             runtime
@@ -1153,11 +1064,7 @@ async function run() {
             "RoPE theta 配置不匹配"
         );
 
-        log(
-            "PASS | Text Encoder Config"
-        );
-
-        /* Model Header */
+        log("PASS | Text Encoder Config");
 
         const model = await runtime.readHeader(
             kernel.constants.MODEL_PATH
@@ -1170,11 +1077,7 @@ async function run() {
             "Text Encoder Safetensors Header 错误"
         );
 
-        log(
-            "PASS | Safetensors Header | 625 tensors"
-        );
-
-        /* Checkpoint Chain */
+        log("PASS | Safetensors Header | 625 tensors");
 
         const progress =
             await inspectCheckpointChain();
@@ -1195,9 +1098,7 @@ async function run() {
         );
 
         if (layer > LAST_LAYER) {
-
             report.success = true;
-
             report.allTransformerLayersExecuted = true;
 
             log(
@@ -1214,20 +1115,13 @@ async function run() {
             return report;
         }
 
-        /* Sequential Execution */
-
         for (
             ;
             layer <= LAST_LAYER;
             layer++
         ) {
-
             if (stopRequested) {
-
-                log(
-                    "STOPPED | 安全暂停"
-                );
-
+                log("STOPPED | 安全暂停");
                 break;
             }
 
@@ -1249,7 +1143,6 @@ async function run() {
                 kernel
             );
 
-            // 必须先保存成功，才能执行下一层。
             await saveCheckpoint(result);
 
             report.executedLayers.push(layer);
@@ -1257,22 +1150,11 @@ async function run() {
             report.lastCompletedLayer = layer;
 
             input = {
-
-                sequenceLength:
-                    result.sequenceLength,
-
-                hiddenStates:
-                    result.hiddenStates,
-
-                tokenIds:
-                    result.tokenIds,
-
-                prompt:
-                    result.prompt,
-
-                ropeType:
-                    result.ropeType
-
+                sequenceLength: result.sequenceLength,
+                hiddenStates: result.hiddenStates,
+                tokenIds: result.tokenIds,
+                prompt: result.prompt,
+                ropeType: result.ropeType
             };
 
             window.DreamLiteTextEncoderLayerResult =
@@ -1292,7 +1174,6 @@ async function run() {
                 layer +
                 " CHECKPOINT SAVED"
             );
-
         }
 
         report.success =
@@ -1302,14 +1183,10 @@ async function run() {
             report.success;
 
         report.fullTextEncoder = false;
-
         report.numericalParityVerified = false;
-
         report.imageGenerationReady = false;
 
-        log(
-            "========== FINAL SUMMARY =========="
-        );
+        log("========== FINAL SUMMARY ==========");
 
         log(
             "EXECUTED THIS RUN | " +
@@ -1330,17 +1207,9 @@ async function run() {
             )
         );
 
-        log(
-            "NUMERICAL PARITY | NOT VERIFIED"
-        );
-
-        log(
-            "FULL TEXT ENCODER | NOT YET VERIFIED"
-        );
-
-        log(
-            "IMAGE GENERATION READY = false"
-        );
+        log("NUMERICAL PARITY | NOT VERIFIED");
+        log("FULL TEXT ENCODER | NOT YET VERIFIED");
+        log("IMAGE GENERATION READY = false");
 
         window.DreamLiteLayerRunner227Result =
             report;
@@ -1348,17 +1217,13 @@ async function run() {
         return report;
 
     } catch (error) {
-
         report.failedLayer =
             report.currentLayer || null;
 
         report.error =
             error.message || String(error);
 
-        log(
-            "FATAL | " +
-            report.error
-        );
+        log("FATAL | " + report.error);
 
         console.error(
             "[DreamLite Layer Runner]",
@@ -1371,7 +1236,6 @@ async function run() {
         return report;
 
     } finally {
-
         running = false;
 
         if (startButton) {
@@ -1381,7 +1245,6 @@ async function run() {
         if (stopButton) {
             stopButton.disabled = true;
         }
-
     }
 }
 
@@ -1390,10 +1253,7 @@ async function run() {
 ===================================== */
 
 function requestStop() {
-
-    if (!running) {
-        return;
-    }
+    if (!running) return;
 
     stopRequested = true;
 
@@ -1407,7 +1267,6 @@ function requestStop() {
 ===================================== */
 
 function installCard() {
-
     if ($("dreamlite227RunnerCard")) {
         return true;
     }
@@ -1418,12 +1277,9 @@ function installCard() {
         return false;
     }
 
-    const card = document.createElement(
-        "section"
-    );
+    const card = document.createElement("section");
 
     card.id = "dreamlite227RunnerCard";
-
     card.className = "card";
 
     card.innerHTML = `
@@ -1442,10 +1298,10 @@ function installCard() {
         <p class="hint">
             当前 RoPE 路径为 Text-only Split-Half。
             Numerical Parity 尚未验证。
+            已增加 K RMSNorm 输入与权重诊断。
         </p>
 
         <div class="row">
-
             <button
                 id="dreamlite227RunnerStart"
                 type="button"
@@ -1462,7 +1318,6 @@ function installCard() {
             >
                 安全暂停
             </button>
-
         </div>
 
         <pre
@@ -1490,9 +1345,7 @@ function installCard() {
     $("dreamlite227RunnerStop")
         .addEventListener("click", requestStop);
 
-    log(
-        "PASS | Layer 2-27 Runner Card Installed"
-    );
+    log("PASS | Layer 2-27 Runner Card Installed");
 
     return true;
 }
@@ -1502,17 +1355,12 @@ function installCard() {
 ===================================== */
 
 function boot() {
-
-    if (installCard()) {
-        return;
-    }
+    if (installCard()) return;
 
     const observer = new MutationObserver(() => {
-
         if (installCard()) {
             observer.disconnect();
         }
-
     });
 
     observer.observe(
@@ -1530,17 +1378,13 @@ function boot() {
 }
 
 if (document.readyState === "loading") {
-
     document.addEventListener(
         "DOMContentLoaded",
         boot,
         { once: true }
     );
-
 } else {
-
     boot();
-
 }
 
 /* Public API */
