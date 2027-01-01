@@ -548,12 +548,14 @@ async function prepareModules(){
   qkReplacement
  );
 
+ /* 修复点：识别已经存在的 V55 Debug Trace，不再寻找旧的 hiddenStates 锚点 */
+
  const resultMarker=
-  "            outputStats: stats,\n\n            hiddenStates,";
+  "            outputStats: stats,\n\n            /*\n             * V55 DEBUG TRACE";
 
  assert(
   attentionSource.split(resultMarker).length===2,
-  "Attention result 锚点不唯一或不存在"
+  "Attention V55 result 锚点不唯一或不存在"
  );
 
  const resultReplacement=`
@@ -564,8 +566,8 @@ async function prepareModules(){
                 qRMSNormParity.passed &&
                 kRMSNormParity.passed,
 
-            hiddenStates,
-`;
+            /*
+             * V55 DEBUG TRACE`;
 
  attentionSource=attentionSource.replace(
   resultMarker,
