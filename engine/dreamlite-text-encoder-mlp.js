@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder MLP GPU
- * V0.1.0
+ * V0.1.1
  *
  * Layer 0:
  * Attention Residual
@@ -11,21 +11,20 @@
  * -> Down Projection
  * -> MLP Residual
  *
- * Reuse:
- * - Existing DreamLite Runtime
- * - Existing WebGPU Device
- * - Existing IndexedDB
- * - Existing Attention GPU output
- *
- * No API
- * No server
- * No model re-import
+ * Enhanced:
+ * - GPU validation error scopes
+ * - GPU out-of-memory error scopes
+ * - Device lost detection
+ * - Shader compilation diagnostics
+ * - Pipeline diagnostics
+ * - Dispatch / Readback diagnostics
+ * - Complete exception serialization
  */
 
 (() => {
 "use strict";
 
-const VERSION = "0.1.0";
+const VERSION = "0.1.1";
 const MODEL_PATH = "text_encoder/model.safetensors";
 
 const HIDDEN = 2048;
@@ -36,15 +35,44 @@ let running = false;
 const $ = id => document.getElementById(id);
 
 function assert(condition, message) {
-    if (!condition) {
-        throw new Error(message);
-    }
+    if (!condition) throw new Error(message);
+}
+
+function errorText(error) {
+    if (error == null) return "Unknown error (empty error object)";
+
+    const parts = [];
+
+    try {
+        parts.push("name=" + (error.name || "unknown"));
+    } catch (_) {}
+
+    try {
+        parts.push("message=" + (error.message || String(error)));
+    } catch (_) {}
+
+    try {
+        if (error.reason) parts.push("reason=" + error.reason);
+    } catch (_) {}
+
+    try {
+        if (error.stack) parts.push("stack=" + error.stack);
+    } catch (_) {}
+
+    try {
+        if (error.message === undefined &&
+            error.stack === undefined) {
+            parts.push("json=" + JSON.stringify(error));
+        }
+    } catch (_) {}
+
+    return parts.join("\n") || String(error);
 }
 
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | MLP GPU V0.1.0 | " +
+        " | MLP GPU V0.1.1 | " +
         message;
 
     console.log("[DreamLite MLP]", line);
@@ -58,10 +86,89 @@ function log(message) {
 }
 
 function countElements(shape) {
-    return shape.reduce(
-        (a, b) => a * Number(b),
-        1
-    );
+    return shape.reduce((a, b) => a * Number(b), 1);
+}
+
+function checkDevice(device, stage) {
+    assert(device, stage + ": GPU Device 不存在");
+
+    if (device.lost) {
+        throw new Error(stage + ": GPU Device 已丢失");
+    }
+}
+
+async function captureGPUError(device, stage) {
+    const types = [
+        "validation",
+        "out-of-memory",
+        "internal"
+    ];
+
+    const errors = [];
+
+    for (const type of types) {
+        try {
+            const error = await device.popErrorScope();
+
+            if (error) {
+                errors.push(
+                    type + ": " + errorText(error)
+                );
+            }
+        } catch (e) {
+            errors.push(
+                type + " scope: " + errorText(e)
+            );
+        }
+    }
+
+    if (errors.length) {
+        throw new Error(
+            stage + " GPU Error Scope:\n" +
+            errors.join("\n")
+        );
+    }
+}
+
+async function runWithGPUScopes(device, stage, callback) {
+    checkDevice(device, stage);
+
+    device.pushErrorScope("internal");
+    device.pushErrorScope("out-of-memory");
+    device.pushErrorScope("validation");
+
+    let result;
+    let operationError = null;
+
+    try {
+        result = await callback();
+    } catch (e) {
+        operationError = e;
+    }
+
+    let scopeError = null;
+
+    try {
+        await captureGPUError(device, stage);
+    } catch (e) {
+        scopeError = e;
+    }
+
+    if (operationError || scopeError) {
+        throw new Error(
+            stage + " FAILED\n" +
+            (operationError
+                ? "Operation:\n" + errorText(operationError)
+                : "") +
+            (scopeError
+                ? "\nGPU Scope:\n" + errorText(scopeError)
+                : "")
+        );
+    }
+
+    checkDevice(device, stage + " 完成");
+
+    return result;
 }
 
 /* =========================================
@@ -84,9 +191,7 @@ function decodeBF16(raw) {
         raw.byteLength / 2
     );
 
-    const bits = new Uint32Array(
-        output.buffer
-    );
+    const bits = new Uint32Array(output.buffer);
 
     for (let i = 0; i < output.length; i++) {
         bits[i] =
@@ -103,26 +208,19 @@ function decodeBF16(raw) {
 function getTensor(model, name, shape) {
     const item = model.header[name];
 
-    assert(
-        item,
-        "找不到模型权重：" + name
-    );
+    assert(item, "找不到模型权重：" + name);
 
     assert(
         item.dtype === "BF16",
-        "权重不是 BF16：" +
-        name + " / " + item.dtype
+        "权重不是 BF16：" + name + " / " + item.dtype
     );
 
     assert(
-        JSON.stringify(item.shape) ===
-        JSON.stringify(shape),
+        JSON.stringify(item.shape) === JSON.stringify(shape),
         "权重 Shape 错误：" +
         name +
-        " / 实际 " +
-        JSON.stringify(item.shape) +
-        " / 预期 " +
-        JSON.stringify(shape)
+        " / 实际 " + JSON.stringify(item.shape) +
+        " / 预期 " + JSON.stringify(shape)
     );
 
     const elements = countElements(shape);
@@ -137,18 +235,12 @@ function getTensor(model, name, shape) {
     );
 
     log(
-        "PASS | Tensor | " +
-        name +
-        " | " +
-        JSON.stringify(shape) +
+        "PASS | Tensor | " + name +
+        " | " + JSON.stringify(shape) +
         " | BF16"
     );
 
-    return {
-        name,
-        item,
-        elements
-    };
+    return { name, item, elements };
 }
 
 async function readTensor(model, tensor) {
@@ -156,8 +248,7 @@ async function readTensor(model, tensor) {
         model.dataStart +
         Number(tensor.item.data_offsets[0]);
 
-    const byteLength =
-        tensor.elements * 2;
+    const byteLength = tensor.elements * 2;
 
     const raw = await model.reader.read(
         byteOffset,
@@ -165,8 +256,7 @@ async function readTensor(model, tensor) {
     );
 
     assert(
-        raw &&
-        raw.byteLength === byteLength,
+        raw && raw.byteLength === byteLength,
         "权重读取长度错误：" + tensor.name
     );
 
@@ -197,9 +287,7 @@ function inspect(name, data) {
             continue;
         }
 
-        if (value !== 0) {
-            nonZero++;
-        }
+        if (value !== 0) nonZero++;
 
         min = Math.min(min, value);
         max = Math.max(max, value);
@@ -207,10 +295,7 @@ function inspect(name, data) {
     }
 
     const valid = data.length - invalid;
-
-    const mean = valid
-        ? sum / valid
-        : NaN;
+    const mean = valid ? sum / valid : NaN;
 
     log(
         "DIAG | " + name +
@@ -222,15 +307,8 @@ function inspect(name, data) {
         " | mean=" + mean
     );
 
-    assert(
-        invalid === 0,
-        name + " 出现 NaN / Infinity"
-    );
-
-    assert(
-        nonZero > 0,
-        name + " 输出全部为零"
-    );
+    assert(invalid === 0, name + " 出现 NaN / Infinity");
+    assert(nonZero > 0, name + " 输出全部为零");
 
     return {
         length: data.length,
@@ -243,14 +321,10 @@ function inspect(name, data) {
 }
 
 /* =========================================
-   GPU BUFFER
+   GPU BUFFERS
 ========================================= */
 
-function createInputBuffer(
-    device,
-    data,
-    label
-) {
+function createInputBuffer(device, data, label) {
     const size = Math.max(
         4,
         Math.ceil(data.byteLength / 4) * 4
@@ -258,12 +332,14 @@ function createInputBuffer(
 
     assert(
         size <= device.limits.maxBufferSize,
-        "GPU Buffer 超限：" + label
+        "GPU Buffer 超限：" + label +
+        " bytes=" + size
     );
 
     assert(
         size <= device.limits.maxStorageBufferBindingSize,
-        "GPU Storage 超限：" + label
+        "GPU Storage 超限：" + label +
+        " bytes=" + size
     );
 
     const buffer = device.createBuffer({
@@ -274,20 +350,12 @@ function createInputBuffer(
         label
     });
 
-    device.queue.writeBuffer(
-        buffer,
-        0,
-        data
-    );
+    device.queue.writeBuffer(buffer, 0, data);
 
     return buffer;
 }
 
-function createOutputBuffer(
-    device,
-    bytes,
-    label
-) {
+function createOutputBuffer(device, bytes, label) {
     assert(
         bytes > 0 &&
         bytes <= device.limits.maxBufferSize,
@@ -308,11 +376,7 @@ function createOutputBuffer(
     });
 }
 
-function createUniformBuffer(
-    device,
-    data,
-    label
-) {
+function createUniformBuffer(device, data, label) {
     const size = Math.max(
         16,
         Math.ceil(data.byteLength / 16) * 16
@@ -326,11 +390,7 @@ function createUniformBuffer(
         label
     });
 
-    device.queue.writeBuffer(
-        buffer,
-        0,
-        data
-    );
+    device.queue.writeBuffer(buffer, 0, data);
 
     return buffer;
 }
@@ -349,21 +409,25 @@ async function executeKernel(
     dispatchCount
 ) {
     const resources = [];
+    let stage = "开始";
 
     try {
-        const inputBuffers = inputs.map(
-            (data, index) => {
-                const buffer = createInputBuffer(
-                    device,
-                    data,
-                    name + " Input " + index
-                );
+        checkDevice(device, name);
 
-                resources.push(buffer);
+        log("STAGE | " + name + " | Buffer Allocation");
 
-                return buffer;
-            }
-        );
+        stage = "Buffer Allocation";
+
+        const inputBuffers = inputs.map((data, index) => {
+            const buffer = createInputBuffer(
+                device,
+                data,
+                name + " Input " + index
+            );
+
+            resources.push(buffer);
+            return buffer;
+        });
 
         const outputBuffer = createOutputBuffer(
             device,
@@ -391,58 +455,100 @@ async function executeKernel(
 
         resources.push(readBuffer);
 
+        log("PASS | " + name + " Buffer Allocation");
+
+        stage = "Shader Module";
+
+        log("STAGE | " + name + " | Shader Module");
+
         const module = device.createShaderModule({
-            code: shader
+            code: shader,
+            label: name + " Shader"
         });
 
-        const pipeline =
-            await device.createComputePipelineAsync({
-                layout: "auto",
-                compute: {
-                    module,
-                    entryPoint: "main"
-                }
-            });
+        if (module.getCompilationInfo) {
+            const info = await module.getCompilationInfo();
+
+            const errors = info.messages.filter(
+                item => item.type === "error"
+            );
+
+            for (const item of info.messages) {
+                if (item.type !== "error") continue;
+
+                log(
+                    "SHADER ERROR | " +
+                    "line=" + item.lineNum +
+                    " column=" + item.linePos +
+                    " | " + item.message
+                );
+            }
+
+            assert(
+                errors.length === 0,
+                name + " WGSL Shader 编译失败"
+            );
+        }
+
+        log("PASS | " + name + " Shader Module");
+
+        stage = "Pipeline Creation";
+
+        log("STAGE | " + name + " | Pipeline Creation");
+
+        const pipeline = await device.createComputePipelineAsync({
+            layout: "auto",
+            compute: {
+                module,
+                entryPoint: "main"
+            },
+            label: name + " Pipeline"
+        });
+
+        log("PASS | " + name + " Pipeline Creation");
+
+        stage = "Bind Group";
 
         const entries = [];
 
         inputBuffers.forEach((buffer, index) => {
             entries.push({
                 binding: index,
-                resource: {
-                    buffer
-                }
+                resource: { buffer }
             });
         });
 
         entries.push({
             binding: inputBuffers.length,
-            resource: {
-                buffer: outputBuffer
-            }
+            resource: { buffer: outputBuffer }
         });
 
         entries.push({
             binding: inputBuffers.length + 1,
-            resource: {
-                buffer: uniformBuffer
-            }
+            resource: { buffer: uniformBuffer }
         });
 
         const bindGroup = device.createBindGroup({
             layout: pipeline.getBindGroupLayout(0),
-            entries
+            entries,
+            label: name + " Bind Group"
         });
 
-        const encoder = device.createCommandEncoder();
+        log("PASS | " + name + " Bind Group");
 
-        const pass = encoder.beginComputePass();
+        stage = "Command Encoding";
+
+        const encoder = device.createCommandEncoder({
+            label: name + " Command Encoder"
+        });
+
+        const pass = encoder.beginComputePass({
+            label: name + " Compute Pass"
+        });
 
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, bindGroup);
-
         pass.dispatchWorkgroups(dispatchCount);
-
         pass.end();
 
         encoder.copyBufferToBuffer(
@@ -453,28 +559,57 @@ async function executeKernel(
             outputLength * 4
         );
 
-        device.queue.submit([
-            encoder.finish()
-        ]);
+        const commandBuffer = encoder.finish();
 
-        await device.queue.onSubmittedWorkDone();
+        log("PASS | " + name + " Command Encoding");
 
-        await readBuffer.mapAsync(
-            GPUMapMode.READ
+        stage = "GPU Submit";
+
+        await runWithGPUScopes(
+            device,
+            name + " Submit",
+            async () => {
+                device.queue.submit([commandBuffer]);
+                await device.queue.onSubmittedWorkDone();
+            }
         );
 
+        log("PASS | " + name + " GPU Submit");
+
+        stage = "GPU Readback";
+
+        await readBuffer.mapAsync(GPUMapMode.READ);
+
+        const mapped = readBuffer.getMappedRange();
+
         const result = new Float32Array(
-            readBuffer.getMappedRange().slice(0)
+            mapped.slice(0)
         );
 
         readBuffer.unmap();
 
+        assert(
+            result.length === outputLength,
+            name + " Readback 长度错误"
+        );
+
         inspect(name, result);
 
-        log("PASS | " + name + " GPU Dispatch");
         log("PASS | " + name + " GPU Readback");
 
         return result;
+
+    } catch (error) {
+        log(
+            "FAILED STAGE | " + name +
+            " | " + stage
+        );
+
+        log(
+            "DETAILED ERROR | " + errorText(error)
+        );
+
+        throw error;
 
     } finally {
         for (const resource of resources) {
@@ -482,6 +617,8 @@ async function executeKernel(
                 resource.destroy();
             } catch (_) {}
         }
+
+        log("INFO | " + name + " GPU Buffers Released");
     }
 }
 
@@ -490,25 +627,14 @@ async function executeKernel(
 ========================================= */
 
 function makeParams(values, floatIndexes = []) {
-    const buffer = new ArrayBuffer(
-        values.length * 4
-    );
-
+    const buffer = new ArrayBuffer(values.length * 4);
     const view = new DataView(buffer);
 
     for (let i = 0; i < values.length; i++) {
         if (floatIndexes.includes(i)) {
-            view.setFloat32(
-                i * 4,
-                Number(values[i]),
-                true
-            );
+            view.setFloat32(i * 4, Number(values[i]), true);
         } else {
-            view.setUint32(
-                i * 4,
-                Number(values[i]),
-                true
-            );
+            view.setUint32(i * 4, Number(values[i]), true);
         }
     }
 
@@ -540,9 +666,7 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(1)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = gid.x;
 
     if (row >= p.rows) {
@@ -553,11 +677,7 @@ fn main(
 
     var squareSum = 0.0;
 
-    for (
-        var i = 0u;
-        i < p.dim;
-        i = i + 1u
-    ) {
+    for (var i = 0u; i < p.dim; i = i + 1u) {
         let value = x[base + i];
         squareSum += value * value;
     }
@@ -566,11 +686,7 @@ fn main(
         squareSum / f32(p.dim) + p.epsilon
     );
 
-    for (
-        var i = 0u;
-        i < p.dim;
-        i = i + 1u
-    ) {
+    for (var i = 0u; i < p.dim; i = i + 1u) {
         y[base + i] =
             x[base + i] *
             inverseRms *
@@ -579,33 +695,16 @@ fn main(
 }
 `;
 
-async function runRMSNorm(
-    device,
-    input,
-    weight,
-    seq,
-    epsilon
-) {
+async function runRMSNorm(device, input, weight, seq, epsilon) {
     log("========== POST ATTENTION RMSNORM ==========");
 
     const output = await executeKernel(
         device,
         "Post Attention RMSNorm",
         RMS_SHADER,
-        [
-            input,
-            weight
-        ],
+        [input, weight],
         seq * HIDDEN,
-        makeParams(
-            [
-                seq,
-                HIDDEN,
-                epsilon,
-                0
-            ],
-            [2]
-        ),
+        makeParams([seq, HIDDEN, epsilon, 0], [2]),
         seq
     );
 
@@ -644,11 +743,8 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(64)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let index = gid.x;
-
     let total = p.seq * p.outputDim;
 
     if (index >= total) {
@@ -663,11 +759,7 @@ fn main(
 
     var sum = 0.0;
 
-    for (
-        var k = 0u;
-        k < p.inputDim;
-        k = k + 1u
-    ) {
+    for (var k = 0u; k < p.inputDim; k = k + 1u) {
         sum +=
             x[inputBase + k] *
             w[weightBase + k];
@@ -688,24 +780,32 @@ async function runLinear(
 ) {
     log("========== " + name + " ==========");
 
+    log(
+        "DIAG | " + name +
+        " | Input Elements=" + input.length +
+        " | Weight Elements=" + weight.length +
+        " | Output Elements=" + (seq * outputDim) +
+        " | Weight Bytes=" + weight.byteLength
+    );
+
+    assert(
+        input.length === seq * inputDim,
+        name + " Input Shape 错误"
+    );
+
+    assert(
+        weight.length === inputDim * outputDim,
+        name + " Weight Shape 错误"
+    );
+
     const result = await executeKernel(
         device,
         name,
         LINEAR_SHADER,
-        [
-            input,
-            weight
-        ],
+        [input, weight],
         seq * outputDim,
-        makeParams([
-            seq,
-            inputDim,
-            outputDim,
-            0
-        ]),
-        Math.ceil(
-            seq * outputDim / 64
-        )
+        makeParams([seq, inputDim, outputDim, 0]),
+        Math.ceil(seq * outputDim / 64)
     );
 
     assert(
@@ -741,9 +841,7 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(64)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
 
     if (i >= p.length) {
@@ -751,19 +849,13 @@ fn main(
     }
 
     let g = gate[i];
-
-    let silu =
-        g / (1.0 + exp(-g));
+    let silu = g / (1.0 + exp(-g));
 
     y[i] = silu * up[i];
 }
 `;
 
-async function runSwiGLU(
-    device,
-    gate,
-    up
-) {
+async function runSwiGLU(device, gate, up) {
     assert(
         gate.length === up.length,
         "Gate / Up Shape 不一致"
@@ -775,17 +867,9 @@ async function runSwiGLU(
         device,
         "SiLU Gate Multiply Up",
         ACTIVATION_SHADER,
-        [
-            gate,
-            up
-        ],
+        [gate, up],
         gate.length,
-        makeParams([
-            gate.length,
-            0,
-            0,
-            0
-        ]),
+        makeParams([gate.length, 0, 0, 0]),
         Math.ceil(gate.length / 64)
     );
 
@@ -819,9 +903,7 @@ var<storage, read_write> y: array<f32>;
 var<uniform> p: Params;
 
 @compute @workgroup_size(64)
-fn main(
-    @builtin(global_invocation_id) gid: vec3<u32>
-) {
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
 
     if (i >= p.length) {
@@ -832,11 +914,7 @@ fn main(
 }
 `;
 
-async function runResidual(
-    device,
-    mlpOutput,
-    attentionResidual
-) {
+async function runResidual(device, mlpOutput, attentionResidual) {
     assert(
         mlpOutput.length === attentionResidual.length,
         "MLP Residual Shape 不一致"
@@ -846,20 +924,10 @@ async function runResidual(
         device,
         "MLP Residual",
         RESIDUAL_SHADER,
-        [
-            mlpOutput,
-            attentionResidual
-        ],
+        [mlpOutput, attentionResidual],
         mlpOutput.length,
-        makeParams([
-            mlpOutput.length,
-            0,
-            0,
-            0
-        ]),
-        Math.ceil(
-            mlpOutput.length / 64
-        )
+        makeParams([mlpOutput.length, 0, 0, 0]),
+        Math.ceil(mlpOutput.length / 64)
     );
 
     log("PASS | MLP Residual");
@@ -880,23 +948,16 @@ async function run() {
 
     const button = $("dreamliteMLPRun");
 
-    if (button) {
-        button.disabled = true;
-    }
+    if (button) button.disabled = true;
 
     const output = $("dreamliteMLPLog");
 
-    if (output) {
-        output.textContent = "";
-    }
+    if (output) output.textContent = "";
 
     try {
-        log("========== DREAMLITE MLP GPU V0.1.0 ==========");
+        log("========== DREAMLITE MLP GPU V0.1.1 ==========");
 
-        /* Runtime */
-
-        const runtime =
-            window.DreamLiteLocal?.runtime;
+        const runtime = window.DreamLiteLocal?.runtime;
 
         assert(
             runtime &&
@@ -907,29 +968,32 @@ async function run() {
 
         const device = runtime.device;
 
+        checkDevice(device, "MLP 初始化");
+
         log("PASS | 复用现有 Runtime");
         log("PASS | 复用现有 GPU Device");
         log("PASS | 复用现有 IndexedDB");
         log("PASS | 不重新导入模型");
 
-        log(
-            "GPU MAX BUFFER | " +
-            device.limits.maxBufferSize
-        );
+        log("GPU MAX BUFFER | " + device.limits.maxBufferSize);
+        log("GPU MAX STORAGE | " + device.limits.maxStorageBufferBindingSize);
 
-        log(
-            "GPU MAX STORAGE | " +
-            device.limits.maxStorageBufferBindingSize
-        );
+        const lostPromise = device.lost.then(info => {
+            log(
+                "GPU DEVICE LOST | reason=" +
+                (info.reason || "unknown") +
+                " | message=" +
+                (info.message || "无")
+            );
+        });
 
-        /* Attention Result */
+        /* Attention */
 
         const attention =
             window.DreamLiteTextEncoderAttentionResult;
 
         assert(
-            attention &&
-            attention.success === true,
+            attention && attention.success === true,
             "请先成功运行 Attention GPU V0.2.1"
         );
 
@@ -938,30 +1002,21 @@ async function run() {
             "Attention hiddenStates 不存在或类型错误"
         );
 
-        const seq = Number(
-            attention.sequenceLength
-        );
+        const seq = Number(attention.sequenceLength);
 
         assert(
-            Number.isInteger(seq) &&
-            seq > 0 &&
-            seq <= 16,
+            Number.isInteger(seq) && seq > 0 && seq <= 16,
             "Attention Sequence Length 错误"
         );
 
         assert(
-            attention.hiddenStates.length ===
-            seq * HIDDEN,
+            attention.hiddenStates.length === seq * HIDDEN,
             "Attention 输出长度错误"
         );
 
-        const attentionResidual =
-            attention.hiddenStates;
+        const attentionResidual = attention.hiddenStates;
 
-        inspect(
-            "Attention Residual Input",
-            attentionResidual
-        );
+        inspect("Attention Residual Input", attentionResidual);
 
         log("PASS | Attention GPU Output Connected");
         log("SEQUENCE LENGTH | " + seq);
@@ -972,10 +1027,7 @@ async function run() {
         const configFile =
             runtime.findFile("text_encoder/config.json");
 
-        assert(
-            configFile,
-            "找不到 Text Encoder config.json"
-        );
+        assert(configFile, "找不到 Text Encoder config.json");
 
         const configSize = Number(
             configFile.actualSize ||
@@ -983,30 +1035,22 @@ async function run() {
             0
         );
 
-        assert(
-            configSize > 0,
-            "Text Encoder config 文件大小错误"
+        assert(configSize > 0, "Text Encoder config 文件大小错误");
+
+        const configReader = runtime.getReader(configFile);
+
+        const configBytes = await configReader.read(
+            0,
+            configSize
         );
-
-        const configReader =
-            runtime.getReader(configFile);
-
-        const configBytes =
-            await configReader.read(
-                0,
-                configSize
-            );
 
         const rootConfig = JSON.parse(
             new TextDecoder().decode(configBytes)
         );
 
-        const config =
-            rootConfig.text_config || rootConfig;
+        const config = rootConfig.text_config || rootConfig;
 
-        const epsilon = Number(
-            config.rms_norm_eps || 1e-6
-        );
+        const epsilon = Number(config.rms_norm_eps || 1e-6);
 
         assert(
             Number(config.hidden_size) === HIDDEN,
@@ -1014,8 +1058,7 @@ async function run() {
         );
 
         assert(
-            Number(config.intermediate_size) ===
-            INTERMEDIATE,
+            Number(config.intermediate_size) === INTERMEDIATE,
             "Intermediate Size 不匹配"
         );
 
@@ -1026,48 +1069,25 @@ async function run() {
 
         /* Safetensors */
 
-        const model = await runtime.readHeader(
-            MODEL_PATH
-        );
+        const model = await runtime.readHeader(MODEL_PATH);
 
         assert(
             model.tensorCount === 625,
             "Safetensors Tensor 数量异常"
         );
 
-        log(
-            "PASS | Safetensors Header = " +
-            model.tensorCount
-        );
+        log("PASS | Safetensors Header = " + model.tensorCount);
 
-        const prefix =
-            "model.language_model.layers.0.";
+        const prefix = "model.language_model.layers.0.";
 
         const names = {
-            norm:
-                prefix +
-                "post_attention_layernorm.weight",
-
-            gate:
-                prefix +
-                "mlp.gate_proj.weight",
-
-            up:
-                prefix +
-                "mlp.up_proj.weight",
-
-            down:
-                prefix +
-                "mlp.down_proj.weight"
+            norm: prefix + "post_attention_layernorm.weight",
+            gate: prefix + "mlp.gate_proj.weight",
+            up: prefix + "mlp.up_proj.weight",
+            down: prefix + "mlp.down_proj.weight"
         };
 
-        /* Validate real tensors */
-
-        const normTensor = getTensor(
-            model,
-            names.norm,
-            [HIDDEN]
-        );
+        const normTensor = getTensor(model, names.norm, [HIDDEN]);
 
         const gateTensor = getTensor(
             model,
@@ -1087,39 +1107,23 @@ async function run() {
             [HIDDEN, INTERMEDIATE]
         );
 
-        /* Read real weights */
+        /* Load weights */
 
         log("========== LOAD REAL MLP WEIGHTS ==========");
 
-        const normWeight = await readTensor(
-            model,
-            normTensor
-        );
-
+        const normWeight = await readTensor(model, normTensor);
         log("PASS | Post Attention RMSNorm Weight");
 
-        const gateWeight = await readTensor(
-            model,
-            gateTensor
-        );
-
+        const gateWeight = await readTensor(model, gateTensor);
         log("PASS | Real Gate Projection Weight");
 
-        const upWeight = await readTensor(
-            model,
-            upTensor
-        );
-
+        const upWeight = await readTensor(model, upTensor);
         log("PASS | Real Up Projection Weight");
 
-        const downWeight = await readTensor(
-            model,
-            downTensor
-        );
-
+        const downWeight = await readTensor(model, downTensor);
         log("PASS | Real Down Projection Weight");
 
-        /* Post Attention RMSNorm */
+        /* RMSNorm */
 
         const normalized = await runRMSNorm(
             device,
@@ -1129,7 +1133,7 @@ async function run() {
             epsilon
         );
 
-        /* Gate Projection */
+        /* Gate */
 
         const gate = await runLinear(
             device,
@@ -1141,7 +1145,9 @@ async function run() {
             "MLP Gate Projection"
         );
 
-        /* Up Projection */
+        /* Up */
+
+        log("========== UP PROJECTION START ==========");
 
         const up = await runLinear(
             device,
@@ -1153,7 +1159,9 @@ async function run() {
             "MLP Up Projection"
         );
 
-        /* SiLU */
+        log("PASS | Up Projection Completed");
+
+        /* SwiGLU */
 
         const activated = await runSwiGLU(
             device,
@@ -1161,7 +1169,7 @@ async function run() {
             up
         );
 
-        /* Down Projection */
+        /* Down */
 
         const down = await runLinear(
             device,
@@ -1173,7 +1181,7 @@ async function run() {
             "MLP Down Projection"
         );
 
-        /* MLP Residual */
+        /* Residual */
 
         const layerOutput = await runResidual(
             device,
@@ -1210,28 +1218,20 @@ async function run() {
             downProjection: true,
             mlpResidual: true,
 
-            outputShape: [
-                seq,
-                HIDDEN
-            ],
-
+            outputShape: [seq, HIDDEN],
             outputStats: stats,
-
             hiddenStates: layerOutput,
 
             layer0GPUExecutionComplete: true,
-
             numericalParityVerified: false,
 
             fullTextEncoder: false,
             imageGenerationReady: false
         };
 
-        window.DreamLiteTextEncoderMLPResult =
-            result;
+        window.DreamLiteTextEncoderMLPResult = result;
 
         log("========== MLP FINAL REPORT ==========");
-
         log("PASS | Post Attention RMSNorm GPU");
         log("PASS | Gate Projection GPU");
         log("PASS | Up Projection GPU");
@@ -1256,31 +1256,25 @@ async function run() {
 
     } catch (error) {
         log("========== MLP GPU ERROR ==========");
-
-        log(
-            "ERROR | " +
-            (error.stack || error.message)
-        );
+        log("ERROR NAME | " + (error?.name || "unknown"));
+        log("ERROR MESSAGE | " + (error?.message || String(error)));
+        log("ERROR DETAILS | " + errorText(error));
 
         window.DreamLiteTextEncoderMLPResult = {
             version: VERSION,
             success: false,
-            error: error.message || String(error)
+            error: error?.message || String(error),
+            details: errorText(error)
         };
 
-        console.error(
-            "[DreamLite MLP Error]",
-            error
-        );
+        console.error("[DreamLite MLP Error]", error);
 
         throw error;
 
     } finally {
         running = false;
 
-        if (button) {
-            button.disabled = false;
-        }
+        if (button) button.disabled = false;
     }
 }
 
@@ -1289,15 +1283,11 @@ async function run() {
 ========================================= */
 
 function install() {
-    if ($("dreamliteMLPCard")) {
-        return true;
-    }
+    if ($("dreamliteMLPCard")) return true;
 
     const target = $("tab-image");
 
-    if (!target) {
-        return false;
-    }
+    if (!target) return false;
 
     const card = document.createElement("div");
 
@@ -1310,10 +1300,10 @@ function install() {
         </h3>
 
         <p class="hint">
-            接收 Attention GPU 的真实输出，
-            读取 Layer 0 的真实 BF16 MLP 权重，
-            执行 RMSNorm、Gate、Up、SiLU、Down 和 Residual。
-            不重新导入模型。
+            复用现有 Runtime、GPU 和 IndexedDB。
+            运行真实 Layer 0 MLP 权重。
+            新增 GPU Validation、显存错误、
+            Shader、Pipeline、Dispatch 和 Readback 诊断。
         </p>
 
         <button
@@ -1351,14 +1341,9 @@ function install() {
 
             try {
                 await run();
-
-                btn.textContent =
-                    "MLP GPU 执行完成";
-
+                btn.textContent = "MLP GPU 执行完成";
             } catch (error) {
-                btn.textContent =
-                    "执行失败，请查看日志";
-
+                btn.textContent = "执行失败，请查看日志";
             } finally {
                 btn.disabled = false;
             }
@@ -1374,9 +1359,7 @@ function boot() {
     if (install()) return;
 
     const observer = new MutationObserver(() => {
-        if (install()) {
-            observer.disconnect();
-        }
+        if (install()) observer.disconnect();
     });
 
     observer.observe(
@@ -1387,10 +1370,7 @@ function boot() {
         }
     );
 
-    setTimeout(
-        () => observer.disconnect(),
-        30000
-    );
+    setTimeout(() => observer.disconnect(), 30000);
 }
 
 if (document.readyState === "loading") {
