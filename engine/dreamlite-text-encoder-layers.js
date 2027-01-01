@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder Layer 1 GPU
- * V1.3.0
+ * V1.3.1
  *
  * Complete single-layer forward:
  * Input RMSNorm
@@ -26,7 +26,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.3.0";
+const VERSION = "1.3.1";
 
 const MODEL_PATH = "text_encoder/model.safetensors";
 const CONFIG_PATH = "text_encoder/config.json";
@@ -58,7 +58,7 @@ function assert(condition, message) {
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | LAYER 1 GPU V1.3.0 | " +
+        " | LAYER 1 GPU V1.3.1 | " +
         message;
 
     console.log("[DreamLite Layer 1]", line);
@@ -232,8 +232,7 @@ function tensorInfo(model, name, shape, optional = false) {
     }
 
     assert(
-        item,
-        "缺少模型 Tensor：" + name
+        item,        "缺少模型 Tensor：" + name
     );
 
     assert(
@@ -449,8 +448,7 @@ function createGPUInput(device, data, label) {
 
     return buffer;
 }
-
-function createGPUOutput(device, bytes, label) {
+    function createGPUOutput(device, bytes, label) {
     assert(
         bytes > 0 &&
         bytes <= device.limits.maxBufferSize,
@@ -638,8 +636,7 @@ async function executeKernel(
             result.length === outputLength,
             name + " Readback 长度错误"
         );
-
-        checkFinite(name, result);
+                checkFinite(name, result);
 
         log(
             "PASS | " +
@@ -663,7 +660,50 @@ async function executeKernel(
         );
     }
 }
-    /* =====================================
+
+/* =====================================
+   RMSNORM
+===================================== */
+
+const RMS_SHADER = `
+struct Params {
+    rows: u32,
+    dim: u32,
+    epsilon: f32,
+    pad: u32
+};
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> w: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let row = gid.x;
+    if (row >= p.rows) { return; }
+    let base = row * p.dim;
+    var squareSum = 0.0;
+    for (var i = 0u; i < p.dim; i = i + 1u) {
+        let value = x[base + i];
+        squareSum += value * value;
+    }
+    let inverseRms = inverseSqrt(squareSum / f32(p.dim) + p.epsilon);
+    for (var i = 0u; i < p.dim; i = i + 1u) {
+        y[base + i] = x[base + i] * inverseRms * w[i];
+    }
+}
+`;
+
+async function runRMS(device, input, weight, seq, dim, epsilon, name) {
+    assert(input.length === seq * dim, name + " Input Shape 错误");
+    assert(weight.length === dim, name + " Weight Shape 错误");
+    return executeKernel(
+        device, name, RMS_SHADER, [input, weight], input.length,
+        makeParams([seq, dim, epsilon, 0], [2]), seq
+    );
+}
+
+/* =====================================
    TEXT SPLIT-HALF ROPE
 ===================================== */
 
@@ -809,8 +849,7 @@ fn main(
 
         score *= scale;
         scores[t] = score;
-        maximum = max(maximum, score);
-    }
+        maximum = max(maximum, score);    }
 
     var denominator = 0.0;
 
@@ -932,8 +971,7 @@ async function runResidual(device, a, b, name) {
         Math.ceil(a.length / 64)
     );
 }
-
-/* =====================================
+    /* =====================================
    SILU GATE * UP
 ===================================== */
 
@@ -995,7 +1033,8 @@ async function runSwiGLU(device, gate, up) {
         Math.ceil(gate.length / 64)
     );
 }
-    /* =====================================
+
+/* =====================================
    LAYER 1 PREFLIGHT
 ===================================== */
 
@@ -1152,8 +1191,7 @@ async function prepare() {
         tensors
     };
 }
-
-async function runPreflight() {
+    async function runPreflight() {
     const report = {
         version: VERSION,
         success: false,
@@ -1428,8 +1466,7 @@ async function saveLayerState(result) {
                     new Error("Layer 1 保存失败")
                 );
             };
-
-            transaction.onabort = () => {
+                        transaction.onabort = () => {
                 reject(
                     transaction.error ||
                     new Error("Layer 1 保存事务中止")
@@ -1515,7 +1552,8 @@ async function loadSavedState() {
         db.close();
     }
 }
-    /* =====================================
+
+/* =====================================
    COMPLETE LAYER 1 EXECUTION
 ===================================== */
 
@@ -1618,8 +1656,7 @@ async function run() {
         );
 
         const q = await runLinear(
-            device,
-            normalized,
+            device,            normalized,
             qWeight,
             qBias,
             seq,
@@ -1813,8 +1850,7 @@ async function run() {
 
         oWeight = null;
         oBias = null;
-
-        /* ---------------------------------
+                /* ---------------------------------
            10. Attention Residual
         --------------------------------- */
 
@@ -1997,7 +2033,7 @@ async function run() {
             mlpGate: true,
             mlpUp: true,
             siluGateMultiplyUp: true,
-            mlpDown: true,
+                        mlpDown: true,
             mlpResidual: true,
 
             outputShape: [
@@ -2361,3 +2397,4 @@ window.DreamLiteLayerKernel = {
 };
 
 })();
+        
