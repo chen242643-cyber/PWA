@@ -1354,6 +1354,59 @@ error
 <!-- DreamLite Text Encoder Final RMSNorm GPU Stage V1.0.0 -->
 <script src="./engine/dreamlite-text-encoder-finalize.js?v=1.0.0"></script>
 
+<!-- Final Norm 卡片自动移动到图片页面顶部 -->
+<script>
+(function(){
+"use strict";
+
+const CARD_ID="dreamliteFinalNormCard";
+const TARGET_ID="tab-image";
+
+function moveFinalNormCard(){
+const card=document.getElementById(CARD_ID);
+const target=document.getElementById(TARGET_ID);
+
+if(!card||!target)return false;
+
+if(target.firstElementChild!==card){
+target.insertBefore(card,target.firstElementChild);
+}
+
+console.log(
+"[DreamLite Final Norm Position] PASS | Card moved to top"
+);
+
+return true;
+}
+
+function boot(){
+if(moveFinalNormCard())return;
+
+const observer=new MutationObserver(()=>{
+if(moveFinalNormCard()){
+observer.disconnect();
+}
+});
+
+observer.observe(document.documentElement,{
+childList:true,
+subtree:true
+});
+
+setTimeout(()=>{
+observer.disconnect();
+},30000);
+}
+
+if(document.readyState==="loading"){
+document.addEventListener("DOMContentLoaded",boot,{once:true});
+}else{
+boot();
+}
+
+})();
+</script>
+
 <!-- DreamLite Transformer Layers 2-27 Numerical Parity Audit V1.0.0 -->
 <script src="./engine/dreamlite-text-encoder-layers-2-27-parity.js?v=1.0.0"></script>
 
