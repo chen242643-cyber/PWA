@@ -1,13 +1,14 @@
 /**
  * DreamLite Layer 0 Sequential Controller
- * V1.0.0
+ * V1.1.0
  *
  * Execution order:
  * 1. Attention GPU
  * 2. MLP GPU
  * 3. Layer 1 GPU
+ * 4. Layer 1 Parity Audit
  *
- * Reuse existing engines.
+ * UI order is top-to-bottom.
  * No fake inputs.
  * No model re-import.
  */
@@ -15,12 +16,13 @@
 (() => {
 "use strict";
 
-const VERSION = "1.0.0";
+const VERSION = "1.1.0";
 
 const $ = id => document.getElementById(id);
 
 let attentionRunning = false;
 let mlpRunning = false;
+let layer1Monitor = false;
 
 function log(message) {
     const box = $("dreamliteLayer0SequenceLog");
@@ -60,6 +62,50 @@ function setButton(id, disabled, text) {
     }
 }
 
+function setLayer1Locked() {
+    setButton(
+        "dreamliteQuickLayer1Run",
+        true,
+        "③ 等待 Layer 0 完成"
+    );
+
+    setButton(
+        "dreamliteQuickLayer1Audit",
+        true,
+        "④ 等待 Layer 1 完成"
+    );
+}
+
+function unlockLayer1() {
+    setButton(
+        "dreamliteQuickLayer1Run",
+        false,
+        "③ 运行 Layer 1 GPU"
+    );
+
+    setButton(
+        "dreamliteQuickLayer1Audit",
+        true,
+        "④ 等待 Layer 1 完成"
+    );
+
+    log("UNLOCK | STEP 3 Layer 1 GPU");
+}
+
+function unlockAudit() {
+    setButton(
+        "dreamliteQuickLayer1Audit",
+        false,
+        "④ 运行 Parity 审计"
+    );
+
+    log("UNLOCK | STEP 4 Parity Audit");
+
+    status(
+        "Layer 1 GPU 已完成，可以执行第 ④ 步 Parity 审计"
+    );
+}
+
 /* =====================================
    STEP 1
    ATTENTION GPU
@@ -81,8 +127,11 @@ async function runAttention() {
 
     setButton(
         "dreamliteSequenceMLP",
-        true
+        true,
+        "② 等待 Attention 完成"
     );
+
+    setLayer1Locked();
 
     status("正在执行第 ① 步 Attention GPU");
 
@@ -110,31 +159,23 @@ async function runAttention() {
         }
 
         log("PASS | Runtime Ready");
-
         log("CALL | Attention GPU run()");
 
         const result = await api.run();
 
-        if (
-            !result ||
-            result.success !== true
-        ) {
+        if (!result || result.success !== true) {
             throw new Error(
                 "Attention GPU 执行失败"
             );
         }
 
-        if (
-            !(result.hiddenStates instanceof Float32Array)
-        ) {
+        if (!(result.hiddenStates instanceof Float32Array)) {
             throw new Error(
                 "Attention hiddenStates 类型错误"
             );
         }
 
-        const seq = Number(
-            result.sequenceLength
-        );
+        const seq = Number(result.sequenceLength);
 
         if (
             !Number.isInteger(seq) ||
@@ -146,18 +187,14 @@ async function runAttention() {
             );
         }
 
-        if (
-            result.hiddenStates.length !==
-            seq * 2048
-        ) {
+        if (result.hiddenStates.length !== seq * 2048) {
             throw new Error(
                 "Attention 输出 Shape 错误"
             );
         }
 
         if (
-            window.DreamLiteTextEncoderAttentionResult !==
-            result
+            window.DreamLiteTextEncoderAttentionResult !== result
         ) {
             throw new Error(
                 "Attention 结果没有正确保存到全局状态"
@@ -180,7 +217,7 @@ async function runAttention() {
         log("STEP 1 COMPLETE");
 
         status(
-            "第 ① 步 Attention GPU 成功，请点击第 ② 步 MLP GPU"
+            "第 ① 步成功，请点击第 ② 步 MLP GPU"
         );
 
         setButton(
@@ -251,6 +288,8 @@ async function runMLP() {
         "正在执行 MLP GPU……"
     );
 
+    setLayer1Locked();
+
     status("正在执行第 ② 步 MLP GPU");
 
     log("========== STEP 2 MLP START ==========");
@@ -295,26 +334,19 @@ async function runMLP() {
 
         const result = await api.run();
 
-        if (
-            !result ||
-            result.success !== true
-        ) {
+        if (!result || result.success !== true) {
             throw new Error(
                 "MLP GPU 执行失败"
             );
         }
 
-        if (
-            result.layer0GPUExecutionComplete !== true
-        ) {
+        if (result.layer0GPUExecutionComplete !== true) {
             throw new Error(
                 "Layer 0 GPU 完成标志不存在"
             );
         }
 
-        if (
-            !(result.hiddenStates instanceof Float32Array)
-        ) {
+        if (!(result.hiddenStates instanceof Float32Array)) {
             throw new Error(
                 "MLP hiddenStates 类型错误"
             );
@@ -330,8 +362,7 @@ async function runMLP() {
         }
 
         if (
-            window.DreamLiteTextEncoderMLPResult !==
-            result
+            window.DreamLiteTextEncoderMLPResult !== result
         ) {
             throw new Error(
                 "MLP 结果没有正确保存到全局状态"
@@ -351,11 +382,10 @@ async function runMLP() {
         );
 
         log("LAYER 0 GPU EXECUTION = COMPLETE");
-
         log("STEP 2 COMPLETE");
 
         status(
-            "Attention 和 MLP 均已完成，可以执行 Layer 1"
+            "Attention 和 MLP 均已完成，可以执行第 ③ 步 Layer 1"
         );
 
         setButton(
@@ -364,12 +394,7 @@ async function runMLP() {
             "② MLP GPU 已完成"
         );
 
-        const layer1Button =
-            $("dreamliteQuickLayer1Run");
-
-        if (layer1Button) {
-            layer1Button.disabled = false;
-        }
+        unlockLayer1();
 
         return result;
 
@@ -393,6 +418,8 @@ async function runMLP() {
             "重新执行 MLP GPU"
         );
 
+        setLayer1Locked();
+
         throw error;
 
     } finally {
@@ -400,6 +427,153 @@ async function runMLP() {
         mlpRunning = false;
 
     }
+}
+
+/* =====================================
+   STEP 3
+   LAYER 1 RESULT MONITOR
+===================================== */
+
+function monitorLayer1() {
+
+    if (layer1Monitor) return;
+
+    layer1Monitor = true;
+
+    const started = Date.now();
+    const timeout = 10 * 60 * 1000;
+
+    const timer = setInterval(() => {
+
+        const result =
+            window.DreamLiteTextEncoderLayer1Result;
+
+        if (
+            result &&
+            result.success === true &&
+            result.hiddenStates instanceof Float32Array
+        ) {
+
+            clearInterval(timer);
+
+            layer1Monitor = false;
+
+            log("PASS | Layer 1 GPU Output Detected");
+
+            log(
+                "OUTPUT | Elements = " +
+                result.hiddenStates.length
+            );
+
+            unlockAudit();
+
+            return;
+        }
+
+        if (Date.now() - started > timeout) {
+
+            clearInterval(timer);
+
+            layer1Monitor = false;
+
+            log(
+                "TIMEOUT | Layer 1 output was not detected"
+            );
+
+            setButton(
+                "dreamliteQuickLayer1Audit",
+                true,
+                "④ 等待 Layer 1 成功"
+            );
+
+            status(
+                "未检测到 Layer 1 成功输出，请检查 Layer 1 日志"
+            );
+        }
+
+    }, 300);
+}
+
+/* =====================================
+   STEP 4
+   AUDIT GATE
+===================================== */
+
+function installAuditGate() {
+
+    const layer1Button =
+        $("dreamliteQuickLayer1Run");
+
+    const auditButton =
+        $("dreamliteQuickLayer1Audit");
+
+    if (!layer1Button || !auditButton) {
+        return;
+    }
+
+    layer1Button.addEventListener(
+        "click",
+        () => {
+
+            const mlp =
+                window.DreamLiteTextEncoderMLPResult;
+
+            if (
+                !mlp ||
+                mlp.success !== true ||
+                mlp.layer0GPUExecutionComplete !== true
+            ) {
+                setLayer1Locked();
+
+                status(
+                    "请先完成第 ①、② 步"
+                );
+
+                return;
+            }
+
+            setButton(
+                "dreamliteQuickLayer1Audit",
+                true,
+                "④ 等待 Layer 1 完成"
+            );
+
+            log("START | Layer 1 GPU requested");
+
+            setTimeout(monitorLayer1, 0);
+        },
+        true
+    );
+
+    auditButton.addEventListener(
+        "click",
+        event => {
+
+            const result =
+                window.DreamLiteTextEncoderLayer1Result;
+
+            if (
+                !result ||
+                result.success !== true ||
+                !(result.hiddenStates instanceof Float32Array)
+            ) {
+
+                event.preventDefault();
+                event.stopImmediatePropagation();
+
+                setButton(
+                    "dreamliteQuickLayer1Audit",
+                    true,
+                    "④ 等待 Layer 1 完成"
+                );
+
+                status(
+                    "请先成功执行第 ③ 步 Layer 1 GPU"
+                );
+            }
+        },
+        true
+    );
 }
 
 /* =====================================
@@ -420,23 +594,35 @@ function install() {
     const card = document.createElement("div");
 
     card.id = "dreamliteLayer0SequenceCard";
-
     card.className = "card";
-
     card.style.borderColor = "#7c3aed";
-
     card.style.margin = "12px 0";
 
     card.innerHTML = `
 
         <h3 style="margin:0 0 8px;color:#c4b5fd">
-            DreamLite Layer 0 顺序执行 V${VERSION}
+            DreamLite GPU 顺序执行 V${VERSION}
         </h3>
 
         <p class="hint">
-            必须按照 Attention → MLP 的顺序执行。
-            第二步会使用第一步产生的真实 GPU 输出。
+            请从上到下依次执行。每一步成功后才会解锁下一步。
+            不会伪造输入，也不会跳过前置检查。
         </p>
+
+        <div style="
+            padding:10px;
+            border-radius:10px;
+            background:#201e35;
+            margin:8px 0;
+            color:#e9d5ff;
+            font-size:13px;
+            line-height:1.9
+        ">
+            ① Attention GPU<br>
+            ② MLP GPU<br>
+            ③ Layer 1 GPU<br>
+            ④ Parity 审计
+        </div>
 
         <button
             id="dreamliteSequenceAttention"
@@ -470,7 +656,7 @@ function install() {
                 color:#d1d5db;
                 padding:10px;
                 border-radius:10px;
-                max-height:420px;
+                max-height:320px;
                 overflow:auto;
                 font-size:11px;
                 line-height:1.55
@@ -478,9 +664,15 @@ function install() {
 
     `;
 
+    /*
+     * 关键修改：
+     * 顺序控制卡片插入 Layer 1 卡片之前。
+     * 页面顺序变为 Layer 0 → Layer 1 → Parity。
+     */
+
     target.parentNode.insertBefore(
         card,
-        target.nextSibling
+        target
     );
 
     $("dreamliteSequenceAttention")
@@ -503,7 +695,14 @@ function install() {
             }
         );
 
+    setLayer1Locked();
+
+    installAuditGate();
+
     log("PASS | Sequential UI Installed");
+    log("PASS | Layer 0 Card Moved Above Layer 1");
+    log("PASS | Layer 1 Locked Until MLP Success");
+    log("PASS | Audit Locked Until Layer 1 Success");
 
     return true;
 }
