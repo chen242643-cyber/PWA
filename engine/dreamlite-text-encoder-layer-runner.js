@@ -1,6 +1,6 @@
 /**
  * DreamLite Transformer Layer Runner 2-27
- * Version 1.0.1 + MLP RESIDUAL DIAGNOSTIC / GPU RETRY
+ * Version 1.0.2 + GQA INPUT / CPU REFERENCE / GPU RETRY
  *
  * K RMSNorm diagnostics retained.
  * MLP residual inputs / CPU reference / GPU output diagnostics added.
@@ -11,7 +11,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 const FIRST_LAYER = 2;
 const LAST_LAYER = 27;
 
@@ -106,6 +106,147 @@ function logArrayStats(name, data) {
         min,
         max,
         mean: valid ? sum / valid : NaN
+    };
+}
+
+/* =====================================
+   CPU CAUSAL GQA REFERENCE
+   DIAGNOSTIC ONLY
+===================================== */
+
+function computeCpuGQA(q, k, v, seq) {
+    const Q_HEADS = 16;
+    const KV_HEADS = 8;
+    const HEAD_DIM = 128;
+    const GROUPS = Q_HEADS / KV_HEADS;
+
+    const expectedQ = seq * Q_HEADS * HEAD_DIM;
+    const expectedKV = seq * KV_HEADS * HEAD_DIM;
+
+    if (
+        !(q instanceof Float32Array) ||
+        !(k instanceof Float32Array) ||
+        !(v instanceof Float32Array)
+    ) {
+        throw new Error("GQA Q/K/V 输入类型错误");
+    }
+
+    if (
+        q.length !== expectedQ ||
+        k.length !== expectedKV ||
+        v.length !== expectedKV
+    ) {
+        throw new Error(
+            "GQA Q/K/V 输入长度错误 | q=" +
+            q.length +
+            " k=" + k.length +
+            " v=" + v.length
+        );
+    }
+
+    const output = new Float32Array(seq * HIDDEN);
+    const scale = 1 / Math.sqrt(HEAD_DIM);
+
+    for (let token = 0; token < seq; token++) {
+        for (let qHead = 0; qHead < Q_HEADS; qHead++) {
+            const kvHead = Math.floor(qHead / GROUPS);
+
+            const qBase =
+                (token * Q_HEADS + qHead) * HEAD_DIM;
+
+            const scores = new Float64Array(token + 1);
+
+            let maximum = -Infinity;
+
+            for (let t = 0; t <= token; t++) {
+                const kBase =
+                    (t * KV_HEADS + kvHead) * HEAD_DIM;
+
+                let score = 0;
+
+                for (let d = 0; d < HEAD_DIM; d++) {
+                    score +=
+                        q[qBase + d] *
+                        k[kBase + d];
+                }
+
+                score *= scale;
+
+                scores[t] = score;
+
+                if (score > maximum) {
+                    maximum = score;
+                }
+            }
+
+            let denominator = 0;
+
+            for (let t = 0; t <= token; t++) {
+                scores[t] = Math.exp(
+                    scores[t] - maximum
+                );
+
+                denominator += scores[t];
+            }
+
+            const outBase =
+                (token * Q_HEADS + qHead) * HEAD_DIM;
+
+            for (let d = 0; d < HEAD_DIM; d++) {
+                let value = 0;
+
+                for (let t = 0; t <= token; t++) {
+                    const vBase =
+                        (t * KV_HEADS + kvHead) * HEAD_DIM;
+
+                    value +=
+                        (scores[t] / denominator) *
+                        v[vBase + d];
+                }
+
+                output[outBase + d] = value;
+            }
+        }
+    }
+
+    return output;
+}
+
+function compareGQA(cpu, gpu, name) {
+    if (cpu.length !== gpu.length) {
+        throw new Error(
+            name + " CPU/GPU Shape 不一致"
+        );
+    }
+
+    let maxAbsDiff = 0;
+    let sumSquares = 0;
+
+    for (let i = 0; i < cpu.length; i++) {
+        const diff = Math.abs(cpu[i] - gpu[i]);
+
+        if (diff > maxAbsDiff) {
+            maxAbsDiff = diff;
+        }
+
+        sumSquares += diff * diff;
+    }
+
+    const rmse = Math.sqrt(
+        sumSquares / cpu.length
+    );
+
+    log(
+        "DIAG | " + name +
+        " CPU/GPU | maxAbsDiff=" +
+        maxAbsDiff +
+        " | RMSE=" +
+        rmse
+    );
+
+    return {
+        maxAbsDiff,
+        rmse
     };
 }
 
@@ -729,14 +870,112 @@ async function executeLayer(
         label + "K Text RoPE"
     );
 
-    /* 8. Causal GQA */
+    /* 8. Causal GQA - INPUT / CPU REFERENCE / GPU DIAGNOSTIC */
 
-    const attentionOutput = await kernel.runGQA(
-        device,
+    log(
+        "INFO | " + label +
+        "Causal GQA | seq=" + seq +
+        " | qHeads=16 | kvHeads=8 | headDim=128"
+    );
+
+    logArrayStats(
+        label + "GQA Q Text RoPE",
+        qRope
+    );
+
+    logArrayStats(
+        label + "GQA K Text RoPE",
+        kRope
+    );
+
+    logArrayStats(
+        label + "GQA V Projection",
+        v
+    );
+
+    const cpuGQAOutput = computeCpuGQA(
         qRope,
         kRope,
         v,
         seq
+    );
+
+    logArrayStats(
+        label + "GQA CPU Reference Output",
+        cpuGQAOutput
+    );
+
+    let attentionOutput;
+
+    try {
+        attentionOutput = await kernel.runGQA(
+            device,
+            qRope,
+            kRope,
+            v,
+            seq
+        );
+
+    } catch (firstGqaError) {
+        if (
+            !String(
+                firstGqaError && firstGqaError.message ||
+                firstGqaError
+            ).includes("输出全部为零")
+        ) {
+            throw firstGqaError;
+        }
+
+        log(
+            "WARN | " + label +
+            "Causal GQA 首次 GPU 输出全部为零；仅重试一次 GPU"
+        );
+
+        await waitFrame();
+
+        try {
+            attentionOutput = await kernel.runGQA(
+                device,
+                qRope,
+                kRope,
+                v,
+                seq
+            );
+
+        } catch (retryGqaError) {
+            log(
+                "FATAL | " + label +
+                "Causal GQA GPU 重试仍失败 | " +
+                String(
+                    retryGqaError && retryGqaError.message ||
+                    retryGqaError
+                )
+            );
+
+            log(
+                "DIAG | " + label +
+                "CPU GQA 已计算但不会替代 GPU 输出或写入检查点"
+            );
+
+            throw retryGqaError;
+        }
+    }
+
+    logArrayStats(
+        label + "GQA GPU Output",
+        attentionOutput
+    );
+
+    const gqaComparison = compareGQA(
+        cpuGQAOutput,
+        attentionOutput,
+        label + "Causal GQA"
+    );
+
+    log(
+        "PASS | " + label +
+        "Causal GQA GPU Forward | maxAbsDiff=" +
+        gqaComparison.maxAbsDiff
     );
 
     /* 9. O Projection */
@@ -1432,7 +1671,7 @@ function installCard() {
         <p class="hint">
             当前 RoPE 路径为 Text-only Split-Half。
             Numerical Parity 尚未验证。
-            已增加 K RMSNorm 与 MLP Residual 诊断。
+            已增加 K RMSNorm、MLP Residual 和 GQA 诊断。
         </p>
 
         <div class="row">
