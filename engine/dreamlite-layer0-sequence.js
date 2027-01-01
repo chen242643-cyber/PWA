@@ -665,15 +665,21 @@ function install() {
     `;
 
     /*
-     * 关键修改：
-     * 顺序控制卡片插入 Layer 1 卡片之前。
-     * 页面顺序变为 Layer 0 → Layer 1 → Parity。
+     * 将顺序控制器和 Layer 1 控制台合并到同一张卡片。
+     * 页面顺序：
+     * Attention → MLP → Layer 1 GPU → Parity。
+     * 整个执行区位于创作界面下方，按从上到下操作。
      */
 
     target.parentNode.insertBefore(
         card,
         target
     );
+
+    card.appendChild(target);
+
+    target.style.marginTop = "12px";
+    target.style.marginBottom = "0";
 
     $("dreamliteSequenceAttention")
         .addEventListener(
@@ -700,7 +706,7 @@ function install() {
     installAuditGate();
 
     log("PASS | Sequential UI Installed");
-    log("PASS | Layer 0 Card Moved Above Layer 1");
+    log("PASS | Attention / MLP / Layer 1 / Parity Ordered Top-to-Bottom");
     log("PASS | Layer 1 Locked Until MLP Success");
     log("PASS | Audit Locked Until Layer 1 Success");
 
