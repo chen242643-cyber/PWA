@@ -1,6 +1,6 @@
 /**
  * DreamLite Text Encoder Attention GPU
- * V0.2.1
+ * V0.2.2
  *
  * Qwen3-VL Layer 0 Attention:
  * - Real Embedding
@@ -19,7 +19,7 @@
 (() => {
 "use strict";
 
-const VERSION = "0.2.1";
+const VERSION = "0.2.2";
 const MODEL_PATH = "text_encoder/model.safetensors";
 
 const HIDDEN = 2048;
@@ -27,7 +27,7 @@ const Q_HEADS = 16;
 const KV_HEADS = 8;
 const HEAD_DIM = 128;
 const VOCAB_SIZE = 151936;
-const MAX_TOKENS = 16;
+const MAX_TOKENS = 64;
 
 let running = false;
 
@@ -40,7 +40,7 @@ function assert(condition, message) {
 function log(message) {
     const line =
         new Date().toLocaleTimeString() +
-        " | ATTENTION GPU V0.2.1 | " +
+        " | ATTENTION GPU V" + VERSION + " | " +
         message;
 
     console.log("[DreamLite Attention]", line);
@@ -415,16 +415,6 @@ async function runKernel(
         );
 
         resources.push(outputBuffer);
-
-        /*
-         * IMPORTANT FIX:
-         *
-         * WGSL uses var<uniform>.
-         * Therefore the buffer MUST use
-         * GPUBufferUsage.UNIFORM.
-         *
-         * It must NOT use STORAGE.
-         */
 
         const paramsBuffer = device.createBuffer({
             size: Math.max(
@@ -902,7 +892,7 @@ fn main(
     let qBase =
         row * p.dim;
 
-    var scores: array<f32, 16>;
+    var scores: array<f32, 64>;
 
     var maximum = -3.402823e+38;
 
@@ -991,8 +981,8 @@ async function runGQA(
     seq
 ) {
     assert(
-        seq <= MAX_TOKENS,
-        "GQA 当前最多支持 16 Token"
+        seq >= 1 && seq <= MAX_TOKENS,
+        "GQA 当前支持 1–64 Token，当前：" + seq
     );
 
     const output = await runKernel(
@@ -1109,7 +1099,7 @@ async function run() {
     if (output) output.textContent = "";
 
     try {
-        log("========== DREAMLITE ATTENTION GPU V0.2.1 ==========");
+        log("========== DREAMLITE ATTENTION GPU V" + VERSION + " ==========");
 
         const runtime =
             window.DreamLiteLocal?.runtime;
@@ -1172,7 +1162,7 @@ async function run() {
         assert(
             tokenIds.length > 0 &&
             tokenIds.length <= MAX_TOKENS,
-            "当前测试支持 1–16 Token，请缩短提示词。当前 Token 数：" +
+            "当前测试支持 1–64 Token。当前 Token 数：" +
             tokenIds.length
         );
 
@@ -1685,7 +1675,7 @@ async function run() {
         log("TEXT ENCODER FULL FORWARD = false");
         log("IMAGE GENERATION READY = false");
 
-        log("========== ATTENTION GPU V0.2.1 PASS ==========");
+        log("========== ATTENTION GPU V" + VERSION + " PASS ==========");
 
         return result;
 
@@ -1759,14 +1749,14 @@ function install() {
             真实 Embedding、Input RMSNorm、
             Q/K/V、Q/K RMSNorm、Text RoPE、
             Causal GQA、O Projection 和 Residual。
-            复用本地模型，不重新导入。
+            支持最多 64 Token，复用本地模型，不重新导入。
         </p>
 
         <button
             id="dreamliteAttentionRun"
             type="button"
             style="width:100%">
-            执行 Attention GPU V0.2.1
+            执行 Attention GPU V0.2.2
         </button>
 
         <pre
@@ -1812,7 +1802,7 @@ function install() {
     );
 
     log(
-        "PASS | Attention GPU V0.2.1 测试卡片已安装"
+        "PASS | Attention GPU V" + VERSION + " 测试卡片已安装"
     );
 
     return true;
