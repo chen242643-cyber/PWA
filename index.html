@@ -890,7 +890,8 @@ button.classList.add("active");
 });
 
 })();
-  function saveSettings(){
+
+function saveSettings(){
 
 const prompt=
 document.getElementById("systemPrompt").value.trim()
@@ -1052,6 +1053,9 @@ error
 <!-- DreamLite Text Encoder MLP GPU V0.1.0 -->
 <!-- V55 Debug Trace: MLP GPU V0.1.2 -->
 <script src="./engine/dreamlite-text-encoder-mlp.js?v=0.1.2"></script>
+
+<!-- DreamLite Layer 0 Attention -> MLP Sequential Controller V1.0.0 -->
+<script src="./engine/dreamlite-layer0-sequence.js?v=1.0.0"></script>
 
 <!-- DreamLite Text Encoder Layers 1-27 GPU V1.3.3 -->
 <script src="./engine/dreamlite-text-encoder-layers.js?v=1.3.3"></script>
