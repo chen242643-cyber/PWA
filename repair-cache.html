@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#111827">
+<title>DreamLite 缓存修复</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;padding:25px 18px;
+ background:#0f172a;color:#e5e7eb;
+ font-family:-apple-system,BlinkMacSystemFont,sans-serif;
+}
+.card{
+ max-width:520px;margin:50px auto;
+ padding:22px;background:#111827;
+ border:1px solid #374151;border-radius:16px;
+}
+h2{color:#c4b5fd}
+p{line-height:1.7;color:#cbd5e1}
+pre{
+ white-space:pre-wrap;overflow-wrap:anywhere;
+ background:#080d18;padding:14px;
+ border-radius:10px;min-height:120px;
+ color:#86efac;font-size:13px;
+}
+button{
+ width:100%;padding:14px;border:0;
+ border-radius:10px;background:#7c3aed;
+ color:white;font-size:16px;font-weight:bold;
+}
+button:disabled{opacity:.5}
+.warning{font-size:12px;color:#fbbf24}
+</style>
+</head>
+<body>
+<div class="card">
+<h2>DreamLite 网页缓存修复</h2>
+<p>本工具只清理网页 Cache Storage 和旧 Service Worker。</p>
+<p class="warning">
+不会删除 IndexedDB、模型权重、导入文件或 GPU 测试结果。
+</p>
+<button id="repair">开始修复</button>
+<pre id="log">等待操作……</pre>
+</div>
+
+<script>
+"use strict";
+
+const logBox=document.getElementById("log");
+const button=document.getElementById("repair");
+
+function log(message){
+ logBox.textContent+="\n"+message;
+}
+
+async function repair(){
+ button.disabled=true;
+ logBox.textContent="开始检查……";
+
+ try{
+  if("serviceWorker" in navigator){
+   const registrations=
+    await navigator.serviceWorker.getRegistrations();
+
+   log("发现 Service Worker："+registrations.length);
+
+   for(const registration of registrations){
+    const result=await registration.unregister();
+    log("注销旧 Service Worker："+(result?"成功":"未注销"));
+   }
+  }else{
+   log("当前浏览器不支持 Service Worker");
+  }
+
+  if("caches" in window){
+   const names=await caches.keys();
+   log("发现网页缓存："+names.length);
+
+   for(const name of names){
+    const result=await caches.delete(name);
+    log("清理缓存 "+name+"："+(result?"成功":"失败"));
+   }
+  }else{
+   log("当前浏览器不支持 Cache Storage");
+  }
+
+  log("修复步骤完成。");
+  log("IndexedDB 未执行删除操作。");
+  log("3 秒后重新打开 DreamLite……");
+
+  setTimeout(()=>{
+   location.replace(
+    "./?repair="+Date.now()
+   );
+  },3000);
+
+ }catch(error){
+  log("修复失败："+error.message);
+  button.disabled=false;
+ }
+}
+
+button.addEventListener("click",repair);
+</script>
+</body>
+</html>
