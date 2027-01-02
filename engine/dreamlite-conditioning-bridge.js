@@ -846,7 +846,7 @@ function install(){
     card.className="card";
     card.id="dreamliteConditioningCard";
 
-    card.innerHTML=\`
+    card.innerHTML=
         <h3 style="color:#c4b5fd">
             DreamLite Real Conditioning GPU V\${VERSION}
         </h3>
