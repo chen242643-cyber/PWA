@@ -1695,7 +1695,21 @@ function install() {
         ">等待综合数值审计……</pre>
     `;
 
-    target.appendChild(card);
+    /*
+     * 修正卡片位置：
+     * 优先插入 Layer 1 GPU 控制台正下方。
+     * 找不到控制台时，才追加到图片创作区。
+     */
+    const quickCard = $("dreamliteLayer1QuickCard");
+
+    if (quickCard && quickCard.parentElement) {
+        quickCard.parentElement.insertBefore(
+            card,
+            quickCard.nextElementSibling
+        );
+    } else {
+        target.appendChild(card);
+    }
 
     $("dreamliteLayer1ParityRun")
         .addEventListener("click", async () => {
