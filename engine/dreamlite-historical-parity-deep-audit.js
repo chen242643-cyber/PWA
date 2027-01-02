@@ -2,42 +2,60 @@
 "use strict";
 
 /*
- * DreamLite Historical Parity Deep Audit V1.1.0
+ * DreamLite Layer 12-14 Historical Recovery Audit
+ * V1.2.0
  *
  * READ ONLY
  *
  * 检查：
- * 1. Layer 13 / Layer 14 当前检查点
- * 2. Layer 13 / Layer 14 当前 Parity
- * 3. 历史归档 Parity 记录
- * 4. Layer 2-27 历史 Parity 关联记录
- * 5. Token IDs / 输入输出关联信息
+ * 1. Layer 12/13/14 全部历史检查点
+ * 2. 同批次 Parity 12/13/14
+ * 3. Hidden States 实际二进制结构
+ * 4. Float32 数据有限性
+ * 5. Token / Shape / 时间关联
+ * 6. Parity 指标与容差
+ * 7. 当前恢复目标键冲突
  *
- * 不执行 GPU
- * 不写入 IndexedDB
- * 不删除 IndexedDB
- * 不覆盖任何检查点
+ * 禁止：
+ * GPU Forward
+ * CPU Forward
+ * IndexedDB 写入
+ * IndexedDB 删除
+ * IndexedDB 覆盖
+ * 自动恢复
  */
 
-const VERSION = "1.1.0";
-
+const VERSION = "1.2.0";
 const DB_NAME = "dreamlite-layer-state-v1";
-const STORE = "states";
+const STORE_NAME = "states";
+
+const TARGET_LAYERS = [12, 13, 14];
+
+const TARGET_KEYS = [
+    "layer-12",
+    "layer-13",
+    "layer-14",
+    "parity-12",
+    "parity-13",
+    "parity-14"
+];
 
 let running = false;
 
 const $ = id => document.getElementById(id);
 
+const reportState = {
+    lastReport: null
+};
 
-/* =====================================================
+/* =========================================
    LOG
-===================================================== */
+========================================= */
 
 function log(message) {
-
     const line =
         new Date().toLocaleTimeString() +
-        " | HISTORICAL PARITY AUDIT | " +
+        " | L12-14 RECOVERY AUDIT | " +
         message;
 
     console.log(line);
@@ -45,310 +63,120 @@ function log(message) {
     const box = $("dreamliteHistoryParityLog");
 
     if (box) {
-
         box.textContent +=
-            (box.textContent ? "\n" : "") +
-            line;
+            (box.textContent ? "\n" : "") + line;
 
         box.scrollTop = box.scrollHeight;
     }
 }
 
-
-/* =====================================================
+/* =========================================
    READ ONLY DATABASE
-===================================================== */
+========================================= */
 
 function openReadOnlyDB() {
-
     return new Promise((resolve, reject) => {
+        let settled = false;
 
         const request = indexedDB.open(DB_NAME);
 
         request.onupgradeneeded = () => {
-
             try {
                 request.transaction.abort();
             } catch (_) {}
 
-            reject(
-                new Error(
-                    "数据库不存在或版本异常，停止只读审计。"
-                )
-            );
+            if (!settled) {
+                settled = true;
+                reject(new Error(
+                    "数据库不存在或需要升级，已停止扫描。"
+                ));
+            }
         };
 
         request.onsuccess = () => {
-
             const db = request.result;
 
-            if (!db.objectStoreNames.contains(STORE)) {
-
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
                 db.close();
 
-                reject(
-                    new Error(
-                        "缺少 IndexedDB 数据表：" + STORE
-                    )
-                );
+                if (!settled) {
+                    settled = true;
+                    reject(new Error(
+                        "数据库缺少 states 数据表。"
+                    ));
+                }
 
                 return;
             }
 
-            resolve(db);
+            if (!settled) {
+                settled = true;
+                resolve(db);
+            } else {
+                db.close();
+            }
         };
 
         request.onerror = () => {
-
-            reject(
-                request.error ||
-                new Error("IndexedDB 打开失败")
-            );
+            if (!settled) {
+                settled = true;
+                reject(request.error);
+            }
         };
 
         request.onblocked = () => {
-
-            reject(
-                new Error("IndexedDB 被其他操作阻塞")
-            );
+            if (!settled) {
+                settled = true;
+                reject(new Error(
+                    "IndexedDB 打开被阻塞。"
+                ));
+            }
         };
     });
 }
 
-
 async function readAllRecords() {
-
     const db = await openReadOnlyDB();
 
     try {
-
         return await new Promise((resolve, reject) => {
+            const tx = db.transaction(
+                [STORE_NAME],
+                "readonly"
+            );
 
-            const transaction =
-                db.transaction([STORE], "readonly");
-
-            const store =
-                transaction.objectStore(STORE);
+            const store = tx.objectStore(STORE_NAME);
 
             const request = store.getAll();
 
             request.onsuccess = () => {
-
                 resolve(request.result || []);
             };
 
             request.onerror = () => {
-
                 reject(
                     request.error ||
-                    new Error("IndexedDB getAll 读取失败")
+                    new Error("读取数据库记录失败。")
                 );
             };
 
-            transaction.onerror = () => {
-
+            tx.onerror = () => {
                 reject(
-                    transaction.error ||
-                    new Error("只读事务失败")
+                    tx.error ||
+                    new Error("IndexedDB 只读事务失败。")
                 );
             };
         });
-
     } finally {
-
         db.close();
     }
 }
 
-
-/* =====================================================
-   SAFE VALUE SUMMARY
-===================================================== */
-
-function isTypedArray(value) {
-
-    return (
-        ArrayBuffer.isView(value) &&
-        !(value instanceof DataView)
-    );
-}
-
-
-function summarizeTypedArray(value) {
-
-    let finite = 0;
-    let nonzero = 0;
-
-    let min = Infinity;
-    let max = -Infinity;
-
-    let sum = 0;
-
-    const step = Math.max(
-        1,
-        Math.floor(value.length / 50000)
-    );
-
-    let sampled = 0;
-
-    for (
-        let i = 0;
-        i < value.length;
-        i += step
-    ) {
-
-        const x = Number(value[i]);
-
-        sampled++;
-
-        if (!Number.isFinite(x)) {
-            continue;
-        }
-
-        finite++;
-
-        if (x !== 0) {
-            nonzero++;
-        }
-
-        if (x < min) {
-            min = x;
-        }
-
-        if (x > max) {
-            max = x;
-        }
-
-        sum += x;
-    }
-
-    return {
-
-        type: value.constructor.name,
-
-        length: value.length,
-
-        sampled,
-
-        finiteSampled: finite,
-
-        nonzeroSampled: nonzero,
-
-        minSampled:
-            finite ? min : null,
-
-        maxSampled:
-            finite ? max : null,
-
-        meanSampled:
-            finite ? sum / finite : null
-    };
-}
-
-
-function summarizeValue(value, depth = 0) {
-
-    if (value === null) {
-        return null;
-    }
-
-    if (value === undefined) {
-        return "undefined";
-    }
-
-    if (
-        typeof value === "string" ||
-        typeof value === "number" ||
-        typeof value === "boolean"
-    ) {
-
-        if (
-            typeof value === "string" &&
-            value.length > 300
-        ) {
-
-            return value.slice(0, 300) + "...";
-        }
-
-        return value;
-    }
-
-    if (value instanceof ArrayBuffer) {
-
-        return {
-
-            type: "ArrayBuffer",
-
-            byteLength: value.byteLength
-        };
-    }
-
-    if (isTypedArray(value)) {
-
-        return summarizeTypedArray(value);
-    }
-
-    if (Array.isArray(value)) {
-
-        if (value.length <= 32 && depth < 3) {
-
-            return value.map(item =>
-                summarizeValue(item, depth + 1)
-            );
-        }
-
-        return {
-
-            type: "Array",
-
-            length: value.length,
-
-            sample: value
-                .slice(0, 8)
-                .map(item =>
-                    summarizeValue(item, depth + 1)
-                )
-        };
-    }
-
-    if (typeof value === "object") {
-
-        if (depth >= 4) {
-
-            return {
-
-                type: "Object",
-
-                keys: Object.keys(value).slice(0, 60)
-            };
-        }
-
-        const output = {};
-
-        for (
-            const key of Object.keys(value).slice(0, 100)
-        ) {
-
-            output[key] =
-                summarizeValue(
-                    value[key],
-                    depth + 1
-                );
-        }
-
-        return output;
-    }
-
-    return String(value);
-}
-
-
-/* =====================================================
-   RECORD CLASSIFICATION
-===================================================== */
+/* =========================================
+   BASIC HELPERS
+========================================= */
 
 function getKey(record) {
-
     return String(
         record?.key ??
         record?.id ??
@@ -356,901 +184,945 @@ function getKey(record) {
     );
 }
 
+function getTime(value) {
+    if (!value) return null;
 
-function classifyRecord(record) {
+    const n = Date.parse(value);
 
-    const key = getKey(record);
-
-    if (
-        key === "layer-13" ||
-        key === "layer-14"
-    ) {
-
-        return "CURRENT_CHECKPOINT";
-    }
-
-    if (
-        key === "parity-13" ||
-        key === "parity-14"
-    ) {
-
-        return "CURRENT_PARITY";
-    }
-
-    if (
-        /archive-/i.test(key) &&
-        /layer-(13|14)$/i.test(key)
-    ) {
-
-        return "ARCHIVED_CHECKPOINT";
-    }
-
-    if (
-        /archive-/i.test(key) &&
-        /parity-(13|14)$/i.test(key)
-    ) {
-
-        return "ARCHIVED_TARGET_PARITY";
-    }
-
-    if (
-        /archive-/i.test(key) &&
-        /parity-(2[0-7]|1[0-9]|[2-9])$/i.test(key)
-    ) {
-
-        return "ARCHIVED_LAYER_PARITY";
-    }
-
-    return null;
+    return Number.isFinite(n) ? n : null;
 }
 
+function sameArray(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b)) {
+        return false;
+    }
 
-function extractParity(record) {
+    if (a.length !== b.length) return false;
 
+    return a.every((value, index) =>
+        value === b[index]
+    );
+}
+
+function finiteNumber(value) {
+    return (
+        typeof value === "number" &&
+        Number.isFinite(value)
+    );
+}
+
+function findNested(record, names) {
     if (!record || typeof record !== "object") {
         return null;
     }
 
     const candidates = [
-
+        record,
         record.parity,
-
         record.result,
-
         record.metrics,
-
         record.summary,
-
-        record.audit,
-
-        record
+        record.audit
     ];
 
-    const wanted = [
-
-        "elements",
-
-        "totalElements",
-
-        "passCount",
-
-        "passedElements",
-
-        "failCount",
-
-        "failedElements",
-
-        "maxAbs",
-
-        "maxAbsoluteError",
-
-        "maxRel",
-
-        "maxRelativeError",
-
-        "rmse",
-
-        "p99",
-
-        "absTolerance",
-
-        "relativeTolerance",
-
-        "passed",
-
-        "success",
-
-        "status",
-
-        "result"
-    ];
-
-    for (const candidate of candidates) {
-
-        if (
-            !candidate ||
-            typeof candidate !== "object"
-        ) {
+    for (const object of candidates) {
+        if (!object || typeof object !== "object") {
             continue;
         }
 
-        const output = {};
-
-        for (const key of wanted) {
-
-            if (candidate[key] !== undefined) {
-
-                output[key] = candidate[key];
+        for (const name of names) {
+            if (object[name] !== undefined) {
+                return object[name];
             }
         }
-
-        if (Object.keys(output).length) {
-
-            return output;
-        }
     }
 
     return null;
 }
 
+/* =========================================
+   ARCHIVE BATCH IDENTIFICATION
+========================================= */
 
-/* =====================================================
-   TOKEN IDS
-===================================================== */
+function getArchiveBatch(key) {
+    const match = String(key).match(
+        /^(archive-.+?)-(?:layer|parity)-\d+$/i
+    );
 
-function extractTokenIds(record) {
-
-    if (!record || typeof record !== "object") {
-        return null;
-    }
-
-    const candidates = [
-
-        record.tokenIds,
-
-        record.inputTokenIds,
-
-        record.tokens,
-
-        record.metadata?.tokenIds,
-
-        record.metadata?.inputTokenIds
-    ];
-
-    for (const value of candidates) {
-
-        if (value !== undefined && value !== null) {
-
-            return summarizeValue(value);
-        }
-    }
-
-    return null;
+    return match ? match[1] : null;
 }
 
-
-/* =====================================================
-   INPUT / OUTPUT REFERENCES
-===================================================== */
-
-function extractReferences(record) {
-
-    if (!record || typeof record !== "object") {
-
-        return null;
-    }
-
-    return {
-
-        inputSource:
-            record.inputSource ??
-            record.inputKey ??
-            record.sourceKey ??
-            record.inputCheckpoint ??
-            null,
-
-        outputSource:
-            record.outputSource ??
-            record.outputKey ??
-            record.resultKey ??
-            record.outputCheckpoint ??
-            null,
-
-        sourceLayer:
-            record.sourceLayer ??
-            record.inputLayer ??
-            null,
-
-        targetLayer:
-            record.layerIndex ??
-            record.layer ??
-            record.targetLayer ??
-            null,
-
-        method:
-            record.method ??
-            record.executionMethod ??
-            null,
-
-        checkedAt:
-            record.checkedAt ??
-            record.timestamp ??
-            record.createdAt ??
-            null,
-
-        savedAt:
-            record.savedAt ??
-            record.createdAt ??
-            null
-    };
-}
-
-
-/* =====================================================
-   RECORD REPORT
-===================================================== */
-
-function buildRecordReport(record) {
-
+function getRecordLayer(record) {
     const key = getKey(record);
 
+    const match = key.match(
+        /(?:layer|parity)-(\d+)$/i
+    );
+
+    if (match) {
+        return Number(match[1]);
+    }
+
+    const value =
+        record.layerIndex ??
+        record.targetLayer ??
+        record.layer ??
+        null;
+
+    return Number.isFinite(Number(value))
+        ? Number(value)
+        : null;
+}
+
+function isCheckpoint(record) {
+    const key = getKey(record);
+
+    return /(?:^|-)layer-(12|13|14)$/i.test(key);
+}
+
+function isParity(record) {
+    const key = getKey(record);
+
+    return /(?:^|-)parity-(12|13|14)$/i.test(key);
+}
+
+/* =========================================
+   HIDDEN STATES VALIDATION
+========================================= */
+
+function getHiddenStates(record) {
+    return (
+        record?.hiddenStates ??
+        record?.hidden_state ??
+        record?.hidden ??
+        null
+    );
+}
+
+function inspectHiddenStates(record) {
+    const value = getHiddenStates(record);
+
+    const result = {
+        exists: value !== null && value !== undefined,
+        type: null,
+        byteLength: null,
+        expectedByteLength: 8192,
+        length: null,
+        finiteCount: null,
+        nanCount: null,
+        infinityCount: null,
+        nonzeroCount: null,
+        min: null,
+        max: null,
+        mean: null,
+        valid: false,
+        reason: null
+    };
+
+    if (!result.exists) {
+        result.reason = "Hidden States 不存在";
+        return result;
+    }
+
+    let array = null;
+
+    if (value instanceof ArrayBuffer) {
+        result.type = "ArrayBuffer";
+        result.byteLength = value.byteLength;
+
+        if (value.byteLength % 4 !== 0) {
+            result.reason = "ArrayBuffer 长度不是 Float32 对齐";
+            return result;
+        }
+
+        array = new Float32Array(value);
+    } else if (ArrayBuffer.isView(value)) {
+        result.type = value.constructor.name;
+        result.byteLength = value.byteLength;
+
+        if (value instanceof Float32Array) {
+            array = value;
+        } else if (
+            value instanceof Uint8Array ||
+            value instanceof DataView
+        ) {
+            result.reason =
+                "发现非 Float32 视图，不能直接认定为 Float32 数据";
+            return result;
+        } else {
+            result.reason =
+                "数据类型不是预期 Float32Array";
+            return result;
+        }
+    } else {
+        result.type = typeof value;
+        result.reason = "Hidden States 类型不受支持";
+        return result;
+    }
+
+    result.length = array.length;
+
+    let finiteCount = 0;
+    let nanCount = 0;
+    let infinityCount = 0;
+    let nonzeroCount = 0;
+
+    let min = Infinity;
+    let max = -Infinity;
+    let sum = 0;
+
+    for (let i = 0; i < array.length; i++) {
+        const x = array[i];
+
+        if (Number.isNaN(x)) {
+            nanCount++;
+            continue;
+        }
+
+        if (!Number.isFinite(x)) {
+            infinityCount++;
+            continue;
+        }
+
+        finiteCount++;
+
+        if (x !== 0) nonzeroCount++;
+
+        if (x < min) min = x;
+        if (x > max) max = x;
+
+        sum += x;
+    }
+
+    result.finiteCount = finiteCount;
+    result.nanCount = nanCount;
+    result.infinityCount = infinityCount;
+    result.nonzeroCount = nonzeroCount;
+
+    result.min = finiteCount ? min : null;
+    result.max = finiteCount ? max : null;
+    result.mean = finiteCount
+        ? sum / finiteCount
+        : null;
+
+    result.valid =
+        result.byteLength === 8192 &&
+        result.length === 2048 &&
+        finiteCount === 2048 &&
+        nanCount === 0 &&
+        infinityCount === 0;
+
+    if (!result.valid) {
+        result.reason =
+            "长度、元素数量或有限数值检查未全部通过";
+    } else {
+        result.reason = "结构与有限数值检查通过";
+    }
+
+    return result;
+}
+
+/* =========================================
+   CHECKPOINT VALIDATION
+========================================= */
+
+function inspectCheckpoint(record, expectedLayer) {
+    const hidden = inspectHiddenStates(record);
+
+    const tokenIds =
+        record.tokenIds ??
+        record.token_ids ??
+        record.inputTokenIds ??
+        null;
+
+    const outputShape =
+        record.outputShape ??
+        record.shape ??
+        null;
+
+    const layerIndex = Number(
+        record.layerIndex ??
+        getRecordLayer(record)
+    );
+
+    const sequenceLength = Number(
+        record.sequenceLength ?? 0
+    );
+
+    const hiddenSize = Number(
+        record.hiddenSize ?? 0
+    );
+
+    const tokenValid =
+        Array.isArray(tokenIds) &&
+        tokenIds.length === sequenceLength;
+
+    const shapeValid =
+        Array.isArray(outputShape) &&
+        outputShape.length === 2 &&
+        outputShape[0] === sequenceLength &&
+        outputShape[1] === hiddenSize;
+
+    const valid =
+        layerIndex === expectedLayer &&
+        sequenceLength === 1 &&
+        hiddenSize === 2048 &&
+        shapeValid &&
+        tokenValid &&
+        hidden.valid;
+
     return {
-
-        key,
-
-        category: classifyRecord(record),
-
-        version:
-            record.version ??
-            record.auditVersion ??
-            "unknown",
-
-        status:
-            record.status ??
-            record.resultStatus ??
-            null,
-
-        layerIndex:
-            record.layerIndex ??
-            record.layer ??
-            null,
-
-        parity:
-            extractParity(record),
-
-        tokenIds:
-            extractTokenIds(record),
-
-        references:
-            extractReferences(record),
-
-        fields:
-            Object.keys(record || {}),
-
-        details:
-            summarizeValue(record)
+        key: getKey(record),
+        layer: expectedLayer,
+        version: record.version ?? null,
+        savedAt: record.savedAt ?? null,
+        archivedAt: record.archivedAt ?? null,
+        archivedFrom: record.archivedFrom ?? null,
+        layerIndex,
+        sequenceLength,
+        hiddenSize,
+        outputShape,
+        tokenIds,
+        numericalParityVerified:
+            record.numericalParityVerified === true,
+        hidden,
+        valid
     };
 }
 
+/* =========================================
+   PARITY METRICS
+========================================= */
 
-/* =====================================================
-   MAIN AUDIT
-===================================================== */
+function inspectParity(record, expectedLayer) {
+    const elements = Number(
+        findNested(record, ["elements", "totalElements"]) ?? 0
+    );
+
+    const passCount = Number(
+        findNested(record, [
+            "passCount",
+            "passedElements"
+        ]) ?? 0
+    );
+
+    const failCount = Number(
+        findNested(record, [
+            "failCount",
+            "failedElements"
+        ]) ?? 0
+    );
+
+    const maxAbs = findNested(record, [
+        "maxAbs",
+        "maxAbsoluteError"
+    ]);
+
+    const maxRel = findNested(record, [
+        "maxRel",
+        "maxRelativeError"
+    ]);
+
+    const rmse = findNested(record, ["rmse"]);
+    const p99 = findNested(record, ["p99"]);
+
+    const absTolerance = findNested(record, [
+        "absTolerance",
+        "absoluteTolerance"
+    ]);
+
+    const relativeTolerance = findNested(record, [
+        "relativeTolerance",
+        "relTolerance"
+    ]);
+
+    const passed = findNested(record, [
+        "passed",
+        "success"
+    ]);
+
+    const inputSource =
+        record.inputSource ??
+        record.inputKey ??
+        record.sourceKey ??
+        null;
+
+    const outputSource =
+        record.outputSource ??
+        record.outputKey ??
+        record.resultKey ??
+        null;
+
+    const tokenIds =
+        record.tokenIds ??
+        record.inputTokenIds ??
+        null;
+
+    const numericalFieldsValid =
+        finiteNumber(Number(maxAbs)) &&
+        finiteNumber(Number(maxRel)) &&
+        finiteNumber(Number(rmse)) &&
+        finiteNumber(Number(p99)) &&
+        finiteNumber(Number(absTolerance)) &&
+        finiteNumber(Number(relativeTolerance));
+
+    const countsValid =
+        elements > 0 &&
+        passCount + failCount === elements;
+
+    const sourceExpected =
+        inputSource ===
+            "saved-gpu-checkpoint-layer-" + (expectedLayer - 1) &&
+        outputSource ===
+            "saved-gpu-checkpoint-layer-" + expectedLayer;
+
+    const structurallyValid =
+        countsValid &&
+        numericalFieldsValid &&
+        sourceExpected &&
+        passed === true;
+
+    return {
+        key: getKey(record),
+        layer: expectedLayer,
+        elements,
+        passCount,
+        failCount,
+        maxAbs: Number(maxAbs),
+        maxRel: Number(maxRel),
+        rmse: Number(rmse),
+        p99: Number(p99),
+        absTolerance: Number(absTolerance),
+        relativeTolerance: Number(relativeTolerance),
+        passed,
+        inputSource,
+        outputSource,
+        tokenIds,
+        countsValid,
+        numericalFieldsValid,
+        sourceExpected,
+        structurallyValid
+    };
+}
+
+/* =========================================
+   PARITY QUALITY
+========================================= */
+
+function inspectParityQuality(parity) {
+    if (!parity) {
+        return {
+            available: false,
+            acceptable: false,
+            reason: "Parity 记录不存在"
+        };
+    }
+
+    const finite =
+        finiteNumber(parity.maxAbs) &&
+        finiteNumber(parity.maxRel) &&
+        finiteNumber(parity.rmse) &&
+        finiteNumber(parity.p99);
+
+    if (!finite) {
+        return {
+            available: true,
+            acceptable: false,
+            reason: "Parity 数值指标缺失或不是有限数值"
+        };
+    }
+
+    const toleranceValid =
+        parity.absTolerance >= 0 &&
+        parity.relativeTolerance >= 0;
+
+    const absWithin =
+        parity.maxAbs <= parity.absTolerance;
+
+    const rmseWithin =
+        parity.rmse <= parity.absTolerance;
+
+    const p99Within =
+        parity.p99 <= parity.absTolerance;
+
+    /*
+     * MaxRel 不单独作为硬性淘汰条件：
+     * 近零分母可能放大相对误差。
+     * 但会完整报告，供人工核对。
+     */
+
+    const acceptable =
+        parity.structurallyValid &&
+        toleranceValid &&
+        absWithin &&
+        rmseWithin &&
+        p99Within;
+
+    return {
+        available: true,
+        acceptable,
+        absWithin,
+        rmseWithin,
+        p99Within,
+        toleranceValid,
+        maxRelReported: parity.maxRel,
+        reason: acceptable
+            ? "指标满足记录中声明的容差"
+            : "指标、来源或容差检查未全部通过"
+    };
+}
+
+/* =========================================
+   BATCH BUILD
+========================================= */
+
+function buildBatches(records) {
+    const map = new Map();
+
+    for (const record of records) {
+        const key = getKey(record);
+        const batch = getArchiveBatch(key);
+
+        if (!batch) continue;
+
+        const layer = getRecordLayer(record);
+
+        if (!TARGET_LAYERS.includes(layer)) {
+            continue;
+        }
+
+        if (!map.has(batch)) {
+            map.set(batch, {
+                batch,
+                checkpoints: {},
+                parities: {}
+            });
+        }
+
+        const item = map.get(batch);
+
+        if (isCheckpoint(record)) {
+            item.checkpoints[layer] = record;
+        } else if (isParity(record)) {
+            item.parities[layer] = record;
+        }
+    }
+
+    return Array.from(map.values());
+}
+
+function evaluateBatch(batch) {
+    const checkpointResults = {};
+    const parityResults = {};
+    const parityQuality = {};
+
+    for (const layer of TARGET_LAYERS) {
+        const checkpoint = batch.checkpoints[layer];
+        const parity = batch.parities[layer];
+
+        checkpointResults[layer] = checkpoint
+            ? inspectCheckpoint(checkpoint, layer)
+            : null;
+
+        parityResults[layer] = parity
+            ? inspectParity(parity, layer)
+            : null;
+
+        parityQuality[layer] =
+            inspectParityQuality(parityResults[layer]);
+    }
+
+    const checkpointComplete =
+        TARGET_LAYERS.every(layer =>
+            Boolean(checkpointResults[layer])
+        );
+
+    const parityComplete =
+        TARGET_LAYERS.every(layer =>
+            Boolean(parityResults[layer])
+        );
+
+    const checkpointValid =
+        checkpointComplete &&
+        TARGET_LAYERS.every(layer =>
+            checkpointResults[layer].valid
+        );
+
+    const parityStructurallyValid =
+        parityComplete &&
+        TARGET_LAYERS.every(layer =>
+            parityResults[layer].structurallyValid
+        );
+
+    const parityAcceptable =
+        parityComplete &&
+        TARGET_LAYERS.every(layer =>
+            parityQuality[layer].acceptable
+        );
+
+    const cp12 = checkpointResults[12];
+    const cp13 = checkpointResults[13];
+    const cp14 = checkpointResults[14];
+
+    const tokenMatch =
+        Boolean(cp12 && cp13 && cp14) &&
+        sameArray(cp12.tokenIds, cp13.tokenIds) &&
+        sameArray(cp13.tokenIds, cp14.tokenIds);
+
+    const time12 = cp12 ? getTime(cp12.savedAt) : null;
+    const time13 = cp13 ? getTime(cp13.savedAt) : null;
+    const time14 = cp14 ? getTime(cp14.savedAt) : null;
+
+    const timeOrder =
+        time12 !== null &&
+        time13 !== null &&
+        time14 !== null &&
+        time13 >= time12 &&
+        time14 >= time13;
+
+    const parityTokenMatch =
+        TARGET_LAYERS.every(layer => {
+            const p = parityResults[layer];
+            const cp = checkpointResults[layer];
+
+            if (!p || !cp) return false;
+
+            return sameArray(
+                p.tokenIds,
+                cp.tokenIds
+            );
+        });
+
+    const score =
+        (checkpointComplete ? 20 : 0) +
+        (checkpointValid ? 20 : 0) +
+        (parityComplete ? 15 : 0) +
+        (parityStructurallyValid ? 15 : 0) +
+        (parityAcceptable ? 15 : 0) +
+        (tokenMatch ? 10 : 0) +
+        (parityTokenMatch ? 5 : 0);
+
+    return {
+        batch: batch.batch,
+        checkpointResults,
+        parityResults,
+        parityQuality,
+        checkpointComplete,
+        checkpointValid,
+        parityComplete,
+        parityStructurallyValid,
+        parityAcceptable,
+        tokenMatch,
+        parityTokenMatch,
+        timeOrder,
+        score,
+        candidateReady:
+            checkpointValid &&
+            parityStructurallyValid &&
+            tokenMatch &&
+            parityTokenMatch
+    };
+}
+
+/* =========================================
+   CURRENT KEY CONFLICT AUDIT
+========================================= */
+
+function inspectCurrentKeys(records) {
+    const keys = new Set(records.map(getKey));
+
+    const result = {};
+
+    for (const key of TARGET_KEYS) {
+        result[key] = {
+            exists: keys.has(key),
+            actionAllowed: false
+        };
+    }
+
+    return result;
+}
+
+/* =========================================
+   MAIN
+========================================= */
 
 async function run() {
-
     if (running) {
-
-        log("WARN | 审计正在执行，请勿重复点击");
-
-        return;
+        log("WARN | 审计正在运行");
+        return null;
     }
 
     running = true;
 
-    const button =
-        $("dreamliteHistoryParityStart");
+    const button = $("dreamliteHistoryParityStart");
+    const status = $("dreamliteHistoryParityStatus");
+    const box = $("dreamliteHistoryParityLog");
 
-    if (button) {
-        button.disabled = true;
-    }
-
-    const box =
-        $("dreamliteHistoryParityLog");
-
-    if (box) {
-        box.textContent = "";
-    }
-
-    const status =
-        $("dreamliteHistoryParityStatus");
+    if (button) button.disabled = true;
+    if (box) box.textContent = "";
 
     try {
-
-        log("========== DEEP AUDIT START ==========");
-
+        log("========== START ==========");
         log("VERSION | " + VERSION);
+        log("MODE | STRICT READ ONLY");
+        log("GPU EXECUTED | false");
+        log("CPU FORWARD | false");
+        log("DATABASE WRITE | false");
+        log("DATABASE DELETE | false");
+        log("DATABASE OVERWRITE | false");
+        log("AUTO RESTORE | false");
 
-        log("MODE | READ ONLY");
+        const records = await readAllRecords();
 
-        log("INFO | 不执行 GPU");
+        log("PASS | DATABASE READ | records=" + records.length);
 
-        log("INFO | 不写入 IndexedDB");
+        const relevant = records.filter(record => {
+            const key = getKey(record);
 
-        log("INFO | 不删除或覆盖检查点");
+            return (
+                /archive-/i.test(key) &&
+                /(?:layer|parity)-(12|13|14)$/i.test(key)
+            ) || TARGET_KEYS.includes(key);
+        });
 
-        const records =
-            await readAllRecords();
+        log("RELATED RECORDS | " + relevant.length);
 
-        log(
-            "PASS | IndexedDB 读取完成 | Records=" +
-            records.length
-        );
+        const batches = buildBatches(records);
 
-        const selected = records
-            .filter(record =>
-                classifyRecord(record) !== null
-            )
+        log("ARCHIVE BATCHES | " + batches.length);
+
+        const evaluated = batches
+            .map(evaluateBatch)
             .sort((a, b) =>
-                getKey(a).localeCompare(getKey(b))
+                b.score - a.score
             );
 
+        for (const item of evaluated) {
+            log("========== BATCH ==========");
+            log("BATCH | " + item.batch);
+            log("SCORE | " + item.score + "/100");
+
+            log(
+                "CHECKPOINT COMPLETE | " +
+                item.checkpointComplete
+            );
+
+            log(
+                "CHECKPOINT VALID | " +
+                item.checkpointValid
+            );
+
+            log(
+                "PARITY COMPLETE | " +
+                item.parityComplete
+            );
+
+            log(
+                "PARITY STRUCTURALLY VALID | " +
+                item.parityStructurallyValid
+            );
+
+            log(
+                "PARITY WITHIN DECLARED TOLERANCE | " +
+                item.parityAcceptable
+            );
+
+            log(
+                "TOKEN MATCH | " +
+                item.tokenMatch
+            );
+
+            log(
+                "PARITY TOKEN MATCH | " +
+                item.parityTokenMatch
+            );
+
+            log(
+                "SAVE TIME ORDER | " +
+                item.timeOrder
+            );
+
+            for (const layer of TARGET_LAYERS) {
+                const cp = item.checkpointResults[layer];
+                const p = item.parityResults[layer];
+                const q = item.parityQuality[layer];
+
+                log(
+                    "LAYER " + layer +
+                    " CHECKPOINT | " +
+                    JSON.stringify(cp)
+                );
+
+                log(
+                    "LAYER " + layer +
+                    " PARITY | " +
+                    JSON.stringify(p)
+                );
+
+                log(
+                    "LAYER " + layer +
+                    " PARITY QUALITY | " +
+                    JSON.stringify(q)
+                );
+            }
+
+            log(
+                "CANDIDATE READY | " +
+                item.candidateReady
+            );
+        }
+
+        const currentKeys =
+            inspectCurrentKeys(records);
+
+        log("========== CURRENT KEY CONFLICTS ==========");
+
+        for (const key of TARGET_KEYS) {
+            log(
+                "CURRENT KEY | " +
+                key +
+                " | EXISTS=" +
+                currentKeys[key].exists
+            );
+        }
+
+        const readyCandidates =
+            evaluated.filter(item =>
+                item.candidateReady
+            );
+
+        const bestCandidate =
+            readyCandidates[0] || null;
+
+        log("========== FINAL SUMMARY ==========");
+
+        log("TOTAL RECORDS | " + records.length);
+        log("RELATED RECORDS | " + relevant.length);
+        log("BATCH COUNT | " + batches.length);
+        log("READY CANDIDATES | " + readyCandidates.length);
+
         log(
-            "INFO | 目标相关记录数量=" +
-            selected.length
+            "BEST CANDIDATE | " +
+            (bestCandidate
+                ? bestCandidate.batch
+                : "NONE")
+        );
+
+        log(
+            "RESTORE EXECUTED | false"
+        );
+
+        log(
+            "DATABASE WRITE | false"
+        );
+
+        log(
+            "PASS | READ ONLY RECOVERY AUDIT COMPLETE"
         );
 
         const report = {
-
             version: VERSION,
-
             timestamp: new Date().toISOString(),
-
             readOnly: true,
-
             gpuExecuted: false,
-
-            database: DB_NAME,
-
-            store: STORE,
-
+            cpuForwardExecuted: false,
+            databaseWritten: false,
+            databaseDeleted: false,
+            databaseOverwritten: false,
+            autoRestore: false,
             totalRecords: records.length,
-
-            selectedCount: selected.length,
-
-            records: [],
-
-            summary: {}
+            relevantRecords: relevant.length,
+            batchCount: batches.length,
+            batches: evaluated,
+            currentKeys,
+            readyCandidateCount: readyCandidates.length,
+            bestCandidate,
+            restoreApproved: false
         };
 
-        const categories = {
-
-            CURRENT_CHECKPOINT: [],
-
-            CURRENT_PARITY: [],
-
-            ARCHIVED_CHECKPOINT: [],
-
-            ARCHIVED_TARGET_PARITY: [],
-
-            ARCHIVED_LAYER_PARITY: []
-        };
-
-        for (const record of selected) {
-
-            const item =
-                buildRecordReport(record);
-
-            report.records.push(item);
-
-            categories[item.category].push(item);
-
-            log(
-                "RECORD | " +
-                item.key +
-                " | Category=" +
-                item.category +
-                " | Version=" +
-                item.version
-            );
-
-            if (item.parity) {
-
-                const p = item.parity;
-
-                log(
-                    "METRICS | " +
-                    item.key +
-                    " | Elements=" +
-                    (p.elements ??
-                     p.totalElements ??
-                     "?") +
-                    " | PASS=" +
-                    (p.passCount ??
-                     p.passedElements ??
-                     "?") +
-                    " | FAIL=" +
-                    (p.failCount ??
-                     p.failedElements ??
-                     "?") +
-                    " | MaxAbs=" +
-                    (p.maxAbs ??
-                     p.maxAbsoluteError ??
-                     "?") +
-                    " | MaxRel=" +
-                    (p.maxRel ??
-                     p.maxRelativeError ??
-                     "?") +
-                    " | RMSE=" +
-                    (p.rmse ?? "?") +
-                    " | P99=" +
-                    (p.p99 ?? "?")
-                );
-
-            } else {
-
-                log(
-                    "INFO | " +
-                    item.key +
-                    " | 未发现标准 Parity 指标字段"
-                );
-            }
-
-            if (item.references) {
-
-                log(
-                    "REFERENCE | " +
-                    item.key +
-                    " | " +
-                    JSON.stringify(item.references)
-                );
-            }
-
-            if (item.tokenIds !== null) {
-
-                log(
-                    "TOKEN | " +
-                    item.key +
-                    " | " +
-                    JSON.stringify(item.tokenIds)
-                );
-            }
-        }
-
-
-        /* -----------------------------------------
-           CURRENT CHECKPOINTS
-        ----------------------------------------- */
-
-        const layer13 =
-            categories.CURRENT_CHECKPOINT.find(
-                item => item.key === "layer-13"
-            );
-
-        const layer14 =
-            categories.CURRENT_CHECKPOINT.find(
-                item => item.key === "layer-14"
-            );
-
-
-        /* -----------------------------------------
-           CURRENT PARITY
-        ----------------------------------------- */
-
-        const parity13 =
-            categories.CURRENT_PARITY.find(
-                item => item.key === "parity-13"
-            );
-
-        const parity14 =
-            categories.CURRENT_PARITY.find(
-                item => item.key === "parity-14"
-            );
-
-
-        /* -----------------------------------------
-           SUMMARY
-        ----------------------------------------- */
-
-        report.summary = {
-
-            layer13CheckpointExists:
-                Boolean(layer13),
-
-            layer14CheckpointExists:
-                Boolean(layer14),
-
-            layer13ParityExists:
-                Boolean(parity13),
-
-            layer14ParityExists:
-                Boolean(parity14),
-
-            archivedCheckpointCount:
-                categories.ARCHIVED_CHECKPOINT.length,
-
-            archivedTargetParityCount:
-                categories.ARCHIVED_TARGET_PARITY.length,
-
-            archivedLayerParityCount:
-                categories.ARCHIVED_LAYER_PARITY.length,
-
-            currentLayer13Parity:
-                parity13?.parity ?? null,
-
-            currentLayer14Parity:
-                parity14?.parity ?? null,
-
-            numericalParityVerified: false,
-
-            reason:
-                "本审计只读取历史记录；必须核对实际输入输出、指标和测试来源，不能仅凭记录存在判定数值一致性通过。"
-        };
-
-
-        report.categories = categories;
-
-
-        /* -----------------------------------------
-           FINAL LOG
-        ----------------------------------------- */
-
-        log("========== SUMMARY ==========");
-
-        log(
-            "RESULT | Layer 13 checkpoint=" +
-            Boolean(layer13)
-        );
-
-        log(
-            "RESULT | Layer 14 checkpoint=" +
-            Boolean(layer14)
-        );
-
-        log(
-            "RESULT | Layer 13 parity=" +
-            Boolean(parity13)
-        );
-
-        log(
-            "RESULT | Layer 14 parity=" +
-            Boolean(parity14)
-        );
-
-        log(
-            "RESULT | Archived checkpoints=" +
-            categories.ARCHIVED_CHECKPOINT.length
-        );
-
-        log(
-            "RESULT | Archived target parity=" +
-            categories.ARCHIVED_TARGET_PARITY.length
-        );
-
-        log(
-            "RESULT | Archived Layer parity=" +
-            categories.ARCHIVED_LAYER_PARITY.length
-        );
-
-        log(
-            "INFO | NumericalParityVerified=false"
-        );
-
-        log(
-            "INFO | 记录存在不等于数值一致性通过"
-        );
-
-        log(
-            "INFO | 结构有效不等于 GPU/CPU 数值对照通过"
-        );
-
-        log(
-            "PASS | READ ONLY DEEP AUDIT COMPLETE"
-        );
-
-
-        /* -----------------------------------------
-           SAVE REPORT IN MEMORY ONLY
-           不写 IndexedDB
-        ----------------------------------------- */
+        reportState.lastReport = report;
 
         window.DreamLiteHistoricalParityAudit.lastReport =
             report;
 
-
-        /* -----------------------------------------
-           STATUS
-        ----------------------------------------- */
-
         if (status) {
-
             status.textContent =
-
-                "Layer 13/14 历史 Parity 深度审计完成\n\n" +
-
-                "IndexedDB 总记录：" +
-                records.length + "\n" +
-
-                "相关记录：" +
-                selected.length + "\n\n" +
-
-                "Layer 13 检查点：" +
-                (layer13 ? "存在" : "不存在") + "\n" +
-
-                "Layer 14 检查点：" +
-                (layer14 ? "存在" : "不存在") + "\n" +
-
-                "Layer 13 Parity：" +
-                (parity13 ? "存在" : "不存在") + "\n" +
-
-                "Layer 14 Parity：" +
-                (parity14 ? "存在" : "不存在") + "\n\n" +
-
-                "历史检查点：" +
-                categories.ARCHIVED_CHECKPOINT.length + "\n" +
-
-                "历史目标 Parity：" +
-                categories.ARCHIVED_TARGET_PARITY.length + "\n" +
-
-                "历史层 Parity：" +
-                categories.ARCHIVED_LAYER_PARITY.length + "\n\n" +
-
-                "数值一致性最终判定：尚未验证\n" +
-
-                "数据库修改：无\n" +
-
-                "GPU 执行：无";
+                "Layer 12–14 历史恢复深度审计完成\n\n" +
+                "IndexedDB 总记录：" + records.length + "\n" +
+                "相关记录：" + relevant.length + "\n" +
+                "历史批次：" + batches.length + "\n" +
+                "结构完整候选：" + readyCandidates.length + "\n\n" +
+                "最佳候选：" +
+                (bestCandidate
+                    ? bestCandidate.batch
+                    : "暂无合格候选") +
+                "\n\n" +
+                "恢复执行：否\n" +
+                "数据库写入：否\n" +
+                "GPU 执行：否\n" +
+                "CPU Forward：否\n\n" +
+                "注意：候选合格不等于已经批准恢复。";
         }
 
         return report;
 
     } catch (error) {
-
         log(
             "FATAL | " +
-            (error?.message || String(error))
+            (error?.stack || error?.message || String(error))
         );
 
         if (status) {
-
             status.textContent =
-                "审计失败\n" +
+                "审计失败：" +
                 (error?.message || String(error));
         }
-
-        console.error(
-            "[DreamLite Historical Parity Audit]",
-            error
-        );
 
         return null;
 
     } finally {
-
         running = false;
 
-        if (button) {
-            button.disabled = false;
-        }
+        if (button) button.disabled = false;
     }
 }
 
-
-/* =====================================================
-   CARD INSTALLATION
-===================================================== */
+/* =========================================
+   EXISTING UI COMPATIBILITY
+========================================= */
 
 function install() {
+    const button = $("dreamliteHistoryParityStart");
 
-    const target = $("tab-image");
-
-    if (!target) {
-        return false;
+    if (button && !button.dataset.recoveryAuditBound) {
+        button.addEventListener("click", run);
+        button.dataset.recoveryAuditBound = "true";
     }
-
-    let card =
-        $("dreamliteHistoryParityCard");
-
-    if (card) {
-
-        const button =
-            $("dreamliteHistoryParityStart");
-
-        if (
-            button &&
-            !button.dataset.auditBound
-        ) {
-
-            button.addEventListener(
-                "click",
-                run
-            );
-
-            button.dataset.auditBound = "true";
-        }
-
-        return true;
-    }
-
-
-    card = document.createElement("section");
-
-    card.id = "dreamliteHistoryParityCard";
-
-    card.className = "card";
-
-    card.style.border =
-        "1px solid #22c55e";
-
-    card.style.marginBottom =
-        "14px";
-
-    card.innerHTML = `
-<h3 style="color:#86efac">
-DreamLite Historical Parity Deep Audit V1.1.0
-</h3>
-
-<p class="hint">
-只读检查 Layer 13/14 当前检查点及历史 Parity 归档。
-不执行 GPU，不写入、删除或覆盖任何检查点。
-</p>
-
-<div
-id="dreamliteHistoryParityStatus"
-style="
-white-space:pre-wrap;
-background:#101827;
-border:1px solid #334155;
-border-radius:10px;
-padding:12px;
-margin:10px 0;
-color:#bbf7d0;
-font-size:13px;
-line-height:1.6">
-等待历史 Parity 深度审计。
-</div>
-
-<button
-id="dreamliteHistoryParityStart"
-type="button"
-style="
-width:100%;
-background:#15803d;
-color:white;
-border:0;
-border-radius:10px;
-padding:13px;
-font-weight:bold">
-开始 Layer 13/14 历史 Parity 深度审计
-</button>
-
-<pre
-id="dreamliteHistoryParityLog"
-style="
-white-space:pre-wrap;
-overflow-wrap:anywhere;
-background:#080d18;
-color:#bbf7d0;
-padding:10px;
-border-radius:10px;
-max-height:520px;
-overflow:auto;
-font-size:11px;
-line-height:1.55;
-margin-top:10px">
-等待审计……
-</pre>
-`;
-
-    const anchor =
-        $("dreamliteCheckpointAuditCard");
-
-    if (
-        anchor &&
-        anchor.parentNode === target
-    ) {
-
-        target.insertBefore(
-            card,
-            anchor.nextSibling
-        );
-
-    } else {
-
-        target.appendChild(card);
-    }
-
-    const button =
-        $("dreamliteHistoryParityStart");
-
-    if (button) {
-
-        button.addEventListener(
-            "click",
-            run
-        );
-
-        button.dataset.auditBound = "true";
-    }
-
-    return true;
 }
-
-
-/* =====================================================
-   BOOT
-===================================================== */
-
-function boot() {
-
-    if (install()) {
-        return;
-    }
-
-    const observer =
-        new MutationObserver(() => {
-
-            if (install()) {
-                observer.disconnect();
-            }
-        });
-
-    observer.observe(
-        document.documentElement,
-        {
-            childList: true,
-            subtree: true
-        }
-    );
-
-    setTimeout(() => {
-
-        observer.disconnect();
-
-    }, 30000);
-}
-
-
-/* =====================================================
-   PUBLIC API
-===================================================== */
 
 window.DreamLiteHistoricalParityAudit = {
-
     version: VERSION,
-
     run,
-
     install,
-
+    lastReport: null,
     getLastReport() {
-
-        return this.lastReport || null;
-    },
-
-    lastReport: null
+        return reportState.lastReport;
+    }
 };
 
-
-/* =====================================================
-   START
-===================================================== */
-
 if (document.readyState === "loading") {
-
     document.addEventListener(
         "DOMContentLoaded",
-        boot,
+        install,
         { once: true }
     );
-
 } else {
-
-    boot();
+    install();
 }
 
 console.log(
-    "DreamLite Historical Parity Deep Audit " +
+    "DreamLite Layer 12-14 Historical Recovery Audit " +
     VERSION +
     " loaded."
 );
