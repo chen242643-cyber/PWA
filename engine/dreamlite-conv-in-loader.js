@@ -1,54 +1,44 @@
 /**
- * DreamLite Conv In Isolated Loader V1.0.0
+ * DreamLite Conv In Safe Isolation Loader
+ * V1.2.0
+ *
+ * TEMPORARY DIAGNOSTIC BUILD
+ *
+ * 暂停加载 dreamlite-unet-conv-in.js
+ * 不删除原文件
+ * 不执行 GPU 运算
+ * 不访问或修改 IndexedDB
+ * 不影响现有 Text Encoder / GPU / Parity
  */
+
 (() => {
     "use strict";
 
-    if (window.__DREAMLITE_CONV_IN_LOADER__) return;
-    window.__DREAMLITE_CONV_IN_LOADER__ = true;
+    const VERSION = "1.2.0";
 
-    function start() {
-        try {
-            if (window.DreamLiteUNetConvIn) return;
-
-            const target = document.getElementById("dreamliteGpuSection");
-            if (!target) {
-                console.warn("[Conv In Loader] GPU section missing");
-                return;
-            }
-
-            if (window.__DREAMLITE_CONV_IN_LOAD_STARTED__) return;
-            window.__DREAMLITE_CONV_IN_LOAD_STARTED__ = true;
-
-            const script = document.createElement("script");
-            script.src = "./engine/dreamlite-unet-conv-in.js?v=1.1.0";
-            script.async = true;
-
-            script.onload = () => {
-                console.log(
-                    window.DreamLiteUNetConvIn
-                        ? "[Conv In Loader] PASS | API registered"
-                        : "[Conv In Loader] WARNING | API missing"
-                );
-            };
-
-            script.onerror = () => {
-                window.__DREAMLITE_CONV_IN_LOAD_STARTED__ = false;
-                console.error("[Conv In Loader] Conv In JS failed to load");
-            };
-
-            document.body.appendChild(script);
-
-        } catch (error) {
-            console.error("[Conv In Loader] Isolated failure:", error);
-        }
+    if (window.__DREAMLITE_CONV_IN_SAFE_ISOLATION__) {
+        console.warn(
+            "[DreamLite Conv In] Duplicate loader ignored"
+        );
+        return;
     }
 
-    if (document.readyState === "complete") {
-        setTimeout(start, 500);
-    } else {
-        window.addEventListener("load", () => {
-            setTimeout(start, 500);
-        }, { once: true });
-    }
+    window.__DREAMLITE_CONV_IN_SAFE_ISOLATION__ = true;
+
+    console.warn(
+        "[DreamLite Conv In] SAFE ISOLATION V" + VERSION
+    );
+
+    console.warn(
+        "[DreamLite Conv In] 暂停加载 dreamlite-unet-conv-in.js"
+    );
+
+    window.__DREAMLITE_CONV_IN_LOADER_STATUS__ = {
+        version: VERSION,
+        isolated: true,
+        loaded: false,
+        reason: "Temporary diagnostic isolation",
+        timestamp: new Date().toISOString()
+    };
+
 })();
