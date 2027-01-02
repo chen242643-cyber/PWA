@@ -1,6 +1,6 @@
 /* =========================================================
    DreamLite Stable Causal GQA Override
-   V1.1.0
+   V1.2.0
 
    Fix:
    1. Remove scores[64] local WGSL array.
@@ -9,6 +9,7 @@
    4. Pass 2: weighted V accumulation.
    5. Preserve existing Layer checkpoints.
    6. Preserve existing CPU/GPU parity comparison.
+   7. Display GQA status and logs inside the webpage.
 
    Supports:
    Q Heads  = 16
@@ -20,7 +21,7 @@
 (() => {
 "use strict";
 
-const VERSION = "1.1.0";
+const VERSION = "1.2.0";
 
 const HIDDEN = 2048;
 const Q_HEADS = 16;
@@ -36,12 +37,27 @@ function assert(condition, message) {
     }
 }
 
+const visibleLogLines = [];
+
 function log(message) {
-    console.log(
+    const line =
         new Date().toLocaleTimeString() +
         " | " + PREFIX +
-        " | " + message
-    );
+        " | " + message;
+
+    console.log(line);
+    visibleLogLines.push(line);
+
+    if (visibleLogLines.length > 100) {
+        visibleLogLines.shift();
+    }
+
+    const box = document.getElementById("dreamliteGqaOverrideLog");
+
+    if (box) {
+        box.textContent = visibleLogLines.join("\n");
+        box.scrollTop = box.scrollHeight;
+    }
 }
 
 function validateInput(q, k, v, seq) {
@@ -151,8 +167,6 @@ fn main(
 
     var maximum = -3.402823e+38;
 
-    // Find maximum causal attention score.
-
     for (
         var t = 0u;
         t <= token;
@@ -177,13 +191,8 @@ fn main(
 
         score *= scale;
 
-        maximum = max(
-            maximum,
-            score
-        );
+        maximum = max(maximum, score);
     }
-
-    // Compute softmax denominator.
 
     var denominator = 0.0;
 
@@ -211,15 +220,10 @@ fn main(
 
         score *= scale;
 
-        denominator += exp(
-            score - maximum
-        );
+        denominator += exp(score - maximum);
     }
 
-    // Save normalized probabilities.
-
-    let probabilityBase =
-        row * p.seq;
+    let probabilityBase = row * p.seq;
 
     for (
         var t = 0u;
@@ -256,9 +260,7 @@ fn main(
 
         probabilities[
             probabilityBase + t
-        ] =
-            exp(score - maximum) /
-            denominator;
+        ] = exp(score - maximum) / denominator;
     }
 }
 
@@ -306,19 +308,15 @@ fn main(
     }
 
     let row = index / p.dim;
-
     let dimension = index % p.dim;
 
     let token = row / p.qHeads;
-
     let qHead = row % p.qHeads;
 
     let groups = p.qHeads / p.kvHeads;
-
     let kvHead = qHead / groups;
 
-    let probabilityBase =
-        row * p.seq;
+    let probabilityBase = row * p.seq;
 
     var result = 0.0;
 
@@ -329,9 +327,7 @@ fn main(
     ) {
 
         let probability =
-            probabilities[
-                probabilityBase + t
-            ];
+            probabilities[probabilityBase + t];
 
         let vBase =
             (t * p.kvHeads + kvHead) * p.dim;
@@ -347,7 +343,7 @@ fn main(
 `;
 
 /* =========================================================
-   GPU Buffer Helper
+   GPU BUFFER HELPER
 ========================================================= */
 
 function createBuffer(
@@ -357,10 +353,7 @@ function createBuffer(
     label
 ) {
 
-    assert(
-        size > 0,
-        label + " Buffer Size 错误"
-    );
+    assert(size > 0, label + " Buffer Size 错误");
 
     return device.createBuffer({
         size,
@@ -370,7 +363,7 @@ function createBuffer(
 }
 
 /* =========================================================
-   GPU Kernel
+   GPU KERNEL
 ========================================================= */
 
 async function runGQA(
@@ -384,25 +377,16 @@ async function runGQA(
     validateInput(q, k, v, seq);
 
     assert(
-        device &&
-        device.queue,
+        device && device.queue,
         "GPU Device 不可用"
     );
 
-    const totalRows =
-        seq * Q_HEADS;
+    const totalRows = seq * Q_HEADS;
+    const outputLength = seq * HIDDEN;
+    const probabilityLength = totalRows * seq;
 
-    const outputLength =
-        seq * HIDDEN;
-
-    const probabilityLength =
-        totalRows * seq;
-
-    const outputBytes =
-        outputLength * 4;
-
-    const probabilityBytes =
-        probabilityLength * 4;
+    const outputBytes = outputLength * 4;
+    const probabilityBytes = probabilityLength * 4;
 
     const resources = [];
 
@@ -485,23 +469,9 @@ async function runGQA(
 
         resources.push(readBuffer);
 
-        device.queue.writeBuffer(
-            qBuffer,
-            0,
-            q
-        );
-
-        device.queue.writeBuffer(
-            kBuffer,
-            0,
-            k
-        );
-
-        device.queue.writeBuffer(
-            vBuffer,
-            0,
-            v
-        );
+        device.queue.writeBuffer(qBuffer, 0, q);
+        device.queue.writeBuffer(kBuffer, 0, k);
+        device.queue.writeBuffer(vBuffer, 0, v);
 
         const params = new Uint32Array([
             seq,
@@ -517,7 +487,6 @@ async function runGQA(
         );
 
         device.pushErrorScope("validation");
-
         errorScopeOpen = true;
 
         /* PASS 1 */
@@ -563,27 +532,19 @@ async function runGQA(
                 entries: [
                     {
                         binding: 0,
-                        resource: {
-                            buffer: qBuffer
-                        }
+                        resource: { buffer: qBuffer }
                     },
                     {
                         binding: 1,
-                        resource: {
-                            buffer: kBuffer
-                        }
+                        resource: { buffer: kBuffer }
                     },
                     {
                         binding: 2,
-                        resource: {
-                            buffer: probabilityBuffer
-                        }
+                        resource: { buffer: probabilityBuffer }
                     },
                     {
                         binding: 3,
-                        resource: {
-                            buffer: uniformBuffer
-                        }
+                        resource: { buffer: uniformBuffer }
                     }
                 ]
             });
@@ -631,27 +592,19 @@ async function runGQA(
                 entries: [
                     {
                         binding: 0,
-                        resource: {
-                            buffer: probabilityBuffer
-                        }
+                        resource: { buffer: probabilityBuffer }
                     },
                     {
                         binding: 1,
-                        resource: {
-                            buffer: vBuffer
-                        }
+                        resource: { buffer: vBuffer }
                     },
                     {
                         binding: 2,
-                        resource: {
-                            buffer: outputBuffer
-                        }
+                        resource: { buffer: outputBuffer }
                     },
                     {
                         binding: 3,
-                        resource: {
-                            buffer: uniformBuffer
-                        }
+                        resource: { buffer: uniformBuffer }
                     }
                 ]
             });
@@ -671,7 +624,7 @@ async function runGQA(
             )
         );
 
-        /* DISPATCH */
+        /* GPU DISPATCH */
 
         const encoder =
             device.createCommandEncoder({
@@ -683,19 +636,9 @@ async function runGQA(
                 label: "GQA Softmax Pass"
             });
 
-        pass1.setPipeline(
-            softmaxPipeline
-        );
-
-        pass1.setBindGroup(
-            0,
-            softmaxBind
-        );
-
-        pass1.dispatchWorkgroups(
-            totalRows
-        );
-
+        pass1.setPipeline(softmaxPipeline);
+        pass1.setBindGroup(0, softmaxBind);
+        pass1.dispatchWorkgroups(totalRows);
         pass1.end();
 
         const pass2 =
@@ -703,14 +646,8 @@ async function runGQA(
                 label: "GQA Attention Pass"
             });
 
-        pass2.setPipeline(
-            attentionPipeline
-        );
-
-        pass2.setBindGroup(
-            0,
-            attentionBind
-        );
+        pass2.setPipeline(attentionPipeline);
+        pass2.setBindGroup(0, attentionBind);
 
         pass2.dispatchWorkgroups(
             Math.ceil(outputLength / 64)
@@ -726,15 +663,11 @@ async function runGQA(
             outputBytes
         );
 
-        device.queue.submit([
-            encoder.finish()
-        ]);
+        device.queue.submit([encoder.finish()]);
 
         await device.queue.onSubmittedWorkDone();
 
-        await readBuffer.mapAsync(
-            GPUMapMode.READ
-        );
+        await readBuffer.mapAsync(GPUMapMode.READ);
 
         const result =
             new Float32Array(
@@ -756,11 +689,7 @@ async function runGQA(
         let min = Infinity;
         let max = -Infinity;
 
-        for (
-            let i = 0;
-            i < result.length;
-            i++
-        ) {
+        for (let i = 0; i < result.length; i++) {
 
             const value = result[i];
 
@@ -787,38 +716,17 @@ async function runGQA(
             "GQA GPU 输出全部为零"
         );
 
-        log(
-            "PASS | TWO GPU PASSES"
-        );
-
-        log(
-            "PASS | OUTPUT ELEMENTS=" +
-            result.length
-        );
-
-        log(
-            "PASS | NONZERO=" +
-            nonzero
-        );
-
-        log(
-            "PASS | MIN=" +
-            min
-        );
-
-        log(
-            "PASS | MAX=" +
-            max
-        );
+        log("PASS | TWO GPU PASSES");
+        log("PASS | OUTPUT ELEMENTS=" + result.length);
+        log("PASS | NONZERO=" + nonzero);
+        log("PASS | MIN=" + min);
+        log("PASS | MAX=" + max);
 
         return result;
 
     } catch (error) {
 
-        log(
-            "FATAL | " +
-            (error.message || String(error))
-        );
+        log("FATAL | " + (error.message || String(error)));
 
         throw error;
 
@@ -826,28 +734,21 @@ async function runGQA(
 
         if (errorScopeOpen) {
             try {
-                const error =
-                    await device.popErrorScope();
+                const error = await device.popErrorScope();
 
                 if (error) {
-                    log(
-                        "GPU VALIDATION | " +
-                        error.message
-                    );
+                    log("GPU VALIDATION | " + error.message);
                 }
             } catch (_) {}
         }
 
         for (const resource of resources) {
-
             try {
                 resource.destroy();
             } catch (_) {}
         }
 
-        log(
-            "INFO | GPU Buffers Released"
-        );
+        log("INFO | GPU Buffers Released");
     }
 }
 
@@ -857,8 +758,7 @@ async function runGQA(
 
 function install() {
 
-    const api =
-        window.DreamLiteLayerKernel;
+    const api = window.DreamLiteLayerKernel;
 
     if (
         !api ||
@@ -867,14 +767,11 @@ function install() {
         return false;
     }
 
-    if (
-        api.gqaOverrideVersion === VERSION
-    ) {
+    if (api.gqaOverrideVersion === VERSION) {
         return true;
     }
 
     api.runGQA = runGQA;
-
     api.gqaOverrideVersion = VERSION;
 
     window.DreamLiteGQAOverride = {
@@ -885,26 +782,142 @@ function install() {
         checkpointModified: false
     };
 
-    log(
-        "PASS | GQA Override Installed"
-    );
-
-    log(
-        "PASS | Existing GPU Kernel API Preserved"
-    );
-
-    log(
-        "PASS | Existing Checkpoints Preserved"
-    );
+    log("PASS | GQA Override Installed");
+    log("PASS | Existing GPU Kernel API Preserved");
+    log("PASS | Existing Checkpoints Preserved");
 
     return true;
 }
 
 /* =========================================================
-   WAIT FOR ORIGINAL KERNEL
+   VISIBLE STATUS CARD — Safari / iPhone
 ========================================================= */
 
-if (!install()) {
+function installStatusCard() {
+
+    const target = document.getElementById("tab-image");
+
+    if (!target) return false;
+
+    let card = document.getElementById("dreamliteGqaStatusCard");
+
+    if (!card) {
+
+        card = document.createElement("section");
+
+        card.id = "dreamliteGqaStatusCard";
+        card.className = "card";
+        card.style.border = "1px solid #7c3aed";
+        card.style.marginTop = "12px";
+
+        card.innerHTML = `
+<h3 style="color:#c4b5fd;margin:0 0 8px">
+DreamLite GQA 修复状态 V1.2.0
+</h3>
+
+<div id="dreamliteGqaOverrideStatus"
+     class="hint"
+     style="margin:8px 0">
+状态：正在检查 GQA 修复脚本……
+</div>
+
+<pre id="dreamliteGqaOverrideLog"
+     style="
+       white-space:pre-wrap;
+       overflow-wrap:anywhere;
+       background:#080d18;
+       color:#d1d5db;
+       padding:10px;
+       border-radius:10px;
+       max-height:260px;
+       overflow:auto;
+       font-size:11px;
+       line-height:1.55
+     ">GQA 状态检查已启动。</pre>
+
+<p class="hint">
+此卡片只检查 GQA 修复脚本是否加载，不会启动 GPU 运算，
+不会重新导入模型，也不会修改或删除 Layer 2–12 检查点。
+</p>`;
+
+        const runnerCard =
+            document.getElementById("dreamlite227RunnerCard");
+
+        if (runnerCard && runnerCard.parentNode === target) {
+            target.insertBefore(card, runnerCard);
+        } else {
+            target.appendChild(card);
+        }
+    }
+
+    const box =
+        document.getElementById("dreamliteGqaOverrideLog");
+
+    if (box) {
+        box.textContent = visibleLogLines.length
+            ? visibleLogLines.join("\n")
+            : "等待 GQA 状态……";
+    }
+
+    return true;
+}
+
+function updateVisibleStatus(message) {
+
+    const status =
+        document.getElementById("dreamliteGqaOverrideStatus");
+
+    if (status) {
+        status.textContent = "状态：" + message;
+    }
+}
+
+function bootGQAOverride() {
+
+    installStatusCard();
+
+    const installed =
+        !!(
+            window.DreamLiteGQAOverride &&
+            window.DreamLiteGQAOverride.installed &&
+            window.DreamLiteLayerKernel &&
+            window.DreamLiteLayerKernel.gqaOverrideVersion === VERSION
+        );
+
+    if (installed) {
+
+        updateVisibleStatus(
+            "GQA 修复已加载，版本 V" + VERSION +
+            "；GPU 双阶段计算接口已接管。尚未执行 Layer 13。"
+        );
+
+        return true;
+    }
+
+    const ok = install();
+
+    if (ok) {
+
+        updateVisibleStatus(
+            "GQA 修复已加载，版本 V" + VERSION +
+            "；GPU 双阶段计算接口已接管。尚未执行 Layer 13。"
+        );
+
+        return true;
+    }
+
+    updateVisibleStatus(
+        "脚本已加载，正在等待原始 Layer Kernel 接口……"
+    );
+
+    return false;
+}
+
+/* =========================================================
+   BOOT — install card and wait for original kernel
+========================================================= */
+
+if (!bootGQAOverride()) {
 
     let attempts = 0;
 
@@ -912,7 +925,7 @@ if (!install()) {
 
         attempts++;
 
-        if (install()) {
+        if (bootGQAOverride()) {
             clearInterval(timer);
             return;
         }
@@ -921,9 +934,13 @@ if (!install()) {
 
             clearInterval(timer);
 
-            log(
-                "FATAL | Original Layer Kernel Not Found"
+            installStatusCard();
+
+            updateVisibleStatus(
+                "加载失败：未找到 DreamLiteLayerKernel.runGQA。请检查原始 Layer Kernel 是否加载。"
             );
+
+            log("FATAL | Original Layer Kernel Not Found");
         }
 
     }, 100);
