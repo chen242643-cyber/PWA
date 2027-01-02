@@ -1,8 +1,8 @@
 /**
  * DreamLite Real Prompt Conditioning GPU Bridge
- * V1.0.0
+ * V1.0.1
  *
- * Real Text Encoder Output -> Real UNet Projection
+ * Text Encoder Output -> UNet Encoder Projection
  * Linear 2048 -> 2304
  * RMSNorm 2304
  *
@@ -14,13 +14,12 @@
 (() => {
 "use strict";
 
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 
 const DB = "dreamlite-layer-state-v1";
 const STORE = "states";
 
-const UNET =
-"unet/diffusion_pytorch_model.safetensors";
+const UNET = "unet/diffusion_pytorch_model.safetensors";
 
 const IN = 2048;
 const OUT = 2304;
@@ -47,7 +46,6 @@ function log(s){
     if(box){
         box.textContent +=
             (box.textContent ? "\n" : "")+line;
-
         box.scrollTop=box.scrollHeight;
     }
 }
@@ -59,7 +57,6 @@ function status(s){
 
 function openDB(){
     return new Promise((resolve,reject)=>{
-
         const request=indexedDB.open(DB);
 
         request.onsuccess=()=>{
@@ -79,15 +76,11 @@ function openDB(){
 }
 
 async function readRecord(key){
-
     const db=await openDB();
 
     try{
-
         return await new Promise((resolve,reject)=>{
-
             const tx=db.transaction(STORE,"readonly");
-
             const request=tx.objectStore(STORE).get(key);
 
             request.onsuccess=()=>{
@@ -95,63 +88,48 @@ async function readRecord(key){
             };
 
             request.onerror=()=>reject(request.error);
-
         });
-
     }finally{
         db.close();
     }
 }
 
 async function saveRecord(record){
-
     const db=await openDB();
 
     try{
-
         await new Promise((resolve,reject)=>{
-
             const tx=db.transaction(STORE,"readwrite");
 
             tx.objectStore(STORE).put(record);
 
             tx.oncomplete=resolve;
-
             tx.onerror=()=>reject(tx.error);
-
             tx.onabort=()=>reject(tx.error);
-
         });
-
     }finally{
         db.close();
     }
 }
 
 function validate(data,length,name){
-
-    assert(data&&data.length===length,
-        name+" 长度错误");
+    assert(data&&data.length===length,name+" 长度错误");
 
     for(let i=0;i<data.length;i++){
-
         assert(
             Number.isFinite(data[i]),
             name+" 存在 NaN/Infinity，index="+i
         );
-
     }
 }
 
 function statistics(data,name){
-
     let min=Infinity;
     let max=-Infinity;
     let sum=0;
     let nonZero=0;
 
     for(const v of data){
-
         assert(Number.isFinite(v),name+" 非有限值");
 
         min=Math.min(min,v);
@@ -182,7 +160,6 @@ function statistics(data,name){
 }
 
 function createBuffer(device,data,usage,label){
-
     const size=Math.max(
         16,
         Math.ceil(data.byteLength/16)*16
@@ -237,9 +214,7 @@ var<uniform> P:Params;
 fn main(
     @builtin(global_invocation_id) gid:vec3<u32>
 ){
-
     let idx=gid.x;
-
     let total=P.tokens*P.outputDim;
 
     if(idx>=total){
@@ -291,7 +266,6 @@ var<uniform> P:Params;
 fn main(
     @builtin(global_invocation_id) gid:vec3<u32>
 ){
-
     let token=gid.x;
 
     if(token>=P.tokens){
@@ -320,29 +294,18 @@ fn main(
         i<P.width;
         i=i+1u
     ){
-        Y[base+i]=
-            X[base+i]*
-            inverseRms*
-            W[i];
+        Y[base+i]=X[base+i]*inverseRms*W[i];
     }
 }
 `;
 
-async function dispatch(
-    device,
-    code,
-    buffers,
-    groups,
-    label
-){
-
+async function dispatch(device,code,buffers,groups,label){
     const module=device.createShaderModule({
         code,
         label
     });
 
     if(module.getCompilationInfo){
-
         const info=await module.getCompilationInfo();
 
         const errors=info.messages.filter(
@@ -364,24 +327,19 @@ async function dispatch(
     });
 
     const bindGroup=device.createBindGroup({
-
         layout:pipeline.getBindGroupLayout(0),
-
         entries:buffers.map((buffer,binding)=>({
             binding,
             resource:{buffer}
         }))
-
     });
 
     const encoder=device.createCommandEncoder();
-
     const pass=encoder.beginComputePass();
 
     pass.setPipeline(pipeline);
     pass.setBindGroup(0,bindGroup);
     pass.dispatchWorkgroups(groups);
-
     pass.end();
 
     device.queue.submit([encoder.finish()]);
@@ -397,7 +355,6 @@ async function runGPU(
     normWeight,
     tokens
 ){
-
     const count=tokens*OUT;
     const bytes=count*4;
 
@@ -407,17 +364,14 @@ async function runGPU(
     );
 
     const buffers=[];
-
     let readback=null;
 
     try{
-
         const x=createBuffer(
             device,input,
             GPUBufferUsage.STORAGE,
             "Text Input"
         );
-
         buffers.push(x);
 
         const w=createBuffer(
@@ -425,7 +379,6 @@ async function runGPU(
             GPUBufferUsage.STORAGE,
             "Projection Weight"
         );
-
         buffers.push(w);
 
         const b=createBuffer(
@@ -433,7 +386,6 @@ async function runGPU(
             GPUBufferUsage.STORAGE,
             "Projection Bias"
         );
-
         buffers.push(b);
 
         const linear=device.createBuffer({
@@ -442,7 +394,6 @@ async function runGPU(
                 GPUBufferUsage.STORAGE|
                 GPUBufferUsage.COPY_SRC
         });
-
         buffers.push(linear);
 
         const p=createBuffer(
@@ -451,7 +402,6 @@ async function runGPU(
             GPUBufferUsage.UNIFORM,
             "Linear Params"
         );
-
         buffers.push(p);
 
         log("GPU DISPATCH | Linear 2048 -> 2304");
@@ -471,7 +421,6 @@ async function runGPU(
             GPUBufferUsage.STORAGE,
             "RMSNorm Weight"
         );
-
         buffers.push(nw);
 
         const normalized=device.createBuffer({
@@ -480,7 +429,6 @@ async function runGPU(
                 GPUBufferUsage.STORAGE|
                 GPUBufferUsage.COPY_SRC
         });
-
         buffers.push(normalized);
 
         const paramBytes=new ArrayBuffer(16);
@@ -497,7 +445,6 @@ async function runGPU(
             GPUBufferUsage.UNIFORM,
             "RMSNorm Params"
         );
-
         buffers.push(np);
 
         log("GPU DISPATCH | RMSNorm 2304");
@@ -542,7 +489,6 @@ async function runGPU(
         return output;
 
     }finally{
-
         if(readback){
             try{readback.destroy()}catch(_){}
         }
@@ -550,12 +496,10 @@ async function runGPU(
         for(const buffer of buffers){
             try{buffer.destroy()}catch(_){}
         }
-
     }
 }
 
 async function run(){
-
     if(busy)return;
 
     busy=true;
@@ -565,15 +509,12 @@ async function run(){
     if(button) button.disabled=true;
 
     try{
-
         log("========== REAL CONDITIONING START ==========");
 
-        const runtime=
-            window.DreamLiteLocal?.runtime;
+        const runtime=window.DreamLiteLocal?.runtime;
 
         assert(
-            runtime&&
-            runtime.status==="ready",
+            runtime&&runtime.status==="ready",
             "现有 Runtime 未就绪"
         );
 
@@ -586,10 +527,6 @@ async function run(){
 
         log("PASS | Reuse Existing Runtime");
         log("PASS | Reuse Existing GPU Device");
-
-        /*
-         * 读取已经完成的 Text Encoder 输出
-         */
 
         const record=await readRecord("text-final");
 
@@ -625,16 +562,10 @@ async function run(){
         );
 
         log("PASS | IndexedDB text-final Restore");
-
         log("PROMPT | "+(record.prompt||"Unknown"));
-
         log("INPUT SHAPE | ["+tokens+",2048]");
 
         statistics(input,"Text Encoder Embeddings");
-
-        /*
-         * 防止使用旧 Prompt
-         */
 
         const currentPrompt=
             $("imagePrompt")?.value.trim()||"";
@@ -644,7 +575,6 @@ async function run(){
             record.prompt&&
             currentPrompt!==record.prompt
         ){
-
             throw new Error(
                 "当前提示词与已保存 Text Encoder 输出不一致。" +
                 "当前："+currentPrompt+
@@ -652,10 +582,6 @@ async function run(){
                 "。不能混用不同 Prompt 的 Embeddings。"
             );
         }
-
-        /*
-         * 读取真实 UNet 权重
-         */
 
         const specs=[
             ["encoder_hid_proj.0.weight",[OUT,IN]],
@@ -666,7 +592,6 @@ async function run(){
         const tensors={};
 
         for(const [name,shape] of specs){
-
             const t=await runtime.readTensor(
                 UNET,
                 name
@@ -695,16 +620,10 @@ async function run(){
             );
         }
 
-        /*
-         * 模型配置已确认：
-         * text_proj_rms
-         */
-
         const modelConfig=
             window.DreamLitePipelineModule?.DREAMLITE_CONFIG;
 
         if(modelConfig?.unet?.encoderProjection){
-
             assert(
                 modelConfig.unet.encoderProjection==="text_proj_rms",
                 "Projection 类型不匹配"
@@ -712,12 +631,7 @@ async function run(){
         }
 
         log("PASS | Projection Type = text_proj_rms");
-
         log("RMSNorm epsilon = "+EPS);
-
-        /*
-         * 执行真实 GPU
-         */
 
         const output=await runGPU(
             runtime.device,
@@ -744,11 +658,6 @@ async function run(){
             "Conditioning 输出全零"
         );
 
-        /*
-         * 保存新的独立检查点
-         * 不覆盖 text-final
-         */
-
         const result={
             version:VERSION,
             success:true,
@@ -767,51 +676,32 @@ async function run(){
         };
 
         await saveRecord({
-
             key:"conditioning-final",
-
             version:VERSION,
-
             prompt:result.prompt,
-
             tokenIds:result.tokenIds,
-
             sequenceLength:tokens,
-
             hiddenSize:OUT,
-
             outputShape:result.outputShape,
-
             projection:result.projection,
-
             epsilon:EPS,
-
             savedAt:result.savedAt,
-
             embeddings:output.buffer.slice(0)
-
         });
 
         window.DreamLiteConditioningResult=result;
 
         log("PASS | GPU Conditioning Forward");
-
         log("PASS | Output Shape ["+tokens+",2304]");
-
         log("PASS | IndexedDB conditioning-final");
-
         log("FULL UNET GPU FORWARD | NOT YET CONNECTED");
-
         log("IMAGE GENERATION READY | false");
 
-        status(
-            "真实 Prompt Conditioning 已完成，输出已保存"
-        );
+        status("真实 Prompt Conditioning 已完成，输出已保存");
 
         return result;
 
     }catch(error){
-
         log("FATAL | "+(error.stack||error.message));
 
         status("执行失败："+error.message);
@@ -824,7 +714,6 @@ async function run(){
         throw error;
 
     }finally{
-
         busy=false;
 
         if(button){
@@ -834,7 +723,6 @@ async function run(){
 }
 
 function install(){
-
     const target=$("tab-image");
 
     if(!target)return false;
@@ -846,9 +734,9 @@ function install(){
     card.className="card";
     card.id="dreamliteConditioningCard";
 
-    card.innerHTML=
+    card.innerHTML=`
         <h3 style="color:#c4b5fd">
-            DreamLite Real Conditioning GPU V\${VERSION}
+            DreamLite Real Conditioning GPU V${VERSION}
         </h3>
 
         <p class="hint">
@@ -873,9 +761,9 @@ function install(){
         font-size:11px;line-height:1.55">
 等待执行……
         </pre>
-    \`;
+    `;
 
-    target.appendChild(card);
+    target.prepend(card);
 
     $("dreamliteConditioningRun").addEventListener(
         "click",
@@ -892,19 +780,17 @@ function install(){
 window.DreamLiteConditioning={
     version:VERSION,
     run,
+    install,
     getResult:()=>window.DreamLiteConditioningResult||null
 };
 
 function boot(){
-
     if(install())return;
 
     const observer=new MutationObserver(()=>{
-
         if(install()){
             observer.disconnect();
         }
-
     });
 
     observer.observe(
@@ -916,13 +802,11 @@ function boot(){
 }
 
 if(document.readyState==="loading"){
-
     document.addEventListener(
         "DOMContentLoaded",
         boot,
         {once:true}
     );
-
 }else{
     boot();
 }
