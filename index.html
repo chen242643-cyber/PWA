@@ -483,6 +483,56 @@ line-height:1.55
 ">控制台已加载。先执行 Layer 0 MLP GPU，再点击“运行 Layer 1 GPU”。</pre>
 
 </div>
+
+<!-- DreamLite Historical Parity Deep Audit V1.0.0 -->
+<div class="card" id="dreamliteHistoryParityCard"
+style="border:1px solid #22c55e;margin-top:14px">
+
+<h3 style="color:#86efac;margin-top:0">
+DreamLite Historical Parity Deep Audit V1.0.0
+</h3>
+
+<p class="hint">
+只读检查 Layer 13 / Layer 14 当前检查点及历史 Parity 记录。
+不执行 GPU，不写入、删除或覆盖任何检查点。
+本审计用于核实历史记录，不代表自动证明完整 Text Encoder 前向正确。
+</p>
+
+<div id="dreamliteHistoryParityStatus"
+style="white-space:pre-wrap;background:#101827;
+border:1px solid #334155;border-radius:10px;
+padding:12px;margin:10px 0;color:#bbf7d0;
+font-size:13px;line-height:1.6">
+等待历史 Parity 深度审计。
+</div>
+
+<button id="dreamliteHistoryParityStart"
+type="button"
+style="width:100%;background:#15803d;color:white;
+border:0;border-radius:10px;padding:13px;
+font-weight:bold"
+onclick="
+if(window.DreamLiteHistoricalParityAudit
+&&typeof window.DreamLiteHistoricalParityAudit.run==='function'){
+window.DreamLiteHistoricalParityAudit.run();
+}else{
+document.getElementById('dreamliteHistoryParityStatus').textContent=
+'审计脚本尚未加载。请检查脚本加载状态并刷新页面后再试。';
+}">
+开始 Layer 13/14 历史 Parity 深度审计
+</button>
+
+<pre id="dreamliteHistoryParityLog"
+style="white-space:pre-wrap;overflow-wrap:anywhere;
+background:#080d18;color:#bbf7d0;padding:10px;
+border-radius:10px;max-height:520px;overflow:auto;
+font-size:11px;line-height:1.55;margin-top:10px">
+等待审计……
+</pre>
+
+</div>
+<!-- End Historical Parity Deep Audit -->
+
 </div>
 </section>
 
