@@ -1057,7 +1057,7 @@ navigator.serviceWorker.register("./sw.js?v=4")
 console.log("DreamLite Service Worker 注册成功：",registration.scope);
 })
 .catch(error=>{
-console.warn("Service Worker 注册失败",error);
+console.warn("DreamLite Service Worker 注册失败",error);
 });
 });
 }
@@ -1113,6 +1113,9 @@ console.warn("Service Worker 注册失败",error);
 
 <!-- 新增：Layer 13/14 当前检查点只读关联审计 -->
 <script src="./engine/dreamlite-layer13-14-association-audit.js?v=1.0.0"></script>
+
+<!-- 新增：IndexedDB 全记录只读盘点 -->
+<script src="./engine/dreamlite-indexeddb-record-inventory.js?v=1.0.0"></script>
 
 <!-- 新增：Layer 13 检查点只读审计 -->
 <script src="./engine/dreamlite-layer13-checkpoint-audit.js?v=1.0.0"></script>
