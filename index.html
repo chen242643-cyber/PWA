@@ -1352,55 +1352,141 @@ error
 <script src="./engine/dreamlite-text-encoder-layer-runner.js?v=1.0.4"></script>
 
 <!-- DreamLite Text Encoder Final RMSNorm GPU Stage V1.0.0 -->
-<script src="./engine/dreamlite-text-encoder-finalize.js?v=1.0.0"></script>
+<script id="dreamliteFinalNormScript" src="./engine/dreamlite-text-encoder-finalize.js?v=1.0.1"></script>
 
-<!-- Final Norm 卡片移动到 GPU 顺序执行区：紧接 Layer 1 控制台下方 -->
+<!-- Final Norm GPU：强制安装可见执行入口，并优先放在 Layer 1 后面 -->
 <script>
 (function(){
 "use strict";
+const CARD_ID="dreamliteFinalNormCard";
+const BUTTON_ID="dreamliteFinalNormEntryButton";
+const LOG_ID="dreamliteFinalNormEntryLog";
+const SCRIPT_ID="dreamliteFinalNormScript";
 
-const CARD_ID = "dreamliteFinalNormCard";
-const SEQUENCE_ID = "dreamliteLayer0SequenceCard";
-const LAYER1_ID = "dreamliteLayer1QuickCard";
+function writeStatus(message){
+ const box=document.getElementById(LOG_ID);
+ if(box) box.textContent=new Date().toLocaleTimeString()+" | "+message;
+ console.log("[DreamLite Final Norm Entry] "+message);
+}
 
-function moveFinalNormCard(){
-    const card = document.getElementById(CARD_ID);
-    const sequence = document.getElementById(SEQUENCE_ID);
-    const layer1 = document.getElementById(LAYER1_ID);
+function placeCard(card){
+ const imageTab=document.getElementById("tab-image");
+ const sequence=document.getElementById("dreamliteLayer0SequenceCard");
+ const layer1=document.getElementById("dreamliteLayer1QuickCard");
 
-    if(!card || !sequence || !layer1) return false;
-    if(layer1.parentElement !== sequence) return false;
+ if(sequence&&layer1&&layer1.parentElement===sequence){
+  sequence.insertBefore(card,layer1.nextElementSibling);
+  return "GPU 顺序执行区（Layer 1 后）";
+ }
 
-    const expectedNext = layer1.nextElementSibling;
-    if(card.parentElement !== sequence || expectedNext !== card){
-        sequence.insertBefore(card, expectedNext);
-    }
+ if(imageTab){
+  imageTab.appendChild(card);
+  return "图片页面底部备用位置";
+ }
 
-    console.log("[DreamLite Final Norm Position] PASS | Moved below Layer 1");
-    return true;
+ return null;
+}
+
+function ensureCard(){
+ const api=window.DreamLiteTextEncoderFinalizer;
+ let card=document.getElementById(CARD_ID);
+
+ if(!card){
+  card=document.createElement("section");
+  card.id=CARD_ID;
+  card.className="card";
+  card.style.cssText="border:1px solid #7c3aed;border-radius:14px;padding:14px;margin:14px 0;background:rgba(15,23,42,.92);";
+
+  const title=document.createElement("h3");
+  title.textContent="DreamLite Final RMSNorm GPU 执行";
+  title.style.cssText="color:#c4b5fd;margin:0 0 8px;font-size:17px;";
+
+  const description=document.createElement("p");
+  description.className="hint";
+  description.textContent="使用已保存的 Layer 27 检查点执行 Final RMSNorm GPU，并保存 text-final。不会重新导入模型，也不会重跑 Layer 1–27。";
+
+  const button=document.createElement("button");
+  button.id=BUTTON_ID;
+  button.type="button";
+  button.textContent="执行 Final RMSNorm GPU";
+  button.style.cssText="width:100%;background:#166534;color:white;padding:12px;border:0;border-radius:10px;font-weight:700;";
+
+  const log=document.createElement("pre");
+  log.id=LOG_ID;
+  log.textContent="正在检查 Finalizer 执行模块……";
+  log.style.cssText="white-space:pre-wrap;overflow-wrap:anywhere;background:#080d18;color:#d1d5db;padding:10px;border-radius:10px;font-size:11px;line-height:1.5;max-height:260px;overflow:auto;margin-top:10px;";
+
+  button.addEventListener("click",async function(){
+   const current=window.DreamLiteTextEncoderFinalizer;
+
+   if(!current||typeof current.run!=="function"){
+    writeStatus("FATAL | Finalizer API 尚未加载。请刷新页面；不要重新导入模型。");
+    return;
+   }
+
+   button.disabled=true;
+   button.textContent="Final RMSNorm GPU 执行中……";
+   writeStatus("START | 调用现有 Finalizer.run()");
+
+   try{
+    await current.run();
+    writeStatus("FINISHED | Finalizer.run() 已返回。请检查 Final Norm 原生日志及 text-final 保存结果。");
+   }catch(error){
+    writeStatus("FATAL | "+(error&&error.message?error.message:String(error)));
+    console.error("[DreamLite Final Norm Entry]",error);
+   }finally{
+    button.disabled=false;
+    button.textContent="再次执行 Final RMSNorm GPU";
+   }
+  });
+
+  card.appendChild(title);
+  card.appendChild(description);
+  card.appendChild(button);
+  card.appendChild(log);
+ }
+
+ const position=placeCard(card);
+ if(!position)return false;
+
+ if(api&&typeof api.run==="function"){
+  writeStatus("PASS | 执行入口已安装；Finalizer API 可用；位置："+position);
+ }else{
+  writeStatus("WAIT | 执行入口已安装，但 Finalizer API 尚未就绪。系统将继续检查脚本加载状态。");
+ }
+
+ return true;
 }
 
 function boot(){
-    if(moveFinalNormCard()) return;
+ let attempts=0;
 
-    const observer = new MutationObserver(()=>{
-        if(moveFinalNormCard()){
-            observer.disconnect();
-        }
-    });
+ const timer=setInterval(function(){
+  attempts++;
 
-    observer.observe(document.documentElement,{
-        childList:true,
-        subtree:true
-    });
+  const ok=ensureCard();
+  const api=window.DreamLiteTextEncoderFinalizer;
 
-    setTimeout(()=>observer.disconnect(),30000);
+  if(ok&&api&&typeof api.run==="function"){
+   clearInterval(timer);
+   return;
+  }
+
+  if(attempts>=40){
+   clearInterval(timer);
+
+   const script=document.getElementById(SCRIPT_ID);
+   const src=script?script.src:"(script tag missing)";
+
+   writeStatus("FATAL | Finalizer 未就绪。Script="+src+"。请把此状态日志发回；不要重新导入模型。");
+  }
+ },250);
 }
 
-if(document.readyState === "loading"){
-    document.addEventListener("DOMContentLoaded",boot,{once:true});
+if(document.readyState==="loading"){
+ document.addEventListener("DOMContentLoaded",boot,{once:true});
 }else{
-    boot();
+ boot();
 }
 })();
 </script>
