@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DreamLite 触摸诊断</title>
+<style>
+*{box-sizing:border-box}
+body{
+ margin:0;
+ padding:25px;
+ background:#0f172a;
+ color:white;
+ font-family:-apple-system,sans-serif;
+}
+.card{
+ max-width:500px;
+ margin:30px auto;
+ padding:20px;
+ background:#1e293b;
+ border-radius:16px;
+}
+button{
+ display:block;
+ width:100%;
+ padding:20px;
+ margin:16px 0;
+ border:0;
+ border-radius:12px;
+ background:#7c3aed;
+ color:white;
+ font-size:18px;
+}
+pre{
+ white-space:pre-wrap;
+ overflow-wrap:anywhere;
+ padding:15px;
+ background:#020617;
+ border-radius:10px;
+ min-height:120px;
+}
+</style>
+</head>
+<body>
+
+<div class="card">
+<h2>Safari 点击诊断</h2>
+
+<p>这个页面不加载 DreamLite 引擎，不读取或修改模型数据。</p>
+
+<button id="test1">点击事件测试</button>
+<button id="test2">触摸事件测试</button>
+
+<pre id="result">等待测试……</pre>
+</div>
+
+<script>
+"use strict";
+
+const result=document.getElementById("result");
+
+function report(message){
+ result.textContent+="\n"+message;
+}
+
+report("JavaScript 启动成功");
+
+document.getElementById("test1")
+.addEventListener("click",()=>{
+ report("PASS：点击事件正常");
+});
+
+document.getElementById("test2")
+.addEventListener("touchend",()=>{
+ report("PASS：触摸事件正常");
+},{passive:true});
+
+window.addEventListener("error",event=>{
+ report("ERROR："+event.message);
+});
+
+</script>
+</body>
+</html>
