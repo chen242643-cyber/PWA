@@ -1,6 +1,6 @@
 /**
  * DreamLite Full Text Encoder Orchestrator
- * V1.0.0
+ * V1.0.1
  *
  * Existing GPU modules are executed in their real order.
  * Maximum sequence length: 16 tokens.
@@ -11,7 +11,7 @@
 (() => {
   "use strict";
 
-  const VERSION = "1.0.0";
+  const VERSION = "1.0.1";
   const DB_NAME = "dreamlite-layer-state-v1";
   const STORE = "states";
   const HIDDEN = 2048;
@@ -449,15 +449,114 @@
         "========== STEP 4 / 5 | LAYERS 2-27 =========="
       );
 
-      const layers =
-        await window.DreamLiteLayerRunner227.run();
+      const layerRunner =
+        window.DreamLiteLayerRunner227;
+
+      assert(
+        layerRunner &&
+        typeof layerRunner.run === "function",
+        "Layer 2-27 GPU Runner API 不可调用"
+      );
+
+      const runnerCard =
+        $("dreamlite227RunnerCard");
+
+      const runnerLogBox =
+        $("dreamlite227RunnerLog");
+
+      log(
+        "RUNNER PREFLIGHT | API=READY" +
+        " | CARD=" + (runnerCard ? "PRESENT" : "MISSING") +
+        " | LOG=" + (runnerLogBox ? "PRESENT" : "MISSING")
+      );
+
+      log(
+        "RUNNER CALL | 正在调用 Layer 2-27 GPU Runner；等待其返回"
+      );
+
+      const runnerStartedAt = Date.now();
+      let lastRunnerLine = "";
+      let heartbeatCount = 0;
+
+      const runnerHeartbeat = setInterval(() => {
+        heartbeatCount++;
+
+        const currentBox =
+          $("dreamlite227RunnerLog");
+
+        let latestLine = "";
+
+        if (currentBox && currentBox.textContent) {
+          const runnerLines =
+            currentBox.textContent.trim().split("\n");
+
+          latestLine =
+            runnerLines[runnerLines.length - 1] || "";
+        }
+
+        const runnerResult =
+          window.DreamLiteLayerRunner227Result;
+
+        const elapsedSeconds =
+          Math.floor((Date.now() - runnerStartedAt) / 1000);
+
+        if (latestLine && latestLine !== lastRunnerLine) {
+          lastRunnerLine = latestLine;
+
+          log(
+            "RUNNER TRACE | " + latestLine
+          );
+        } else {
+          log(
+            "RUNNER HEARTBEAT | elapsed=" +
+            elapsedSeconds +
+            "s | heartbeat=" + heartbeatCount +
+            " | " +
+            (runnerResult
+              ? "result=" + (runnerResult.success ? "SUCCESS" : "INCOMPLETE")
+              : "Runner 尚未返回结果")
+          );
+        }
+      }, 8000);
+
+      let layers;
+
+      try {
+        layers = await Promise.resolve().then(() => {
+          return layerRunner.run();
+        });
+      } catch (runnerError) {
+        log(
+          "RUNNER REJECTED | " +
+          (runnerError.stack ||
+            runnerError.message ||
+            String(runnerError))
+        );
+
+        throw runnerError;
+      } finally {
+        clearInterval(runnerHeartbeat);
+      }
+
+      log(
+        "RUNNER RETURNED | success=" +
+        !!(layers && layers.success) +
+        " | lastCompletedLayer=" +
+        (layers && layers.lastCompletedLayer != null
+          ? layers.lastCompletedLayer
+          : "unknown") +
+        " | executedLayers=" +
+        (layers && Array.isArray(layers.executedLayers)
+          ? layers.executedLayers.length
+          : "unknown")
+      );
 
       assert(
         layers &&
         layers.success === true &&
         layers.allTransformerLayersExecuted === true &&
         layers.lastCompletedLayer === 27,
-        "Layer 2-27 未全部执行完成；请查看 Layer Runner 日志"
+        "Layer 2-27 未全部执行完成；请查看 RUNNER TRACE / Layer Runner 日志"
       );
 
       log(
@@ -483,7 +582,7 @@
       assert(
         final.hiddenStates.length ===
         ids.length * HIDDEN,
-        "Final Embeddings Shape 错误"
+        "Final Norm 输出 Shape 错误"
       );
 
       /* Read back actual IndexedDB result */
